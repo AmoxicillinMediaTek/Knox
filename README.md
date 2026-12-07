@@ -44,7 +44,8 @@ before they are stored in Room.
   primitives only. There is **no Material 3** dependency; switches, sliders,
   radios, buttons, dialogs, the drawer and the bottom sheets are custom.
 
-Package: `com.knox.app` &middot; minSdk 26 &middot; targetSdk/compileSdk 37.
+Package: `com.knox.app` &middot; minSdk 26 &middot; targetSdk 37 &middot; compileSdk
+37.1 (minor API level, required by Compose 1.13.1).
 
 ## Toolchain
 

@@ -127,16 +127,18 @@ fun ChatScreen(
         if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
             val loaded = mutableListOf<PendingAttachment>()
-            var skipped = false
+            var unsupported = false
+            var failed = false
             uris.forEach { uri ->
                 when (val result = AttachmentLoader.load(context, uri, System.nanoTime())) {
                     is AttachmentResult.Ok -> loaded.add(result.attachment)
-                    AttachmentResult.Unsupported -> skipped = true
-                    AttachmentResult.Failed -> skipped = true
+                    AttachmentResult.Unsupported -> unsupported = true
+                    AttachmentResult.Failed -> failed = true
                 }
             }
             if (loaded.isNotEmpty()) attachments = attachments + loaded
-            if (skipped) context.toast("Some files were skipped")
+            if (unsupported) context.toast("Unsupported file")
+            if (failed) context.toast("Could not read file")
         }
     }
 
