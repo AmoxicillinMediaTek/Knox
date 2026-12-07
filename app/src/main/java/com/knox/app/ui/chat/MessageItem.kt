@@ -48,6 +48,7 @@ import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.ShimmerText
 import com.knox.app.ui.markdown.MarkdownText
 import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.util.ThinkingParser
 import com.knox.app.util.formatSeconds
 import com.knox.app.vm.StreamingState
 
@@ -92,24 +93,34 @@ fun UserMessageRow(
 @Composable
 fun AssistantMessageRow(
     message: MessageEntity,
-    onCopy: () -> Unit,
-    onSelect: () -> Unit,
-    onShare: () -> Unit,
+    onCopy: (String) -> Unit,
+    onSelect: (String) -> Unit,
+    onShare: (String) -> Unit,
     onCopyCode: (String) -> Unit,
 ) {
+    // Apply the same parser at render time so old messages with a literal
+    // <think> block are shown correctly without a database migration.
+    val (reasoning, answer) = remember(message.content, message.reasoning) {
+        ThinkingParser.splitStored(message.content, message.reasoning)
+    }
     Column(Modifier.fillMaxWidth()) {
-        if (!message.reasoning.isNullOrBlank()) {
+        if (reasoning.isNotBlank()) {
             ThinkingAccordion(
-                reasoning = message.reasoning,
+                reasoning = reasoning,
                 thinkingMs = message.thinkingMs,
                 thinking = false,
             )
             Spacer(Modifier.height(10.dp))
         }
-        if (message.content.isNotBlank()) {
-            MarkdownText(message.content, onCopyCode = onCopyCode)
+        if (answer.isNotBlank()) {
+            MarkdownText(answer, onCopyCode = onCopyCode)
         }
-        MessageActions(onCopy = onCopy, onSelect = onSelect, onShare = onShare, onEdit = null)
+        MessageActions(
+            onCopy = { onCopy(answer) },
+            onSelect = { onSelect(answer) },
+            onShare = { onShare(answer) },
+            onEdit = null,
+        )
     }
 }
 

@@ -36,7 +36,7 @@ class AppContainer(context: Context) {
     val providerRepository: ProviderRepository =
         ProviderRepository(database.providerDao(), database.modelDao(), crypto, chatApi)
     val chatRepository: ChatRepository =
-        ChatRepository(database.chatDao(), database.messageDao(), providerRepository, chatApi)
+        ChatRepository(database.chatDao(), database.messageDao(), providerRepository, settingsRepository, chatApi)
 
     val chatViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")

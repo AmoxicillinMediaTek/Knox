@@ -15,6 +15,7 @@ import com.knox.app.data.remote.StreamEvent
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.util.ThinkingParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -173,11 +174,12 @@ class ChatViewModel(
             temperature = current.temperature,
             maxTokens = current.maxTokens,
         )
+        val modelKey = chatRepository.modelKey(params)
         val startedAt = System.currentTimeMillis()
         _streaming.value = StreamingState(active = true, startedAt = startedAt)
 
-        val content = StringBuilder()
-        val reasoning = StringBuilder()
+        // One parser builds reasoning and answer for this message.
+        val parser = ThinkingParser()
         var answerStarted = false
         var thinkingMs: Long? = null
         var failure: String? = null
@@ -186,18 +188,17 @@ class ChatViewModel(
             chatRepository.streamReply(chatId, params).collect { event ->
                 when (event) {
                     is StreamEvent.Delta -> {
-                        event.reasoning?.let { reasoning.append(it) }
-                        event.content?.let {
-                            content.append(it)
-                            if (!answerStarted) {
-                                answerStarted = true
-                                thinkingMs = System.currentTimeMillis() - startedAt
-                            }
+                        event.reasoning?.let { parser.addReasoningDelta(it) }
+                        event.content?.let { parser.addContentDelta(it) }
+                        val answer = parser.answerText()
+                        if (!answerStarted && answer.isNotBlank()) {
+                            answerStarted = true
+                            thinkingMs = System.currentTimeMillis() - startedAt
                         }
                         _streaming.value = StreamingState(
                             active = true,
-                            content = content.toString(),
-                            reasoning = reasoning.toString(),
+                            content = answer,
+                            reasoning = parser.reasoningText(),
                             startedAt = startedAt,
                             answerStarted = answerStarted,
                             thinkingMs = thinkingMs,
@@ -208,8 +209,9 @@ class ChatViewModel(
                 }
             }
         } catch (ce: CancellationException) {
+            parser.finish()
             withContext(NonCancellable) {
-                persistAssistant(chatId, content.toString(), reasoning.toString(), thinkingMs, startedAt)
+                persistAssistant(chatId, parser.answerText(), parser.reasoningText(), thinkingMs, startedAt)
             }
             _streaming.value = StreamingState()
             throw ce
@@ -217,13 +219,33 @@ class ChatViewModel(
             failure = t.message ?: "Request failed."
         }
 
+        parser.finish()
+        val answer = parser.answerText()
+        val reasoning = parser.reasoningText()
         if (failure != null) {
-            persistAssistant(chatId, content.toString(), reasoning.toString(), thinkingMs, startedAt)
+            persistAssistant(chatId, answer, reasoning, thinkingMs, startedAt)
             _streaming.value = StreamingState()
             _events.tryEmit(failure)
         } else {
-            persistAssistant(chatId, content.toString(), reasoning.toString(), thinkingMs, startedAt)
+            persistAssistant(chatId, answer, reasoning, thinkingMs, startedAt)
+            updateReasoningMemory(modelKey, parser)
             _streaming.value = StreamingState()
+        }
+    }
+
+    /**
+     * Remember, per provider+model, whether the hidden thinking instruction is
+     * needed: set it when a completed reply carried no reasoning at all, and
+     * clear it once the model streams native reasoning.
+     */
+    private suspend fun updateReasoningMemory(modelKey: String, parser: ThinkingParser) {
+        try {
+            when {
+                parser.hasNativeReasoning -> settingsRepository.setNeedsPromptReasoning(modelKey, false)
+                !parser.hadAnyReasoning -> settingsRepository.setNeedsPromptReasoning(modelKey, true)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Could not update reasoning memory for $modelKey", t)
         }
     }
 

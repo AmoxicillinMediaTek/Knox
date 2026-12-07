@@ -14,6 +14,7 @@ import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
 import com.knox.app.data.export.encodeAttachments
+import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.remote.ChatApi
 import com.knox.app.data.remote.StreamEvent
@@ -40,6 +41,7 @@ class ChatRepository(
     private val chatDao: ChatDao,
     private val messageDao: MessageDao,
     private val providerRepository: ProviderRepository,
+    private val settingsRepository: SettingsRepository,
     private val api: ChatApi,
 ) {
 
@@ -129,6 +131,7 @@ class ChatRepository(
         val history = messageDao.getByChat(chatId)
         val apiKey = providerRepository.apiKeyOf(params.provider)
         val includeReasoningEffort = params.provider.id !in reasoningUnsupportedProviders
+        val injectThinkingInstruction = settingsRepository.needsPromptReasoning(modelKey(params))
 
         val body = buildRequestBody(
             modelId = params.modelId,
@@ -137,6 +140,7 @@ class ChatRepository(
             temperature = params.temperature,
             maxTokens = params.maxTokens,
             includeReasoningEffort = includeReasoningEffort,
+            injectThinkingInstruction = injectThinkingInstruction,
         )
 
         try {
@@ -153,6 +157,7 @@ class ChatRepository(
                     temperature = params.temperature,
                     maxTokens = params.maxTokens,
                     includeReasoningEffort = false,
+                    injectThinkingInstruction = injectThinkingInstruction,
                 )
                 emitAll(api.streamChat(params.provider.baseUrl, apiKey, retryBody))
             } else {
@@ -160,6 +165,9 @@ class ChatRepository(
             }
         }
     }
+
+    /** Identifies a provider+model in the session reasoning-effort memory. */
+    fun modelKey(params: ChatRequestParams): String = "${params.provider.id}:${params.modelId}"
 
     private fun mentionsParameterError(message: String): Boolean {
         val text = message.lowercase()
@@ -256,6 +264,7 @@ class ChatRepository(
         temperature: Float,
         maxTokens: Int,
         includeReasoningEffort: Boolean,
+        injectThinkingInstruction: Boolean,
     ): String = buildJsonObject {
         put("model", modelId)
         put("stream", true)
@@ -265,12 +274,16 @@ class ChatRepository(
             put("reasoning_effort", "high")
         }
         putJsonArray("messages") {
-            val systemContent = listOf(systemPrompt.trim(), HIDDEN_THINKING_INSTRUCTION)
-                .filter { it.isNotBlank() }
-                .joinToString("\n\n")
-            addJsonObject {
-                put("role", "system")
-                put("content", systemContent)
+            val systemContent = buildList {
+                if (systemPrompt.isNotBlank()) add(systemPrompt.trim())
+                // Only sent for models that did not reason natively last time.
+                if (injectThinkingInstruction) add(HIDDEN_THINKING_INSTRUCTION)
+            }.joinToString("\n\n")
+            if (systemContent.isNotBlank()) {
+                addJsonObject {
+                    put("role", "system")
+                    put("content", systemContent)
+                }
             }
             history.forEach { message ->
                 val role = message.roleEnum

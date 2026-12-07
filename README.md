@@ -10,12 +10,14 @@ over SSE, renders Markdown, and keeps everything on device.
 - **Chat** with streaming answers, auto-scroll that stops when you scroll up, and
   a Markdown renderer (headings, lists, tables, inline code and fenced code
   blocks with a language label and a copy button).
-- **Thinking accordion** for reasoning models: reasoning is always on. The app
-  sends `reasoning_effort: high` and a hidden system instruction (retrying once
-  without the parameter if a provider rejects it), and reads
-  `reasoning_content` / `reasoning` stream fields and `<think>...</think>` tags.
-  It shimmers as "Thinking..." while the model thinks, then collapses
-  automatically to "Thought for Ns" when the answer starts (a manual tap wins).
+- **Thinking** is always on: the app sends `reasoning_effort: high` (retried once
+  without it if a provider rejects the parameter). A single parser splits
+  `reasoning_content` / `reasoning` deltas and `<think>...</think>` blocks into
+  the reasoning accordion, and always removes the block from the answer. A hidden
+  "think step by step" instruction is sent only for models that did not reason
+  natively before. The accordion shimmers as "Thinking..." while the model
+  thinks, then collapses automatically to "Thought for Ns" when the answer
+  starts (a manual tap wins).
 - **Per-message actions**: copy, select (a bottom sheet with a selectable copy),
   edit (user messages) and share.
 - **Composer** with a model picker, file attachments (text files inlined into

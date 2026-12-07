@@ -469,9 +469,9 @@ private fun MessageList(
 
                 else -> AssistantMessageRow(
                     message = message,
-                    onCopy = { onCopy(message.content) },
-                    onSelect = { onSelect(message.content) },
-                    onShare = { onShare(message.content) },
+                    onCopy = onCopy,
+                    onSelect = onSelect,
+                    onShare = onShare,
                     onCopyCode = onCopy,
                 )
             }

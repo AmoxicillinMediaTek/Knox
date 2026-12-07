@@ -8,8 +8,10 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 enum class Appearance { SYSTEM, LIGHT, DARK }
@@ -40,6 +42,7 @@ class SettingsRepository(private val context: Context) {
         val maxTokens = intPreferencesKey("max_tokens")
         val activeProvider = longPreferencesKey("active_provider")
         val activeModel = stringPreferencesKey("active_model")
+        val needsPromptReasoning = stringSetPreferencesKey("needs_prompt_reasoning")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -79,4 +82,18 @@ class SettingsRepository(private val context: Context) {
             it[Keys.activeProvider] = providerId
             it[Keys.activeModel] = modelId
         }
+
+    /**
+     * Whether the hidden thinking instruction should be sent for a model keyed
+     * as "providerId:modelId" (models that did not reason natively last time).
+     */
+    suspend fun needsPromptReasoning(key: String): Boolean =
+        context.settingsDataStore.data.first()[Keys.needsPromptReasoning]?.contains(key) == true
+
+    suspend fun setNeedsPromptReasoning(key: String, needed: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[Keys.needsPromptReasoning].orEmpty()
+            prefs[Keys.needsPromptReasoning] = if (needed) current + key else current - key
+        }
+    }
 }
