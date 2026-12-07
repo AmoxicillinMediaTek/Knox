@@ -88,3 +88,34 @@ The project is built in CI; you do not need a local Android SDK.
 - Open the repository's **Actions** tab, select the latest **Android CI** run and
   download the **Knox-debug-apk** artifact, or
 - from a checkout: `gh run download --name Knox-debug-apk`.
+
+## Agent tools and Alpine Linux
+
+Each chat gets its own workspace folder (`filesDir/workspaces/<title>-<chatId>`).
+The model can call `bash`, `read`, `write`, `edit` and `present_files`; only the
+chat's workspace is bind-mounted at `/workspace` inside Alpine, so other chats,
+the database and API keys are unreachable. The `cd` guard is best effort; the
+hard guarantee is that nothing but the chat workspace is mounted.
+
+Alpine (minirootfs) is downloaded on demand from `dl-cdn.alpinelinux.org`,
+verified by SHA-256 and extracted with Apache Commons Compress. Commands run
+through PRoot, which needs no root.
+
+## Third-party binaries
+
+Prebuilt PRoot binaries and the PRoot loader are bundled as Android native
+libraries so commands can run inside Alpine without root:
+
+- Source: `https://github.com/green-green-avk/build-proot-android` (build scripts
+  and prebuilt packages), commit `01f83b8` (2023-06-23); files
+  `packages/proot-android-{aarch64,armv7a,x86_64}.tar.gz`.
+- ABIs: `arm64-v8a` (aarch64), `armeabi-v7a` (armv7a), `x86_64`.
+- Committed as `app/src/main/jniLibs/<abi>/libproot.so` and
+  `app/src/main/jniLibs/<abi>/libproot-loader.so`.
+- The `proot` binary links only against `libdl.so` and `libc.so`; the loader is
+  static. The PRoot binary is licensed under **GPL-2.0** (the upstream build
+  scripts are MIT).
+- Source tarball SHA-256:
+  - `proot-android-aarch64.tar.gz`: `9629eb30cdf86e95c6ba681f8ab89c6fdaa9eca093d5577163513c99af5ca281`
+  - `proot-android-armv7a.tar.gz`: `3b91c7200adf60c5a61707cf1c7540f3fd16cc97357bb17fea3f4b38819142cb`
+  - `proot-android-x86_64.tar.gz`: `f7ecbd4ee1041eefc2d843aa9c080a583fd6c3bb010b3bb7b7522ba05e06bf95`
