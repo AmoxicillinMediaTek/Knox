@@ -7,6 +7,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -168,7 +169,7 @@ class AlpineManager(context: Context, private val scope: CoroutineScope) {
         val base = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/$arch"
         val target = File(appContext.cacheDir, "alpine-rootfs.tar.gz")
         val call = http.newCall(Request.Builder().url("$base/${release.file}").build())
-        val cancellation = coroutineContext[Job]?.invokeOnCompletion { runCatching { call.cancel() } }
+        val cancellation = currentCoroutineContext()[Job]?.invokeOnCompletion { runCatching { call.cancel() } }
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) throw IOException("HTTP ${response.code} downloading rootfs")
@@ -179,7 +180,7 @@ class AlpineManager(context: Context, private val scope: CoroutineScope) {
                         val buffer = ByteArray(64 * 1024)
                         var read = 0L
                         while (true) {
-                            coroutineContext.ensureActive()
+                            currentCoroutineContext().ensureActive()
                             val count = input.read(buffer)
                             if (count < 0) break
                             output.write(buffer, 0, count)

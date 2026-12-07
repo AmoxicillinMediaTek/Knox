@@ -66,7 +66,7 @@ class ChatRepository(
     suspend fun createChatWithTitle(title: String): Long {
         val now = System.currentTimeMillis()
         val id = chatDao.insert(ChatEntity(title = title.ifBlank { "New chat" }, createdAt = now, updatedAt = now))
-        val dirName = workspaceManager.ensureChatWorkspace(id, title.ifBlank { "New chat" }, "")?.name
+        val dirName = workspaceManager.ensureWorkspace(id, title.ifBlank { "New chat" }, "")?.name
             ?: workspaceManager.dirNameFor(title.ifBlank { "New chat" }, id)
         chatDao.setWorkspaceDirName(id, dirName)
         return id
@@ -308,7 +308,7 @@ class ChatRepository(
                     updatedAt = exportChat.updatedAt,
                 ),
             )
-            val dirName = workspaceManager.ensureChatWorkspace(chatId, exportChat.title, "")?.name
+            val dirName = workspaceManager.ensureWorkspace(chatId, exportChat.title, "")?.name
             if (dirName != null) chatDao.setWorkspaceDirName(chatId, dirName)
             exportChat.messages.forEachIndexed { index, message ->
                 messageDao.insert(
