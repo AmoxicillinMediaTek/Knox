@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.FormatSize
 import androidx.compose.material.icons.outlined.FolderDelete
+import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Terminal
@@ -357,6 +358,7 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
     var pendingExportUri by remember { mutableStateOf<Uri?>(null) }
     var showDeleteAll by remember { mutableStateOf(false) }
     var showDeleteWorkspaces by remember { mutableStateOf(false) }
+    var showRequestLog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { context.toast(it) }
@@ -425,6 +427,14 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
             }
             CardContainer {
                 SettingRow(
+                    icon = Icons.Outlined.ReceiptLong,
+                    label = "Last request log",
+                    onClick = { showRequestLog = true },
+                    showChevron = false,
+                )
+            }
+            CardContainer {
+                SettingRow(
                     icon = Icons.Outlined.CleaningServices,
                     label = "Clear cached models",
                     onClick = { viewModel.clearModels() },
@@ -468,6 +478,9 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
             onConfirm = { viewModel.deleteAllWorkspaces() },
             onDismiss = { showDeleteWorkspaces = false },
         )
+    }
+    if (showRequestLog) {
+        RequestLogSheet(onDismiss = { showRequestLog = false })
     }
     }
 }

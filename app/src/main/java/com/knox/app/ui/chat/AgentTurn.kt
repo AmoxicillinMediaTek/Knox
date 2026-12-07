@@ -133,6 +133,7 @@ fun presentedPaths(messages: List<MessageEntity>): List<String> {
 fun AiTurnRow(
     entries: List<MessageEntity>,
     workspace: File?,
+    actionsVisible: Boolean,
     onCopy: (String) -> Unit,
     onSelect: (String) -> Unit,
     onShare: (String) -> Unit,
@@ -140,6 +141,7 @@ fun AiTurnRow(
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
     toolsNote: String?,
+    notice: String?,
 ) {
     var lastAnswer = ""
     Column(Modifier.fillMaxWidth()) {
@@ -167,7 +169,7 @@ fun AiTurnRow(
             }
         }
 
-        if (lastAnswer.isNotBlank()) {
+        if (actionsVisible && lastAnswer.isNotBlank()) {
             MessageActions(
                 onCopy = { onCopy(lastAnswer) },
                 onSelect = { onSelect(lastAnswer) },
@@ -179,6 +181,11 @@ fun AiTurnRow(
         if (!toolsNote.isNullOrBlank()) {
             Spacer(Modifier.height(6.dp))
             KText(toolsNote, color = KnoxTheme.colors.textSecondary, style = KnoxTheme.typography.small)
+        }
+
+        if (!notice.isNullOrBlank()) {
+            Spacer(Modifier.height(6.dp))
+            KText(notice, color = KnoxTheme.colors.danger, style = KnoxTheme.typography.small)
         }
 
         val paths = presentedPaths(entries).distinct()

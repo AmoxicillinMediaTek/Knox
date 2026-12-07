@@ -17,6 +17,7 @@ import com.knox.app.data.export.encodeAttachments
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.remote.ChatApi
+import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
 import com.knox.app.tools.toolDefinitions
 import com.knox.app.workspace.WorkspaceManager
@@ -44,6 +45,7 @@ data class ChatRequestParams(
     val temperature: Float,
     val maxTokens: Int,
     val enableTools: Boolean = true,
+    val allowToolsFallback: Boolean = true,
 )
 
 class ChatRepository(
@@ -194,6 +196,10 @@ class ChatRepository(
         var includeTools = params.enableTools && modelKey(params) !in toolsUnsupportedModels
         var attempts = 0
 
+        if (params.enableTools && modelKey(params) in toolsUnsupportedModels) {
+            emit(StreamEvent.ToolsUnsupported)
+        }
+
         while (true) {
             val body = buildRequestBody(
                 modelId = params.modelId,
@@ -213,15 +219,17 @@ class ChatRepository(
                 val code = error.code
                 val message = error.message.orEmpty()
                 val parameterError = code == 400 || code == 422
-                if (attempts <= 2 && parameterError && includeTools && mentionsToolsError(message)) {
+                if (attempts <= 2 && parameterError && params.allowToolsFallback && includeTools && mentionsToolsError(message)) {
                     includeTools = false
                     toolsUnsupportedModels.add(modelKey(params))
+                    RequestLog.noteToolsRetry()
                     emit(StreamEvent.ToolsUnsupported)
                     continue
                 }
                 if (attempts <= 2 && parameterError && includeReasoningEffort && mentionsParameterError(message)) {
                     includeReasoningEffort = false
                     reasoningUnsupportedProviders.add(params.provider.id)
+                    RequestLog.noteReasoningRetry()
                     continue
                 }
                 throw error
@@ -231,9 +239,11 @@ class ChatRepository(
 
     private fun mentionsToolsError(message: String): Boolean {
         val text = message.lowercase()
-        val mentionsTool = text.contains("tool") || text.contains("function")
+        val mentionsTool = text.contains("tool") || text.contains("function") || text.contains("tool_choice")
         val rejects = text.contains("unsupported") || text.contains("not support") ||
-            text.contains("does not support") || text.contains("unknown") || text.contains("invalid")
+            text.contains("does not support") || text.contains("not allowed") ||
+            text.contains("not permitted") || text.contains("unknown parameter") ||
+            text.contains("unknown field")
         return mentionsTool && rejects
     }
 
@@ -446,9 +456,7 @@ class ChatRepository(
         if (calls.isEmpty()) {
             put("content", message.content)
         } else {
-            if (message.content.isBlank()) {
-                put("content", JsonNull)
-            } else {
+            if (message.content.isNotBlank()) {
                 put("content", message.content)
             }
             putJsonArray("tool_calls") {

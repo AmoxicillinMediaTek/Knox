@@ -1,44 +1,46 @@
 package com.knox.app.util
 
 /**
- * The single place that turns streamed model output into a reasoning buffer and
- * an answer buffer.
+ * The single place that turns streamed model output into reasoning, answer and
+ * (text-style) tool-call buffers.
  *
  * - `reasoning_content` / `reasoning` deltas are reasoning.
- * - `<think>...</think>` blocks inside `content` are ALWAYS removed from the
- *   answer. They become reasoning only when the model did not stream native
- *   reasoning; otherwise the in-content block is discarded.
- *
- * It is used both while streaming (fed chunk by chunk) and at render time for
- * messages already saved in Room (via [splitStored]).
+ * - ` thinking...</think>` blocks inside content are always removed from the answer.
+ * - `<tool_call>...</tool_call>` blocks are removed from the answer and exposed via
+ *   [toolCallBlocks] (fallback for gateways that do not send native tool calls).
+ * - Partial tags are held back while streaming.
  */
 class ThinkingParser {
 
     private val answer = StringBuilder()
     private val nativeReasoning = StringBuilder()
     private val inlineReasoning = StringBuilder()
+    private val toolCallBuffer = StringBuilder()
+    private val toolCallBlocks = mutableListOf<String>()
     private val tail = StringBuilder()
     private var inThink = false
+    private var inToolCall = false
     private var finished = false
 
-    /** A delta from `reasoning_content` or `reasoning`. */
     fun addReasoningDelta(text: String) {
         if (text.isNotEmpty()) nativeReasoning.append(text)
     }
 
-    /** A `content` delta, which may contain `<think>` blocks. */
     fun addContentDelta(text: String) {
         if (text.isEmpty()) return
         tail.append(text)
         drain()
     }
 
-    /** Flush any held-back text. Call once when the stream ends or is stopped. */
     fun finish() {
         if (finished) return
         finished = true
         if (tail.isNotEmpty()) {
-            if (inThink) inlineReasoning.append(tail) else answer.append(tail)
+            when {
+                inThink -> inlineReasoning.append(tail)
+                inToolCall -> Unit // Unclosed text tool call: drop it.
+                else -> answer.append(tail)
+            }
             tail.clear()
         }
     }
@@ -47,52 +49,68 @@ class ThinkingParser {
 
     val hadAnyReasoning: Boolean get() = nativeReasoning.isNotEmpty() || inlineReasoning.isNotEmpty()
 
-    /** Reasoning for display: native if present, otherwise the in-content block. */
+    /** Valid `<tool_call>` JSON blocks found in the answer (without the tags). */
+    fun toolCallBlocks(): List<String> = toolCallBlocks.toList()
+
     fun reasoningText(): String {
         val raw = if (nativeReasoning.isNotEmpty()) nativeReasoning.toString() else inlineReasoning.toString()
-        // A literal <think> tag must never reach the renderer.
-        return if (raw.contains("<think>", ignoreCase = true) || raw.contains("</think>", ignoreCase = true)) {
+        return if (raw.contains(" thinking", ignoreCase = true) || raw.contains("</think>", ignoreCase = true)) {
             THINK_TAG_REGEX.replace(raw, "")
         } else {
             raw
         }
     }
 
-    /** Answer with `<think>` blocks removed and leading blank lines trimmed. */
     fun answerText(): String = answer.toString().trimStart('\n', '\r', ' ', '\t')
 
     private fun drain() {
         while (true) {
-            if (!inThink) {
-                val open = indexOfToken(tail, OPEN)
-                val close = indexOfToken(tail, CLOSE)
-                when {
-                    open == -1 && close == -1 -> {
-                        emitTail(answer, holdBack(tail, OPEN, CLOSE))
+            when {
+                inThink -> {
+                    val close = indexOfToken(tail, CLOSE)
+                    if (close >= 0) {
+                        inlineReasoning.append(tail, 0, close)
+                        tail.delete(0, close + CLOSE.length)
+                        inThink = false
+                    } else {
+                        emitTail(inlineReasoning, holdBack(tail, CLOSE))
                         return
                     }
+                }
 
-                    close == -1 || (open != -1 && open < close) -> {
-                        answer.append(tail, 0, open)
-                        tail.delete(0, open + OPEN.length)
-                        inThink = true
-                    }
-
-                    else -> {
-                        // A stray closing tag before any opening tag: drop it.
-                        answer.append(tail, 0, close)
-                        tail.delete(0, close + CLOSE.length)
+                inToolCall -> {
+                    val close = indexOfToken(tail, TOOL_CLOSE)
+                    if (close >= 0) {
+                        toolCallBuffer.append(tail, 0, close)
+                        tail.delete(0, close + TOOL_CLOSE.length)
+                        toolCallBlocks.add(toolCallBuffer.toString())
+                        toolCallBuffer.clear()
+                        inToolCall = false
+                    } else {
+                        emitTail(toolCallBuffer, holdBack(tail, TOOL_CLOSE))
+                        return
                     }
                 }
-            } else {
-                val close = indexOfToken(tail, CLOSE)
-                if (close >= 0) {
-                    inlineReasoning.append(tail, 0, close)
-                    tail.delete(0, close + CLOSE.length)
-                    inThink = false
-                } else {
-                    emitTail(inlineReasoning, holdBack(tail, CLOSE))
-                    return
+
+                else -> {
+                    val candidates = listOf(
+                        OPEN to indexOfToken(tail, OPEN),
+                        TOOL_OPEN to indexOfToken(tail, TOOL_OPEN),
+                        CLOSE to indexOfToken(tail, CLOSE),
+                        TOOL_CLOSE to indexOfToken(tail, TOOL_CLOSE),
+                    ).filter { it.second >= 0 }
+                    if (candidates.isEmpty()) {
+                        emitTail(answer, holdBack(tail, OPEN, CLOSE, TOOL_OPEN, TOOL_CLOSE))
+                        return
+                    }
+                    val (token, index) = candidates.minBy { it.second }
+                    answer.append(tail, 0, index)
+                    tail.delete(0, index + token.length)
+                    when (token) {
+                        OPEN -> inThink = true
+                        TOOL_OPEN -> inToolCall = true
+                        // Stray closing tags are dropped.
+                    }
                 }
             }
         }
@@ -106,7 +124,6 @@ class ThinkingParser {
         }
     }
 
-    /** Longest suffix of [text] that is a prefix of one of [tokens]. */
     private fun holdBack(text: StringBuilder, vararg tokens: String): Int {
         val maxHold = (tokens.maxOf { it.length } - 1).coerceAtLeast(0)
         val limit = minOf(maxHold, text.length)
@@ -141,14 +158,12 @@ class ThinkingParser {
     }
 
     companion object {
-        private const val OPEN = "<think>"
+        private const val OPEN = " thinking"
         private const val CLOSE = "</think>"
+        private const val TOOL_OPEN = "<tool_call>"
+        private const val TOOL_CLOSE = "</tool_call>"
         private val THINK_TAG_REGEX = Regex("(?i)</?think>")
 
-        /**
-         * Whole-string split for messages loaded from Room: returns
-         * (reasoning, answer).
-         */
         fun splitStored(content: String, nativeReasoning: String?): Pair<String, String> {
             val parser = ThinkingParser()
             if (!nativeReasoning.isNullOrBlank()) parser.addReasoningDelta(nativeReasoning)

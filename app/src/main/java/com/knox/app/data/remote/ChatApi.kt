@@ -1,5 +1,6 @@
 package com.knox.app.data.remote
 
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -20,9 +21,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 
-/** A single SSE chunk from a streaming chat completion. */
+/** A tool-call delta from one SSE chunk. `index` may be missing. */
 data class ToolCallDelta(
-    val index: Int,
+    val index: Int?,
     val id: String?,
     val name: String?,
     val arguments: String?,
@@ -33,6 +34,7 @@ sealed interface StreamEvent {
         val content: String?,
         val reasoning: String?,
         val toolCalls: List<ToolCallDelta> = emptyList(),
+        val finishReason: String? = null,
     ) : StreamEvent
 
     data object Completed : StreamEvent
@@ -83,10 +85,12 @@ class ChatApi(
             .post(requestJson.toRequestBody(JSON_MEDIA))
             .build()
 
+        RequestLog.start(request.url.toString(), requestJson)
         val call = client.newCall(request)
         val job = launch(Dispatchers.IO) {
             try {
                 val response = call.execute()
+                RequestLog.setStatus(response.code)
                 if (!response.isSuccessful) {
                     val code = response.code
                     val statusMessage = response.message
@@ -115,47 +119,82 @@ class ChatApi(
             val dataBuffer = StringBuilder()
             while (true) {
                 val line = source.readUtf8Line() ?: break
+                RequestLog.recordLine(line)
                 when {
-                    line.startsWith("data:") -> dataBuffer.append(line.removePrefix("data:").trim())
+                    line.startsWith("data:") -> dataBuffer.append(line.removePrefix("data:").trim()).append('\n')
                     line.isEmpty() -> {
                         if (dataBuffer.isNotEmpty()) {
-                            emit(parsePayload(dataBuffer.toString()))
+                            emit(parsePayload(dataBuffer.toString().trim()))
                             dataBuffer.clear()
                         }
                     }
                 }
             }
             if (dataBuffer.isNotEmpty()) {
-                emit(parsePayload(dataBuffer.toString()))
+                emit(parsePayload(dataBuffer.toString().trim()))
             }
         }
     }
 
+    /**
+     * Reads content, reasoning and tool_calls independently from every chunk.
+     * Tool calls are never gated on content/reasoning being absent.
+     */
     private fun parsePayload(payload: String): StreamEvent {
         if (payload == "[DONE]") return StreamEvent.Completed
         return try {
             val root = json.parseToJsonElement(payload) as? JsonObject ?: return StreamEvent.Completed
-            val choices = root["choices"] as? JsonArray ?: return StreamEvent.Completed
-            val delta = (choices.firstOrNull() as? JsonObject)?.get("delta") as? JsonObject
-                ?: return StreamEvent.Completed
-            val content = delta["content"].stringOrNull()
-            val reasoning = delta["reasoning_content"].stringOrNull()
-                ?: delta["reasoning"].stringOrNull()
-            val toolCalls = (delta["tool_calls"] as? JsonArray)?.mapNotNull { element ->
-                val obj = element as? JsonObject ?: return@mapNotNull null
-                val index = (obj["index"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
-                val function = obj["function"] as? JsonObject
-                ToolCallDelta(
-                    index = index,
-                    id = obj["id"].stringOrNull(),
-                    name = function?.get("name").stringOrNull(),
-                    arguments = function?.get("arguments").stringOrNull(),
-                )
-            }.orEmpty()
-            if (content == null && reasoning == null && toolCalls.isEmpty()) return StreamEvent.Completed
-            StreamEvent.Delta(content, reasoning, toolCalls)
+            val choices = root["choices"] as? JsonArray
+            if (choices == null || choices.isEmpty()) return StreamEvent.Completed
+            val choice = choices.firstOrNull() as? JsonObject ?: return StreamEvent.Completed
+            val delta = (choice["delta"] as? JsonObject) ?: (choice["message"] as? JsonObject)
+            val finishReason = choice["finish_reason"].stringOrNull()
+            val content = delta?.get("content").textContent()
+            val reasoning = delta?.get("reasoning_content").stringOrNull()
+                ?: delta?.get("reasoning").stringOrNull()
+            val toolCalls = parseToolCallDeltas(delta?.get("tool_calls"))
+            if (content == null && reasoning == null && toolCalls.isEmpty() && finishReason == null) {
+                return StreamEvent.Completed
+            }
+            StreamEvent.Delta(content, reasoning, toolCalls, finishReason)
         } catch (t: Throwable) {
+            Log.e("ChatApi", "Could not parse SSE payload: " + (t.message ?: ""), t)
             StreamEvent.Completed
+        }
+    }
+
+    private fun parseToolCallDeltas(element: JsonElement?): List<ToolCallDelta> {
+        val array = element as? JsonArray ?: return emptyList()
+        return array.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val function = obj["function"] as? JsonObject
+            val index = (obj["index"] as? JsonPrimitive)
+                ?.takeIf { it !is JsonNull }
+                ?.content
+                ?.toIntOrNull()
+            ToolCallDelta(
+                index = index,
+                id = obj["id"].stringOrNull(),
+                name = function?.get("name").stringOrNull(),
+                arguments = function?.get("arguments").argumentsString(),
+            )
+        }
+    }
+
+    private fun JsonElement?.textContent(): String? {
+        if (this == null || this is JsonNull) return null
+        return when (this) {
+            is JsonPrimitive -> content
+            is JsonArray -> mapNotNull { (it as? JsonObject)?.get("text").stringOrNull() }.joinToString("")
+            else -> null
+        }
+    }
+
+    private fun JsonElement?.argumentsString(): String? {
+        if (this == null || this is JsonNull) return null
+        return when (this) {
+            is JsonPrimitive -> content
+            else -> toString()
         }
     }
 
@@ -233,7 +272,6 @@ class ChatApi(
         else -> "HTTP $code: $message"
     }
 
-    /** Pulls a human message out of an OpenAI-style error body, if possible. */
     private fun extractErrorDetail(body: String): String {
         val trimmed = body.trim()
         if (trimmed.isEmpty()) return ""

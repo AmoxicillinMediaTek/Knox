@@ -12,6 +12,7 @@ import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
 import com.knox.app.data.prefs.AppSettings
 import com.knox.app.data.prefs.SettingsRepository
+import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
@@ -39,9 +40,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -93,6 +98,9 @@ class ChatViewModel(
     private val _toolsNote = MutableStateFlow<String?>(null)
     val toolsNote: StateFlow<String?> = _toolsNote.asStateFlow()
 
+    private val _turnNotice = MutableStateFlow<String?>(null)
+    val turnNotice: StateFlow<String?> = _turnNotice.asStateFlow()
+
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -109,12 +117,14 @@ class ChatViewModel(
     fun selectChat(id: Long?) {
         streamJob?.cancel()
         _toolsNote.value = null
+        _turnNotice.value = null
         _activeChatId.value = if (id != null && id > 0L) id else null
     }
 
     fun newChat() {
         streamJob?.cancel()
         _toolsNote.value = null
+        _turnNotice.value = null
         _activeChatId.value = null
     }
 
@@ -146,6 +156,7 @@ class ChatViewModel(
         if (starting || streamJob?.isActive == true) return
         starting = true
         _toolsNote.value = null
+        _turnNotice.value = null
 
         // Persist on IO in viewModelScope so the chat survives navigation and Stop.
         viewModelScope.launch(Dispatchers.IO) {
@@ -226,13 +237,19 @@ class ChatViewModel(
         val tools = AgentTools(workspace, shell, KnoxJson)
 
         var rounds = 0
+        var completed = false
         try {
             while (rounds < MAX_ROUNDS) {
                 rounds++
-                val round = streamRound(chatId, params)
+                val round = streamRound(chatId, params.copy(allowToolsFallback = rounds == 1))
                 if (round.failure != null) {
+                    _turnNotice.value = round.failure
                     _events.tryEmit(round.failure)
                     break
+                }
+                val empty = round.content.isBlank() && round.reasoning.isBlank() && round.toolCalls.isEmpty()
+                if (empty) {
+                    _turnNotice.value = "The model returned an empty response."
                 }
                 chatRepository.addAssistantMessage(
                     chatId = chatId,
@@ -242,18 +259,23 @@ class ChatViewModel(
                     toolCallsJson = round.toolCallsJson,
                 )
                 chatRepository.finalizeTitleIfTemporary(chatId)
-                if (round.toolCalls.isEmpty()) break
-
-                _streaming.value = StreamingState()
+                if (round.toolCalls.isEmpty()) {
+                    completed = true
+                    break
+                }
+                // Keep streaming for the whole turn; clear only the round's text.
+                _streaming.value = StreamingState(active = true)
                 executeTools(chatId, tools, round.toolCalls)
             }
-            if (rounds >= MAX_ROUNDS) {
+            if (!completed && rounds >= MAX_ROUNDS) {
+                _turnNotice.value = "Stopped after $MAX_ROUNDS tool rounds."
                 _events.tryEmit("Stopped after $MAX_ROUNDS tool rounds.")
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Exception) {
             Log.e(TAG, "Assistant loop failed", t)
+            _turnNotice.value = "Request failed: ${t.message ?: t.javaClass.simpleName}"
             _events.tryEmit(t.message ?: "Request failed.")
         } finally {
             _streaming.value = StreamingState()
@@ -264,9 +286,10 @@ class ChatViewModel(
         val startedAt = System.currentTimeMillis()
         _streaming.value = StreamingState(active = true, startedAt = startedAt)
         val parser = ThinkingParser()
-        val calls = sortedMapOf<Int, ToolCallAcc>()
+        val calls = linkedMapOf<Int, ToolCallAcc>()
         var answerStarted = false
         var thinkingMs: Long? = null
+        var lastFinishReason: String? = null
         var failure: String? = null
 
         try {
@@ -275,10 +298,26 @@ class ChatViewModel(
                     is StreamEvent.Delta -> {
                         event.reasoning?.let { parser.addReasoningDelta(it) }
                         event.content?.let { parser.addContentDelta(it) }
+                        event.finishReason?.let { lastFinishReason = it }
                         event.toolCalls.forEach { delta ->
-                            val acc = calls.getOrPut(delta.index) { ToolCallAcc() }
-                            delta.id?.let { acc.id = it }
-                            delta.name?.let { acc.name = it }
+                            val index = delta.index
+                            val existing = index?.let { calls[it] }
+                            val startsNew = existing == null ||
+                                (delta.id != null && existing.id != null && delta.id != existing.id)
+                            val acc: ToolCallAcc
+                            if (startsNew) {
+                                val newIndex = when {
+                                    index == null -> (calls.keys.maxOrNull() ?: -1) + 1
+                                    calls.containsKey(index) -> (calls.keys.maxOrNull() ?: index) + 1
+                                    else -> index
+                                }
+                                acc = ToolCallAcc()
+                                calls[newIndex] = acc
+                            } else {
+                                acc = existing!!
+                            }
+                            if (acc.id.isNullOrBlank()) delta.id?.let { acc.id = it }
+                            delta.name?.takeIf { it.isNotBlank() }?.let { acc.name = it }
                             delta.arguments?.let { acc.arguments.append(it) }
                         }
                         val answer = parser.answerText()
@@ -311,13 +350,20 @@ class ChatViewModel(
             _streaming.value = StreamingState()
             throw ce
         } catch (t: Exception) {
-            failure = t.message ?: "Request failed."
+            Log.e(TAG, "Stream round failed", t)
+            failure = "Request failed: ${t.message ?: t.javaClass.simpleName}"
         }
 
         parser.finish()
-        val toolCalls = calls.entries.map { (index, acc) ->
-            ToolCall(acc.id ?: "call_$index", acc.name, acc.arguments.toString())
+        val nativeCalls = calls.entries.map { (_, acc) ->
+            ToolCall(
+                id = acc.id ?: generateCallId(),
+                name = acc.name,
+                arguments = acc.arguments.toString(),
+            )
         }.filter { it.name.isNotBlank() }
+        val toolCalls = if (nativeCalls.isNotEmpty()) nativeCalls else parseTextToolCalls(parser.toolCallBlocks())
+        RequestLog.recordRound(toolCalls.map { it.name }, lastFinishReason)
 
         return RoundData(
             content = parser.answerText(),
@@ -361,6 +407,17 @@ class ChatViewModel(
                     chatRepository.updateToolMessage(messageId, "Cancelled by user", "cancelled")
                 }
                 throw ce
+            } catch (t: Exception) {
+                Log.e(TAG, "Tool execution failed", t)
+                done.set(true)
+                runCatching {
+                    chatRepository.updateToolMessage(
+                        messageId,
+                        "Tool call failed: ${t.message ?: t.javaClass.simpleName}",
+                        "error",
+                    )
+                }
+                _turnNotice.value = "Tool call failed: ${t.message ?: t.javaClass.simpleName}"
             } finally {
                 done.set(true)
                 updater.cancel()
@@ -380,6 +437,28 @@ class ChatViewModel(
             }
         }
     }.toString()
+
+    private fun generateCallId(): String =
+        "call_" + UUID.randomUUID().toString().replace("-", "").take(8)
+
+    private fun parseTextToolCalls(blocks: List<String>): List<ToolCall> {
+        if (blocks.isEmpty()) return emptyList()
+        val validTools = setOf("bash", "read", "write", "edit", "present_files")
+        return blocks.mapNotNull { block ->
+            val obj = runCatching { KnoxJson.parseToJsonElement(block) as? JsonObject }.getOrNull()
+                ?: return@mapNotNull null
+            val nameElement = obj["name"]
+            val name = if (nameElement is JsonPrimitive && nameElement !is JsonNull) nameElement.content else null
+            if (name == null || name !in validTools) return@mapNotNull null
+            val argsElement = obj["arguments"]
+            val arguments = when (argsElement) {
+                null, is JsonNull -> "{}"
+                is JsonPrimitive -> argsElement.content
+                else -> argsElement.toString()
+            }
+            ToolCall(generateCallId(), name, arguments)
+        }
+    }
 
     private fun capOutput(text: String): String {
         if (text.length <= MAX_OUTPUT) return text

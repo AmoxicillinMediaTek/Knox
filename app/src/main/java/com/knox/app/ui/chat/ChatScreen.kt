@@ -109,6 +109,7 @@ fun ChatScreen(
     val alpineState by container.alpineManager.state.collectAsStateWithLifecycle()
     val workspace by viewModel.workspace.collectAsStateWithLifecycle()
     val toolsNote by viewModel.toolsNote.collectAsStateWithLifecycle()
+    val turnNotice by viewModel.turnNotice.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { viewModel.events.collect { context.toast(it) } }
 
@@ -238,6 +239,7 @@ fun ChatScreen(
                         streaming = streaming,
                         workspace = workspace,
                         toolsNote = toolsNote,
+                        turnNotice = turnNotice,
                         showEmpty = messages.isEmpty() && !streaming.active,
                         noProviders = providers.isEmpty(),
                         editingMessageId = editingMessage?.id,
@@ -447,6 +449,7 @@ private fun MessageList(
     streaming: com.knox.app.vm.StreamingState,
     workspace: java.io.File?,
     toolsNote: String?,
+    turnNotice: String?,
     showEmpty: Boolean,
     noProviders: Boolean,
     editingMessageId: Long?,
@@ -522,6 +525,7 @@ private fun MessageList(
                 is ChatRow.Turn -> AiTurnRow(
                     entries = row.messages,
                     workspace = workspace,
+                    actionsVisible = !streamingActive,
                     onCopy = onCopy,
                     onSelect = onSelect,
                     onShare = onShare,
@@ -529,19 +533,26 @@ private fun MessageList(
                     onOpenFile = onOpenFile,
                     onDownloadAlpine = onDownloadAlpine,
                     toolsNote = if (!streamingActive && row == lastRow) toolsNote else null,
+                    notice = if (row == lastRow) turnNotice else null,
                 )
             }
         }
-        if (streamingActive) {
+        if (streamingActive && (streaming.content.isNotBlank() || streaming.reasoning.isNotBlank() || turnNotice != null)) {
             item(key = "streaming") {
                 Column(Modifier.fillMaxWidth()) {
-                    StreamingMessageRow(
-                        state = streaming,
-                        onCopyCode = onCopy,
-                    )
+                    if (streaming.content.isNotBlank() || streaming.reasoning.isNotBlank()) {
+                        StreamingMessageRow(
+                            state = streaming,
+                            onCopyCode = onCopy,
+                        )
+                    }
                     if (!toolsNote.isNullOrBlank()) {
                         Spacer(Modifier.height(6.dp))
                         KText(toolsNote, color = KnoxTheme.colors.textSecondary, style = KnoxTheme.typography.small)
+                    }
+                    if (!turnNotice.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        KText(turnNotice, color = KnoxTheme.colors.danger, style = KnoxTheme.typography.small)
                     }
                 }
             }
