@@ -35,6 +35,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
 import com.knox.app.linux.AlpineState
 import com.knox.app.ui.components.CardContainer
+import com.knox.app.ui.components.DiagnosticsCard
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
@@ -122,12 +123,12 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
                     Column(Modifier.padding(18.dp)) {
                         KText("Install failed", color = colors.danger, style = KnoxTheme.typography.row)
                         Spacer(Modifier.height(8.dp))
-                        SelectionContainer {
-                            KText(current.message, color = colors.textSecondary, style = KnoxTheme.typography.small)
-                        }
+                        DiagnosticsCard(summary = current.message, report = current.report)
                         Spacer(Modifier.height(14.dp))
                         Row {
                             KnoxButton("Retry", { manager.install() })
+                            Spacer(Modifier.width(8.dp))
+                            KnoxButton("Reinstall", { manager.reinstall() }, filled = false)
                             Spacer(Modifier.width(8.dp))
                             KnoxButton("Delete", { showDelete = true }, filled = false, danger = true)
                         }

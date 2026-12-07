@@ -228,6 +228,7 @@ fun ChatScreen(
                         onDownload = { container.alpineManager.install() },
                         onCancel = { container.alpineManager.cancel() },
                         onHide = { viewModel.setAlpineBannerHidden(true) },
+                        onReinstall = { container.alpineManager.reinstall() },
                     )
                 }
                 Box(Modifier.weight(1f)) {

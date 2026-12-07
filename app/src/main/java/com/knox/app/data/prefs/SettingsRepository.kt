@@ -27,6 +27,7 @@ data class AppSettings(
     val activeProviderId: Long = -1L,
     val activeModelId: String = "",
     val alpineBannerHidden: Boolean = false,
+    val alpineProotConfig: String = "NORMAL",
 ) {
     val hasActiveModel: Boolean get() = activeProviderId > 0L && activeModelId.isNotBlank()
 }
@@ -46,6 +47,7 @@ class SettingsRepository(private val context: Context) {
         val activeModel = stringPreferencesKey("active_model")
         val needsPromptReasoning = stringSetPreferencesKey("needs_prompt_reasoning")
         val alpineBannerHidden = booleanPreferencesKey("alpine_banner_hidden")
+        val alpineProotConfig = stringPreferencesKey("alpine_proot_config")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -60,6 +62,7 @@ class SettingsRepository(private val context: Context) {
             activeProviderId = prefs[Keys.activeProvider] ?: -1L,
             activeModelId = prefs[Keys.activeModel] ?: "",
             alpineBannerHidden = prefs[Keys.alpineBannerHidden] ?: false,
+            alpineProotConfig = prefs[Keys.alpineProotConfig] ?: "NORMAL",
         )
     }
 
@@ -89,6 +92,12 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAlpineBannerHidden(value: Boolean) =
         context.settingsDataStore.edit { it[Keys.alpineBannerHidden] = value }
+
+    suspend fun getAlpineProotConfig(): String =
+        context.settingsDataStore.data.first()[Keys.alpineProotConfig] ?: "NORMAL"
+
+    suspend fun setAlpineProotConfig(value: String) =
+        context.settingsDataStore.edit { it[Keys.alpineProotConfig] = value }
 
     /**
      * Whether the hidden thinking instruction should be sent for a model keyed

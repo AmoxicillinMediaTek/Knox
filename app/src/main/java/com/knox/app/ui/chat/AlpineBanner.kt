@@ -22,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.knox.app.linux.AlpineState
+import com.knox.app.ui.components.DiagnosticsCard
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.theme.KnoxTheme
@@ -33,6 +34,7 @@ fun AlpineBanner(
     onDownload: () -> Unit,
     onCancel: () -> Unit,
     onHide: () -> Unit,
+    onReinstall: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
     Column(
@@ -81,15 +83,12 @@ fun AlpineBanner(
             }
 
             is AlpineState.Error -> {
-                KText(
-                    state.message,
-                    color = colors.danger,
-                    style = KnoxTheme.typography.small,
-                    modifier = Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState()),
-                )
+                DiagnosticsCard(summary = state.message, report = state.report)
                 Spacer(Modifier.height(10.dp))
                 Row {
                     KnoxButton("Retry", onDownload)
+                    Spacer(Modifier.width(8.dp))
+                    KnoxButton("Reinstall", onReinstall, filled = false)
                     Spacer(Modifier.width(8.dp))
                     KnoxButton("Hide", onHide, filled = false)
                 }

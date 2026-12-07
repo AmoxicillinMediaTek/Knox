@@ -1,60 +1,144 @@
 package com.knox.app.linux
 
 import android.content.Context
+import android.system.Os
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
+/** Which proot flags/behaviour worked during the smoke test. */
+enum class ProotConfig { NORMAL, NO_SECCOMP, NO_SECCOMP_NO_OPTS }
+
 data class ProotResult(
     val exitCode: Int,
     val output: String,
     val timedOut: Boolean,
     val error: String? = null,
+    val argv: List<String> = emptyList(),
+    val env: Map<String, String> = emptyMap(),
 )
 
+data class ProotVersion(val ok: Boolean, val output: String)
+
 /**
- * Runs a shell command inside Alpine through proot. proot and its loader are
- * executed from the app's native library directory (never copied).
+ * Runs commands inside Alpine through proot. proot and its loader execute from
+ * the app's native library directory. Guest paths (e.g. "/tmp/x.sh") are always
+ * passed to the guest; host paths are only used to write/delete files.
  */
 class ProotLauncher(private val context: Context) {
 
     private val rootfs: File get() = File(context.filesDir, "alpine/rootfs")
     private val nativeDir: String get() = context.applicationInfo.nativeLibraryDir
 
-    suspend fun run(
+    fun rootfsDir(): File = rootfs
+
+    /** Runs `libproot.so --version` directly and records the output. */
+    suspend fun version(): ProotVersion = withContext(Dispatchers.IO) {
+        try {
+            val builder = ProcessBuilder(File(nativeDir, "libproot.so").absolutePath, "--version")
+            builder.redirectErrorStream(true)
+            val process = builder.start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            val finished = process.waitFor(20, TimeUnit.SECONDS)
+            if (!finished) runCatching { process.destroyForcibly() }
+            val exit = try {
+                process.exitValue()
+            } catch (t: Throwable) {
+                -1
+            }
+            ProotVersion(finished && exit == 0, output.trim())
+        } catch (t: Throwable) {
+            ProotVersion(false, t.message ?: "could not start proot")
+        }
+    }
+
+    /** Smoke test as arguments (no script file): /bin/sh -c "..." */
+    suspend fun smokeTest(config: ProotConfig): ProotResult = withContext(Dispatchers.IO) {
+        val workspace = File(rootfs, "workspace").apply { mkdirs() }
+        execute(
+            workspace = workspace,
+            argvTail = listOf("/bin/sh", "-c", SMOKE_COMMAND),
+            timeoutSeconds = 60,
+            config = config,
+        )
+    }
+
+    /** Runs a bash command by writing it to a guest script and running the guest path. */
+    suspend fun runScript(
         workspace: File,
         command: String,
         timeoutSeconds: Int,
-        noSeccomp: Boolean,
+        config: ProotConfig,
+        onOutput: (String) -> Unit,
+    ): ProotResult = withContext(Dispatchers.IO) {
+        val tmpDir = File(rootfs, "tmp").apply { mkdirs() }
+        if (!tmpDir.isDirectory || !tmpDir.canWrite()) {
+            return@withContext ProotResult(
+                exitCode = 1,
+                output = "",
+                timedOut = false,
+                error = "The Alpine /tmp folder is not writable: ${tmpDir.absolutePath}",
+            )
+        }
+        val name = "knox-${UUID.randomUUID()}.sh"
+        val hostScript = File(tmpDir, name)
+        try {
+            hostScript.writeText(". /etc/knox-guard.sh\n$command\n", Charsets.UTF_8)
+            hostScript.setReadable(true, false)
+            runCatching { Os.chmod(hostScript.absolutePath, 420) } // 0644
+            if (!hostScript.exists()) {
+                return@withContext ProotResult(1, "", false, "Could not write the command script")
+            }
+            // Only the guest path is passed as an argument.
+            execute(
+                workspace = workspace,
+                argvTail = listOf("/bin/sh", "/tmp/$name"),
+                timeoutSeconds = timeoutSeconds,
+                config = config,
+                onOutput = onOutput,
+            )
+        } finally {
+            hostScript.delete()
+        }
+    }
+
+    private suspend fun execute(
+        workspace: File,
+        argvTail: List<String>,
+        timeoutSeconds: Int,
+        config: ProotConfig,
         onOutput: (String) -> Unit = {},
     ): ProotResult = withContext(Dispatchers.IO) {
-        val root = rootfs
-        val tmpDir = File(root, "tmp").apply { mkdirs() }
-        val script = File(tmpDir, "knox-${UUID.randomUUID()}.sh")
-        try {
-            script.writeText(". /etc/knox-guard.sh\n$command\n")
-        } catch (t: Throwable) {
-            return@withContext ProotResult(1, "", false, "Could not write command script: ${t.message}")
+        val tmpDir = File(rootfs, "tmp").apply { mkdirs() }
+        val prootTmp = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
+        if (!tmpDir.isDirectory || !tmpDir.canWrite() || !prootTmp.isDirectory || !prootTmp.canWrite()) {
+            return@withContext ProotResult(
+                exitCode = 1,
+                output = "",
+                timedOut = false,
+                error = "proot temp folders are not writable",
+            )
         }
 
+        val argv = baseCommand(workspace, config) + argvTail
+        val env = baseEnv(prootTmp, config)
         val process = try {
-            buildProcess(workspace, script, noSeccomp)
+            buildProcess(workspace, argv, env)
         } catch (t: Throwable) {
-            script.delete()
-            return@withContext ProotResult(1, "", false, "Could not start proot: ${t.message}")
+            return@withContext ProotResult(1, "", false, "Could not start proot: ${t.message}", argv, env)
         }
 
-        val cancellation = coroutineContext[Job]?.invokeOnCompletion {
+        val cancellation = currentCoroutineContext()[Job]?.invokeOnCompletion {
             runCatching { process.destroyForcibly() }
         }
 
         try {
             val output = StringBuilder()
-            // Read stdout+stderr concurrently while waiting, so a full pipe never deadlocks.
             val reader = launch(Dispatchers.IO) {
                 try {
                     process.inputStream.bufferedReader().use { readerStream ->
@@ -86,49 +170,60 @@ class ProotLauncher(private val context: Context) {
             } else {
                 body + (if (body.isNotEmpty()) "\n" else "") + "Command timed out after ${timeoutSeconds}s"
             }
-            ProotResult(exitCode, text, !finished)
+            ProotResult(exitCode, text, !finished, null, argv, env)
         } finally {
             cancellation?.dispose()
             runCatching { if (process.isAlive) process.destroyForcibly() }
-            script.delete()
         }
     }
 
-    private fun buildProcess(workspace: File, script: File, noSeccomp: Boolean): Process {
+    private fun baseCommand(workspace: File, config: ProotConfig): List<String> {
         val proot = File(nativeDir, "libproot.so")
-        val loader = File(nativeDir, "libproot-loader.so")
-        val prootTmp = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
-
-        val command = listOf(
-            proot.absolutePath,
-            "--kill-on-exit",
-            "--link2symlink",
-            "-0",
-            "-r", rootfs.absolutePath,
-            "-b", "/dev",
-            "-b", "/proc",
-            "-b", "/sys",
-            "-b", "${workspace.absolutePath}:/workspace",
-            "-w", "/workspace",
-            "/bin/sh", script.absolutePath,
+        val command = mutableListOf(proot.absolutePath, "--kill-on-exit")
+        if (config != ProotConfig.NO_SECCOMP_NO_OPTS) {
+            command.add("--link2symlink")
+            command.add("-0")
+        }
+        command.addAll(
+            listOf(
+                "-r", rootfs.absolutePath,
+                "-b", "/dev",
+                "-b", "/proc",
+                "-b", "/sys",
+                "-b", "${workspace.absolutePath}:/workspace",
+                "-w", "/workspace",
+            ),
         )
+        return command
+    }
 
-        val builder = ProcessBuilder(command)
+    private fun baseEnv(prootTmp: File, config: ProotConfig): Map<String, String> {
+        val loader = File(nativeDir, "libproot-loader.so")
+        val env = mutableMapOf(
+            "PROOT_TMP_DIR" to prootTmp.absolutePath,
+            "PROOT_LOADER" to loader.absolutePath,
+            "LD_LIBRARY_PATH" to nativeDir,
+            "HOME" to "/workspace",
+            "PATH" to "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "TERM" to "xterm-256color",
+            "LANG" to "C.UTF-8",
+            "TMPDIR" to "/tmp",
+        )
+        if (config != ProotConfig.NORMAL) env["PROOT_NO_SECCOMP"] = "1"
+        return env
+    }
+
+    private fun buildProcess(workspace: File, argv: List<String>, env: Map<String, String>): Process {
+        val builder = ProcessBuilder(argv)
         builder.directory(workspace)
         builder.redirectErrorStream(true)
-
-        val env = builder.environment()
-        env.clear()
-        env["PROOT_TMP_DIR"] = prootTmp.absolutePath
-        env["PROOT_LOADER"] = loader.absolutePath
-        env["LD_LIBRARY_PATH"] = nativeDir
-        env["HOME"] = "/workspace"
-        env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        env["TERM"] = "xterm-256color"
-        env["LANG"] = "C.UTF-8"
-        env["TMPDIR"] = "/tmp"
-        if (noSeccomp) env["PROOT_NO_SECCOMP"] = "1"
-
+        val environment = builder.environment()
+        environment.clear()
+        environment.putAll(env)
         return builder.start()
+    }
+
+    companion object {
+        const val SMOKE_COMMAND = "echo knox-ok; uname -m; cat /etc/alpine-release"
     }
 }

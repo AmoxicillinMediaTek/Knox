@@ -42,7 +42,7 @@ class AppContainer(context: Context) {
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val workspaceManager: WorkspaceManager = WorkspaceManager(appContext)
-    val alpineManager: AlpineManager = AlpineManager(appContext, appScope)
+    val alpineManager: AlpineManager = AlpineManager(appContext, appScope, settingsRepository)
     private val prootLauncher: ProotLauncher = ProotLauncher(appContext)
     val alpineShell: AlpineShell = AlpineShell(alpineManager, prootLauncher)
 

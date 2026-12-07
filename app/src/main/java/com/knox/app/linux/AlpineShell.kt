@@ -4,7 +4,7 @@ import com.knox.app.tools.BashExecutor
 import com.knox.app.tools.BashResult
 import java.io.File
 
-/** Bridges the bash tool to proot, reusing the Alpine install state. */
+/** Bridges the bash tool to proot, reusing the Alpine install state/config. */
 class AlpineShell(
     private val manager: AlpineManager,
     private val launcher: ProotLauncher,
@@ -18,13 +18,8 @@ class AlpineShell(
         timeoutSeconds: Int,
         onOutput: (String) -> Unit,
     ): BashResult {
-        val result = launcher.run(
-            workspace = workspace,
-            command = command,
-            timeoutSeconds = timeoutSeconds,
-            noSeccomp = manager.noSeccompEnabled,
-            onOutput = onOutput,
-        )
+        val config = manager.prootConfig()
+        val result = launcher.runScript(workspace, command, timeoutSeconds, config, onOutput)
         return BashResult(result.exitCode, result.output, result.timedOut, result.error)
     }
 }
