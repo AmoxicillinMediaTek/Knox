@@ -1,5 +1,6 @@
 package com.knox.app.vm
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.knox.app.data.db.ChatEntity
@@ -15,6 +16,7 @@ import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
 import com.knox.app.data.repo.ProviderRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -25,7 +27,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -75,13 +76,14 @@ class ChatViewModel(
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     val searchResults: StateFlow<List<ChatEntity>> = _searchQuery
-        .flatMapLatest { query -> flow { emit(chatRepository.searchChats(query)) } }
+        .flatMapLatest { query -> chatRepository.observeChatsFiltered(query.trim()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val events: SharedFlow<String> = _events
 
     private var streamJob: Job? = null
+    private var starting = false
 
     fun selectChat(id: Long?) {
         streamJob?.cancel()
@@ -118,16 +120,39 @@ class ChatViewModel(
         attachments: List<StoredAttachment>,
         editFromIndex: Int?,
     ) {
-        if (streamJob?.isActive == true) return
-        streamJob = viewModelScope.launch {
-            val chatId = chatRepository.ensureChat(_activeChatId.value)
-            if (_activeChatId.value != chatId) _activeChatId.value = chatId
-            if (editFromIndex != null) {
-                chatRepository.truncateFrom(chatId, editFromIndex)
+        if (starting || streamJob?.isActive == true) return
+        starting = true
+
+        // Persist on IO in viewModelScope so the chat survives navigation and Stop.
+        viewModelScope.launch(Dispatchers.IO) {
+            val chatId = try {
+                val existingId = _activeChatId.value?.takeIf { it > 0L }
+                if (existingId != null) {
+                    if (editFromIndex != null) chatRepository.truncateFrom(existingId, editFromIndex)
+                    chatRepository.addUserMessage(existingId, text, attachments)
+                    existingId
+                } else {
+                    // 1) insert the chat first, 2) set the active id, 3) insert the message.
+                    val newId = chatRepository.createChatWithTitle(ChatRepository.temporaryTitle(text))
+                    _activeChatId.value = newId
+                    chatRepository.addUserMessage(newId, text, attachments)
+                    newId
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Could not start conversation", t)
+                _events.tryEmit("Could not save the message.")
+                starting = false
+                return@launch
             }
-            chatRepository.addUserMessage(chatId, text, attachments)
-            streamAssistant(chatId)
+
+            starting = false
+            startStreaming(chatId)
         }
+    }
+
+    private fun startStreaming(chatId: Long) {
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch { streamAssistant(chatId) }
     }
 
     fun stop() {
@@ -212,12 +237,17 @@ class ChatViewModel(
         val text = content.trim()
         val think = reasoning.trim()
         if (text.isEmpty() && think.isEmpty()) return
-        chatRepository.addAssistantMessage(
-            chatId = chatId,
-            content = text,
-            reasoning = think.ifEmpty { null },
-            thinkingMs = if (think.isEmpty()) null else (thinkingMs ?: (System.currentTimeMillis() - startedAt)),
-        )
+        try {
+            chatRepository.addAssistantMessage(
+                chatId = chatId,
+                content = text,
+                reasoning = think.ifEmpty { null },
+                thinkingMs = if (think.isEmpty()) null else (thinkingMs ?: (System.currentTimeMillis() - startedAt)),
+            )
+            chatRepository.finalizeTitleIfTemporary(chatId)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Could not persist assistant message for chat $chatId", t)
+        }
     }
 
     fun renameChat(id: Long, title: String) {
@@ -259,5 +289,9 @@ class ChatViewModel(
 
     fun setSearchQuery(value: String) {
         _searchQuery.value = value
+    }
+
+    private companion object {
+        const val TAG = "ChatViewModel"
     }
 }

@@ -1,5 +1,6 @@
 package com.knox.app.data.repo
 
+import android.util.Log
 import com.knox.app.data.db.ChatDao
 import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageDao
@@ -44,15 +45,19 @@ class ChatRepository(
 
     fun observeChats(): Flow<List<ChatEntity>> = chatDao.observeAll()
 
+    /** Live chat list, filtered by [query] over titles and message text. */
+    fun observeChatsFiltered(query: String): Flow<List<ChatEntity>> =
+        if (query.isBlank()) chatDao.observeAll() else chatDao.observeSearch(query)
+
     fun observeMessages(chatId: Long): Flow<List<MessageEntity>> = messageDao.observeByChat(chatId)
 
-    suspend fun createChat(): Long {
+    /** Inserts a new chat with a temporary title and returns its id. */
+    suspend fun createChatWithTitle(title: String): Long {
         val now = System.currentTimeMillis()
-        return chatDao.insert(ChatEntity(title = "New chat", createdAt = now, updatedAt = now))
+        return chatDao.insert(
+            ChatEntity(title = title.ifBlank { "New chat" }, createdAt = now, updatedAt = now),
+        )
     }
-
-    suspend fun ensureChat(chatId: Long?): Long =
-        if (chatId != null && chatId > 0L) chatId else createChat()
 
     suspend fun deleteChat(id: Long) {
         messageDao.deleteByChat(id)
@@ -81,13 +86,7 @@ class ChatRepository(
                 orderIndex = count,
             ),
         )
-        val chat = chatDao.getById(chatId)
-        if (chat != null && (chat.title.isBlank() || chat.title == "New chat")) {
-            val title = text.trim().replace('\n', ' ').take(48).ifBlank { "New chat" }
-            chatDao.rename(chatId, title, now)
-        } else {
-            chatDao.touch(chatId, now)
-        }
+        chatDao.touch(chatId, now)
         return id
     }
 
@@ -174,11 +173,23 @@ class ChatRepository(
             (text.contains("unsupported") && text.contains("param"))
     }
 
-    suspend fun searchChats(query: String): List<ChatEntity> {
-        val trimmed = query.trim()
-        if (trimmed.isBlank()) return chatDao.getAll()
-        val matchingIds = messageDao.search(trimmed).map { it.chatId }.distinct().toSet()
-        return chatDao.getAll().filter { it.id in matchingIds || it.title.contains(trimmed, ignoreCase = true) }
+    /**
+     * After the first reply, replace the temporary title with a generated one,
+     * but only if the user has not renamed the chat in the meantime.
+     */
+    suspend fun finalizeTitleIfTemporary(chatId: Long) {
+        try {
+            val chat = chatDao.getById(chatId) ?: return
+            val firstUser = messageDao.getByChat(chatId)
+                .firstOrNull { Role.from(it.role) == Role.USER } ?: return
+            if (chat.title != temporaryTitle(firstUser.content)) return
+            val generated = generatedTitle(firstUser.content)
+            if (generated != chat.title) {
+                chatDao.rename(chatId, generated, System.currentTimeMillis())
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "finalizeTitleIfTemporary failed for chat $chatId", t)
+        }
     }
 
     suspend fun exportJson(): String {
@@ -288,10 +299,23 @@ class ChatRepository(
         }
     }.toString()
 
-    private companion object {
+    companion object {
+        private const val TAG = "ChatRepository"
+
         /** Hidden instruction appended to every system message; never shown in the UI. */
-        const val HIDDEN_THINKING_INSTRUCTION =
+        private const val HIDDEN_THINKING_INSTRUCTION =
             "Before answering, think step by step inside <think></think> tags, " +
                 "then give the final answer after the closing tag."
+
+        /** Temporary title shown until the first reply arrives. */
+        fun temporaryTitle(message: String): String =
+            singleLine(message).take(40).ifBlank { "New chat" }
+
+        /** Generated title applied after the first reply. */
+        fun generatedTitle(message: String): String =
+            singleLine(message).take(60).ifBlank { "New chat" }
+
+        private fun singleLine(message: String): String =
+            message.replace(Regex("\\s+"), " ").trim()
     }
 }

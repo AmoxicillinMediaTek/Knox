@@ -11,6 +11,20 @@ interface ChatDao {
     @Query("SELECT * FROM chats ORDER BY updatedAt DESC")
     fun observeAll(): Flow<List<ChatEntity>>
 
+    @Query(
+        """
+        SELECT * FROM chats
+        WHERE title LIKE '%' || :query || '%'
+           OR id IN (
+                SELECT chatId FROM messages
+                WHERE content LIKE '%' || :query || '%'
+                   OR reasoning LIKE '%' || :query || '%'
+           )
+        ORDER BY updatedAt DESC
+        """,
+    )
+    fun observeSearch(query: String): Flow<List<ChatEntity>>
+
     @Query("SELECT * FROM chats ORDER BY updatedAt DESC")
     suspend fun getAll(): List<ChatEntity>
 
