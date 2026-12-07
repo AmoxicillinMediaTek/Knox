@@ -9,10 +9,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -37,7 +35,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
@@ -47,6 +48,8 @@ import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.ShimmerText
 import com.knox.app.ui.markdown.MarkdownText
+import com.knox.app.ui.markdown.answerMarkdownStyle
+import com.knox.app.ui.markdown.reasoningMarkdownStyle
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.ThinkingParser
 import com.knox.app.util.formatSeconds
@@ -109,11 +112,13 @@ fun AssistantMessageRow(
                 reasoning = reasoning,
                 thinkingMs = message.thinkingMs,
                 thinking = false,
+                streaming = false,
+                onCopyCode = onCopyCode,
             )
             Spacer(Modifier.height(10.dp))
         }
         if (answer.isNotBlank()) {
-            MarkdownText(answer, onCopyCode = onCopyCode)
+            MarkdownText(answer, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
         }
         MessageActions(
             onCopy = { onCopy(answer) },
@@ -136,11 +141,18 @@ fun StreamingMessageRow(
                 reasoning = state.reasoning,
                 thinkingMs = state.thinkingMs,
                 thinking = !state.answerStarted,
+                streaming = true,
+                onCopyCode = onCopyCode,
             )
             Spacer(Modifier.height(10.dp))
         }
         if (state.content.isNotBlank()) {
-            MarkdownText(state.content, onCopyCode = onCopyCode)
+            MarkdownText(
+                state.content,
+                style = answerMarkdownStyle(),
+                streaming = true,
+                onCopyCode = onCopyCode,
+            )
         } else if (state.reasoning.isBlank()) {
             KText("...", color = colors.textSecondary, style = KnoxTheme.typography.body)
         }
@@ -152,6 +164,8 @@ fun ThinkingAccordion(
     reasoning: String,
     thinkingMs: Long?,
     thinking: Boolean,
+    streaming: Boolean,
+    onCopyCode: (String) -> Unit,
 ) {
     val colors = KnoxTheme.colors
     var expanded by remember { mutableStateOf(thinking) }
@@ -195,24 +209,24 @@ fun ThinkingAccordion(
             )
         }
         if (expanded) {
-            Row(
+            Box(
                 Modifier
                     .fillMaxWidth()
                     .padding(top = 8.dp)
-                    .height(IntrinsicSize.Min),
+                    .drawBehind {
+                        drawRect(
+                            color = colors.border,
+                            topLeft = Offset(0f, 0f),
+                            size = Size(2.dp.toPx(), size.height),
+                        )
+                    },
             ) {
-                Box(
-                    Modifier
-                        .width(2.dp)
-                        .fillMaxHeight()
-                        .background(colors.border),
-                )
-                Spacer(Modifier.width(12.dp))
-                KText(
-                    reasoning,
-                    color = colors.textSecondary,
-                    style = KnoxTheme.typography.body,
-                    modifier = Modifier.weight(1f),
+                MarkdownText(
+                    markdown = reasoning,
+                    modifier = Modifier.padding(start = 14.dp),
+                    style = reasoningMarkdownStyle(),
+                    streaming = streaming,
+                    onCopyCode = onCopyCode,
                 )
             }
         }

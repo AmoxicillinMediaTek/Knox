@@ -139,7 +139,9 @@ class ChatViewModel(
                     chatRepository.addUserMessage(newId, text, attachments)
                     newId
                 }
-            } catch (t: Throwable) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Exception) {
                 Log.e(TAG, "Could not start conversation", t)
                 _events.tryEmit("Could not save the message.")
                 starting = false
@@ -215,7 +217,7 @@ class ChatViewModel(
             }
             _streaming.value = StreamingState()
             throw ce
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             failure = t.message ?: "Request failed."
         }
 
@@ -244,7 +246,7 @@ class ChatViewModel(
                 parser.hasNativeReasoning -> settingsRepository.setNeedsPromptReasoning(modelKey, false)
                 !parser.hadAnyReasoning -> settingsRepository.setNeedsPromptReasoning(modelKey, true)
             }
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             Log.e(TAG, "Could not update reasoning memory for $modelKey", t)
         }
     }
@@ -267,7 +269,7 @@ class ChatViewModel(
                 thinkingMs = if (think.isEmpty()) null else (thinkingMs ?: (System.currentTimeMillis() - startedAt)),
             )
             chatRepository.finalizeTitleIfTemporary(chatId)
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             Log.e(TAG, "Could not persist assistant message for chat $chatId", t)
         }
     }

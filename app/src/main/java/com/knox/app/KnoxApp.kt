@@ -1,9 +1,16 @@
 package com.knox.app
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Process
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.knox.app.crash.CRASH_PENDING_FILE
+import com.knox.app.crash.CrashActivity
+import com.knox.app.crash.CrashReport
 import com.knox.app.data.crypto.CryptoManager
 import com.knox.app.data.db.KnoxDatabase
 import com.knox.app.data.export.KnoxJson
@@ -15,6 +22,7 @@ import com.knox.app.vm.ChatViewModel
 import com.knox.app.vm.ProvidersViewModel
 import com.knox.app.vm.SettingsViewModel
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 class AppContainer(context: Context) {
@@ -58,11 +66,83 @@ class AppContainer(context: Context) {
 }
 
 class KnoxApp : Application() {
+
     lateinit var container: AppContainer
         private set
 
+    /** The handler that was installed before ours (kept for reference). */
+    private var previousHandler: Thread.UncaughtExceptionHandler? = null
+
     override fun onCreate() {
         super.onCreate()
+
+        if (isCrashProcess()) {
+            // In the crash process do nothing but die if we crash again.
+            Thread.setDefaultUncaughtExceptionHandler { _, _ -> Process.killProcess(Process.myPid()) }
+            return
+        }
+
         container = AppContainer(this)
+        installCrashHandler()
+        openPendingCrashIfAny()
+    }
+
+    private fun isCrashProcess(): Boolean {
+        val name = currentProcessName()
+        return name != null && name.endsWith(CRASH_PROCESS_SUFFIX)
+    }
+
+    private fun currentProcessName(): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            return Application.getProcessName()
+        }
+        val pid = Process.myPid()
+        val manager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+        return manager.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName
+    }
+
+    private fun installCrashHandler() {
+        previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val report = CrashReport.build(this, thread, throwable)
+                File(filesDir, CRASH_PENDING_FILE).writeText(report)
+                startActivity(
+                    Intent(this, CrashActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    },
+                )
+            } catch (t: Throwable) {
+                // The handler must never throw.
+            }
+            try {
+                Process.killProcess(Process.myPid())
+                System.exit(10)
+            } catch (t: Throwable) {
+                // Ignore.
+            }
+        }
+    }
+
+    /**
+     * If a pending crash report survived (the crash page could not be shown),
+     * open the crash page once now.
+     */
+    private fun openPendingCrashIfAny() {
+        try {
+            if (File(filesDir, CRASH_PENDING_FILE).exists()) {
+                startActivity(
+                    Intent(this, CrashActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    },
+                )
+            }
+        } catch (t: Throwable) {
+            // Ignore.
+        }
+    }
+
+    private companion object {
+        const val CRASH_PROCESS_SUFFIX = ":crash"
     }
 }

@@ -4,7 +4,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.remote.ApiException
 import com.knox.app.data.repo.ProviderRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -88,25 +90,26 @@ class ProvidersViewModel(
         }
         _editor.update { it?.copy(loading = true, status = null, error = null) }
         viewModelScope.launch {
-            runCatching { repository.loadModels(state.baseUrl, state.apiKey) }
-                .onSuccess { ids ->
-                    val custom = state.models.filter { it.isCustom }
-                    val customIds = custom.map { it.modelId }.toSet()
-                    val existing = state.models.associateBy { it.modelId }
-                    val loaded = ids
-                        .filter { it !in customIds }
-                        .map { EditorModel(it, existing[it]?.enabled ?: true, isCustom = false) }
-                    _editor.update {
-                        it?.copy(
-                            loading = false,
-                            models = custom + loaded,
-                            status = "${loaded.size} models loaded",
-                        )
-                    }
+            try {
+                val ids = repository.loadModels(state.baseUrl, state.apiKey)
+                val custom = state.models.filter { it.isCustom }
+                val customIds = custom.map { it.modelId }.toSet()
+                val existing = state.models.associateBy { it.modelId }
+                val loaded = ids
+                    .filter { it !in customIds }
+                    .map { EditorModel(it, existing[it]?.enabled ?: true, isCustom = false) }
+                _editor.update {
+                    it?.copy(
+                        loading = false,
+                        models = custom + loaded,
+                        status = "${loaded.size} models loaded",
+                    )
                 }
-                .onFailure { error ->
-                    _editor.update { it?.copy(loading = false, error = error.message ?: "Failed to load models") }
-                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: ApiException) {
+                _editor.update { it?.copy(loading = false, error = error.message ?: "Failed to load models") }
+            }
         }
     }
 

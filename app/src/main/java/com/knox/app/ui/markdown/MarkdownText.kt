@@ -18,7 +18,13 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,53 +42,98 @@ import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.theme.KnoxColors
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.ui.theme.scaledSp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
-private sealed interface MdBlock {
-    data class Heading(val level: Int, val text: String) : MdBlock
-    data class Paragraph(val text: String) : MdBlock
-    data class Bullet(val items: List<String>) : MdBlock
-    data class Ordered(val items: List<Pair<Int, String>>) : MdBlock
-    data class Code(val language: String, val code: String) : MdBlock
-    data class Quote(val text: String) : MdBlock
-    data class Table(val header: List<String>, val rows: List<List<String>>) : MdBlock
-    data object Rule : MdBlock
+/** Visual parameters shared by every markdown use (answer and reasoning). */
+@Immutable
+data class MarkdownStyle(
+    val textColor: Color,
+    val mutedColor: Color,
+    val baseSizeSp: Float,
+    val headingSizesSp: List<Float>,
+    val headingWeight: FontWeight,
+    val codeTextColor: Color,
+    val codeBackground: Color,
+    val codeSizeSp: Float,
+    val linkColor: Color,
+)
+
+@Composable
+fun answerMarkdownStyle(): MarkdownStyle {
+    val colors = KnoxTheme.colors
+    return MarkdownStyle(
+        textColor = colors.textPrimary,
+        mutedColor = colors.textSecondary,
+        baseSizeSp = 16f,
+        headingSizesSp = listOf(22f, 20f, 18f, 16f),
+        headingWeight = FontWeight.Bold,
+        codeTextColor = colors.textPrimary,
+        codeBackground = colors.codeBackground,
+        codeSizeSp = 14f,
+        linkColor = colors.accent,
+    )
+}
+
+@Composable
+fun reasoningMarkdownStyle(): MarkdownStyle {
+    val colors = KnoxTheme.colors
+    val reasoningColor = Color(0xFF8E8E93)
+    return MarkdownStyle(
+        textColor = reasoningColor,
+        mutedColor = reasoningColor,
+        baseSizeSp = 15f,
+        headingSizesSp = listOf(17f, 16.5f, 16f, 15.5f),
+        headingWeight = FontWeight.SemiBold,
+        codeTextColor = reasoningColor,
+        codeBackground = Color(0xFF1C1C1C),
+        codeSizeSp = 14f,
+        linkColor = colors.accent,
+    )
 }
 
 @Composable
 fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
+    style: MarkdownStyle? = null,
+    streaming: Boolean = false,
     onCopyCode: (String) -> Unit = {},
 ) {
-    val colors = KnoxTheme.colors
-    val typo = KnoxTheme.typography
-    val blocks = remember(markdown) { parseMarkdown(markdown) }
+    val effective = style ?: answerMarkdownStyle()
+    val blocks = rememberMarkdownBlocks(markdown, streaming)
 
     Column(modifier) {
         blocks.forEachIndexed { index, block ->
             if (index > 0) Spacer(Modifier.height(10.dp))
             when (block) {
                 is MdBlock.Heading -> {
-                    val size = when (block.level) {
-                        1 -> 22f
-                        2 -> 20f
-                        3 -> 18f
-                        else -> 16f
-                    }
+                    val size = effective.headingSizesSp.getOrElse(block.level - 1) { effective.baseSizeSp }
                     RichInline(
                         text = block.text,
-                        style = typo.body.copy(fontSize = scaledSp(size), fontWeight = FontWeight.Bold),
+                        style = baseTextStyle(effective).copy(fontSize = scaledSp(size), fontWeight = effective.headingWeight),
+                        styleSpec = effective,
                     )
                 }
 
-                is MdBlock.Paragraph -> RichInline(text = block.text, style = typo.body)
+                is MdBlock.Paragraph -> RichInline(
+                    text = block.text,
+                    style = baseTextStyle(effective),
+                    styleSpec = effective,
+                )
 
                 is MdBlock.Bullet -> Column {
                     block.items.forEach { item ->
                         Row(Modifier.padding(vertical = 3.dp)) {
-                            KText("•", color = colors.textSecondary, style = typo.body)
+                            KText("•", color = effective.mutedColor, style = baseTextStyle(effective))
                             Spacer(Modifier.width(10.dp))
-                            RichInline(text = item, style = typo.body, modifier = Modifier.weight(1f))
+                            RichInline(
+                                text = item,
+                                style = baseTextStyle(effective),
+                                styleSpec = effective,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }
@@ -90,38 +141,44 @@ fun MarkdownText(
                 is MdBlock.Ordered -> Column {
                     block.items.forEach { (number, item) ->
                         Row(Modifier.padding(vertical = 3.dp)) {
-                            KText("$number.", color = colors.textSecondary, style = typo.body)
+                            KText("$number.", color = effective.mutedColor, style = baseTextStyle(effective))
                             Spacer(Modifier.width(10.dp))
-                            RichInline(text = item, style = typo.body, modifier = Modifier.weight(1f))
+                            RichInline(
+                                text = item,
+                                style = baseTextStyle(effective),
+                                styleSpec = effective,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }
 
-                is MdBlock.Code -> CodeBlock(block.language, block.code, onCopyCode)
+                is MdBlock.Code -> CodeBlock(block.language, block.code, effective, onCopyCode)
 
                 is MdBlock.Quote -> Row(Modifier.fillMaxWidth()) {
                     Box(
                         Modifier
                             .width(3.dp)
                             .height(48.dp)
-                            .background(colors.border),
+                            .background(effective.mutedColor),
                     )
                     Spacer(Modifier.width(12.dp))
                     RichInline(
                         text = block.text,
-                        style = typo.body,
-                        color = colors.textSecondary,
+                        style = baseTextStyle(effective),
+                        styleSpec = effective,
+                        color = effective.mutedColor,
                         modifier = Modifier.weight(1f),
                     )
                 }
 
-                is MdBlock.Table -> TableBlock(block.header, block.rows)
+                is MdBlock.Table -> TableBlock(block.header, block.rows, effective)
 
                 MdBlock.Rule -> Box(
                     Modifier
                         .fillMaxWidth()
                         .height(1.dp)
-                        .background(colors.border),
+                        .background(effective.mutedColor.copy(alpha = 0.4f)),
                 )
             }
         }
@@ -129,14 +186,18 @@ fun MarkdownText(
 }
 
 @Composable
+private fun baseTextStyle(style: MarkdownStyle): TextStyle =
+    KnoxTheme.typography.body.copy(fontSize = scaledSp(style.baseSizeSp), color = style.textColor)
+
+@Composable
 private fun RichInline(
     text: String,
     style: TextStyle,
+    styleSpec: MarkdownStyle,
     modifier: Modifier = Modifier,
-    color: Color = KnoxTheme.colors.textPrimary,
+    color: Color = styleSpec.textColor,
 ) {
-    val colors = KnoxTheme.colors
-    val annotated = remember(text, color) { inlineAnnotated(text, colors) }
+    val annotated = remember(text, color, styleSpec) { inlineAnnotated(text, styleSpec) }
     BasicText(
         text = annotated,
         modifier = modifier,
@@ -145,13 +206,12 @@ private fun RichInline(
 }
 
 @Composable
-private fun CodeBlock(language: String, code: String, onCopyCode: (String) -> Unit) {
-    val colors = KnoxTheme.colors
+private fun CodeBlock(language: String, code: String, style: MarkdownStyle, onCopyCode: (String) -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(colors.codeBackground),
+            .background(style.codeBackground),
     ) {
         Row(
             Modifier
@@ -162,14 +222,14 @@ private fun CodeBlock(language: String, code: String, onCopyCode: (String) -> Un
         ) {
             KText(
                 language.ifBlank { "code" },
-                color = colors.textSecondary,
+                color = style.mutedColor,
                 style = KnoxTheme.typography.small,
             )
             KnoxIconButton(
                 imageVector = Icons.Outlined.ContentCopy,
                 contentDescription = "Copy code",
                 onClick = { onCopyCode(code) },
-                tint = colors.textSecondary,
+                tint = style.mutedColor,
                 size = 34.dp,
                 iconSize = 16.dp,
             )
@@ -182,51 +242,90 @@ private fun CodeBlock(language: String, code: String, onCopyCode: (String) -> Un
         ) {
             BasicText(
                 text = code,
-                style = KnoxTheme.typography.code.copy(color = colors.textPrimary),
+                style = TextStyle(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = scaledSp(style.codeSizeSp),
+                    color = style.codeTextColor,
+                ),
             )
         }
     }
 }
 
 @Composable
-private fun TableBlock(header: List<String>, rows: List<List<String>>) {
-    val colors = KnoxTheme.colors
+private fun TableBlock(header: List<String>, rows: List<List<String>>, style: MarkdownStyle) {
     val columns = maxOf(header.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
     Column(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .background(colors.codeBackground),
+            .background(style.codeBackground),
     ) {
-        TableRow(cells = header, columns = columns, header = true)
+        TableRow(cells = header, columns = columns, style = style, header = true)
         rows.forEach { row ->
-            Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
-            TableRow(cells = row, columns = columns, header = false)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(style.mutedColor.copy(alpha = 0.4f)))
+            TableRow(cells = row, columns = columns, style = style, header = false)
         }
     }
 }
 
 @Composable
-private fun TableRow(cells: List<String>, columns: Int, header: Boolean) {
-    val colors = KnoxTheme.colors
+private fun TableRow(cells: List<String>, columns: Int, style: MarkdownStyle, header: Boolean) {
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         for (column in 0 until columns) {
             val cell = cells.getOrNull(column).orEmpty()
             KText(
                 cell,
-                color = if (header) colors.textPrimary else colors.textSecondary,
-                style = if (header) {
-                    KnoxTheme.typography.body.copy(fontWeight = FontWeight.Bold)
-                } else {
-                    KnoxTheme.typography.body
-                },
+                color = if (header) style.textColor else style.mutedColor,
+                style = baseTextStyle(style).copy(
+                    fontWeight = if (header) FontWeight.SemiBold else FontWeight.Normal,
+                ),
                 modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
             )
         }
     }
 }
 
-/* ----------------------------------------------------------------- parse */
+/* ---------------------------------------------------------------- parsing */
+
+/**
+ * Parses on the main thread once for static text. While streaming, the text
+ * grows token by token, so it is parsed off the main thread at most once every
+ * ~80 ms instead.
+ */
+@Composable
+private fun rememberMarkdownBlocks(markdown: String, streaming: Boolean): List<MdBlock> {
+    if (!streaming) {
+        return remember(markdown) { if (markdown.isEmpty()) emptyList() else parseMarkdown(markdown) }
+    }
+    var blocks by remember { mutableStateOf(emptyList<MdBlock>()) }
+    val current by rememberUpdatedState(markdown)
+    LaunchedEffect(Unit) {
+        var lastParsed: String? = null
+        while (true) {
+            val text = current
+            if (text != lastParsed) {
+                lastParsed = text
+                blocks = withContext(Dispatchers.Default) {
+                    if (text.isEmpty()) emptyList() else parseMarkdown(text)
+                }
+            }
+            delay(80)
+        }
+    }
+    return blocks
+}
+
+private sealed interface MdBlock {
+    data class Heading(val level: Int, val text: String) : MdBlock
+    data class Paragraph(val text: String) : MdBlock
+    data class Bullet(val items: List<String>) : MdBlock
+    data class Ordered(val items: List<Pair<Int, String>>) : MdBlock
+    data class Code(val language: String, val code: String) : MdBlock
+    data class Quote(val text: String) : MdBlock
+    data class Table(val header: List<String>, val rows: List<List<String>>) : MdBlock
+    data object Rule : MdBlock
+}
 
 private val headingRegex = Regex("^(#{1,6})\\s+(.*)$")
 private val bulletRegex = Regex("^([-*+])\\s+(.*)$")
@@ -346,9 +445,7 @@ private fun splitTableRow(line: String): List<String> {
     return value.split("|").map { it.trim() }
 }
 
-/* ---------------------------------------------------------------- inline */
-
-private fun inlineAnnotated(text: String, colors: KnoxColors): AnnotatedString {
+private fun inlineAnnotated(text: String, style: MarkdownStyle): AnnotatedString {
     val builder = AnnotatedString.Builder()
     var index = 0
     while (index < text.length) {
@@ -368,7 +465,7 @@ private fun inlineAnnotated(text: String, colors: KnoxColors): AnnotatedString {
                 val end = text.indexOf("~~", index + 2)
                 if (end > index) {
                     builder.styled(
-                        SpanStyle(textDecoration = TextDecoration.LineThrough, color = colors.textSecondary),
+                        SpanStyle(textDecoration = TextDecoration.LineThrough, color = style.mutedColor),
                         text.substring(index + 2, end),
                     )
                     index = end + 2
@@ -382,7 +479,7 @@ private fun inlineAnnotated(text: String, colors: KnoxColors): AnnotatedString {
                 val end = text.indexOf("`", index + 1)
                 if (end > index) {
                     builder.styled(
-                        SpanStyle(fontFamily = FontFamily.Monospace, background = colors.codeBackground),
+                        SpanStyle(fontFamily = FontFamily.Monospace, background = style.codeBackground),
                         text.substring(index + 1, end),
                     )
                     index = end + 1
@@ -401,7 +498,7 @@ private fun inlineAnnotated(text: String, colors: KnoxColors): AnnotatedString {
                 }
                 if (close > index && open > close) {
                     builder.styled(
-                        SpanStyle(color = colors.accent, textDecoration = TextDecoration.Underline),
+                        SpanStyle(color = style.linkColor, textDecoration = TextDecoration.Underline),
                         text.substring(index + 1, close),
                     )
                     index = open + 1

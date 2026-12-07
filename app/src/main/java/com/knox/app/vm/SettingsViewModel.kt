@@ -7,6 +7,7 @@ import com.knox.app.data.prefs.Appearance
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ProviderRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.serialization.SerializationException
 
 class SettingsViewModel(
     private val settingsRepository: SettingsRepository,
@@ -53,9 +55,14 @@ class SettingsViewModel(
 
     fun importJson(text: String) {
         viewModelScope.launch {
-            runCatching { chatRepository.importJson(text) }
-                .onSuccess { _events.tryEmit("Chats imported") }
-                .onFailure { _events.tryEmit("Import failed: ${it.message ?: "invalid file"}") }
+            try {
+                chatRepository.importJson(text)
+                _events.tryEmit("Chats imported")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: SerializationException) {
+                _events.tryEmit("Import failed: ${error.message ?: "invalid file"}")
+            }
         }
     }
 

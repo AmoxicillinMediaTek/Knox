@@ -48,8 +48,15 @@ class ThinkingParser {
     val hadAnyReasoning: Boolean get() = nativeReasoning.isNotEmpty() || inlineReasoning.isNotEmpty()
 
     /** Reasoning for display: native if present, otherwise the in-content block. */
-    fun reasoningText(): String =
-        if (nativeReasoning.isNotEmpty()) nativeReasoning.toString() else inlineReasoning.toString()
+    fun reasoningText(): String {
+        val raw = if (nativeReasoning.isNotEmpty()) nativeReasoning.toString() else inlineReasoning.toString()
+        // A literal <think> tag must never reach the renderer.
+        return if (raw.contains("<think>", ignoreCase = true) || raw.contains("</think>", ignoreCase = true)) {
+            THINK_TAG_REGEX.replace(raw, "")
+        } else {
+            raw
+        }
+    }
 
     /** Answer with `<think>` blocks removed and leading blank lines trimmed. */
     fun answerText(): String = answer.toString().trimStart('\n', '\r', ' ', '\t')
@@ -136,6 +143,7 @@ class ThinkingParser {
     companion object {
         private const val OPEN = "<think>"
         private const val CLOSE = "</think>"
+        private val THINK_TAG_REGEX = Regex("(?i)</?think>")
 
         /**
          * Whole-string split for messages loaded from Room: returns
