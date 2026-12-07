@@ -13,15 +13,14 @@ object CrashReport {
     private const val MAX_LENGTH = 100_000
 
     fun build(context: Context, thread: Thread, throwable: Throwable): String {
-        val versionName: String
-        val versionCode: Long
+        var versionName = "?"
+        var versionCode = 0L
         try {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
             versionName = info.versionName ?: "?"
             versionCode = PackageInfoCompat.getLongVersionCode(info)
         } catch (t: Throwable) {
-            versionName = "?"
-            versionCode = 0L
+            // Keep the defaults.
         }
 
         val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
