@@ -31,8 +31,10 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.FormatSize
+import androidx.compose.material.icons.outlined.FolderDelete
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.runtime.Composable
@@ -98,6 +100,7 @@ fun SettingsScreen(
     val colors = KnoxTheme.colors
     val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val alpine by container.alpineManager.state.collectAsStateWithLifecycle()
 
     val appearanceLabel = when (settings.appearance) {
         Appearance.SYSTEM -> "System"
@@ -121,6 +124,14 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             CardContainer { SettingRow(Icons.Outlined.Dns, "Providers", { onOpenTab("providers") }) }
+            CardContainer {
+                SettingRow(
+                    Icons.Outlined.Terminal,
+                    "Linux (Alpine)",
+                    { onOpenTab("linux") },
+                    value = alpineSettingsValue(alpine),
+                )
+            }
             CardContainer { SettingRow(Icons.Outlined.Storage, "Data controls", { onOpenTab("data") }) }
             CardContainer {
                 SettingRow(Icons.Outlined.Language, "Language", { onOpenTab("language") }, value = languageLabel)
@@ -345,6 +356,7 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
 
     var pendingExportUri by remember { mutableStateOf<Uri?>(null) }
     var showDeleteAll by remember { mutableStateOf(false) }
+    var showDeleteWorkspaces by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { context.toast(it) }
@@ -421,6 +433,14 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
             }
             CardContainer {
                 SettingRow(
+                    icon = Icons.Outlined.FolderDelete,
+                    label = "Delete all workspaces",
+                    onClick = { showDeleteWorkspaces = true },
+                    showChevron = false,
+                )
+            }
+            CardContainer {
+                SettingRow(
                     icon = Icons.Outlined.Delete,
                     label = "Delete all chats",
                     onClick = { showDeleteAll = true },
@@ -438,6 +458,15 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
             confirmText = "Delete all",
             onConfirm = viewModel::deleteAllChats,
             onDismiss = { showDeleteAll = false },
+        )
+    }
+    if (showDeleteWorkspaces) {
+        KnoxConfirmDialog(
+            title = "Delete all workspaces?",
+            message = "All files the AI wrote in every chat will be removed. This cannot be undone.",
+            confirmText = "Delete",
+            onConfirm = { viewModel.deleteAllWorkspaces() },
+            onDismiss = { showDeleteWorkspaces = false },
         )
     }
     }

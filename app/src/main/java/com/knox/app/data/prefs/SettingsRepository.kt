@@ -3,6 +3,7 @@ package com.knox.app.data.prefs
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -25,6 +26,7 @@ data class AppSettings(
     val maxTokens: Int = 2048,
     val activeProviderId: Long = -1L,
     val activeModelId: String = "",
+    val alpineBannerHidden: Boolean = false,
 ) {
     val hasActiveModel: Boolean get() = activeProviderId > 0L && activeModelId.isNotBlank()
 }
@@ -43,6 +45,7 @@ class SettingsRepository(private val context: Context) {
         val activeProvider = longPreferencesKey("active_provider")
         val activeModel = stringPreferencesKey("active_model")
         val needsPromptReasoning = stringSetPreferencesKey("needs_prompt_reasoning")
+        val alpineBannerHidden = booleanPreferencesKey("alpine_banner_hidden")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -56,6 +59,7 @@ class SettingsRepository(private val context: Context) {
             maxTokens = prefs[Keys.maxTokens] ?: 2048,
             activeProviderId = prefs[Keys.activeProvider] ?: -1L,
             activeModelId = prefs[Keys.activeModel] ?: "",
+            alpineBannerHidden = prefs[Keys.alpineBannerHidden] ?: false,
         )
     }
 
@@ -82,6 +86,9 @@ class SettingsRepository(private val context: Context) {
             it[Keys.activeProvider] = providerId
             it[Keys.activeModel] = modelId
         }
+
+    suspend fun setAlpineBannerHidden(value: Boolean) =
+        context.settingsDataStore.edit { it[Keys.alpineBannerHidden] = value }
 
     /**
      * Whether the hidden thinking instruction should be sent for a model keyed

@@ -18,9 +18,16 @@ import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ChatApi
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.linux.AlpineManager
+import com.knox.app.linux.AlpineShell
+import com.knox.app.linux.ProotLauncher
 import com.knox.app.vm.ChatViewModel
 import com.knox.app.vm.ProvidersViewModel
 import com.knox.app.vm.SettingsViewModel
+import com.knox.app.workspace.WorkspaceManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -33,6 +40,12 @@ class AppContainer(context: Context) {
     val crypto: CryptoManager = CryptoManager()
     val settingsRepository: SettingsRepository = SettingsRepository(appContext)
 
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val workspaceManager: WorkspaceManager = WorkspaceManager(appContext)
+    val alpineManager: AlpineManager = AlpineManager(appContext, appScope)
+    private val prootLauncher: ProotLauncher = ProotLauncher(appContext)
+    val alpineShell: AlpineShell = AlpineShell(alpineManager, prootLauncher)
+
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
@@ -44,12 +57,19 @@ class AppContainer(context: Context) {
     val providerRepository: ProviderRepository =
         ProviderRepository(database.providerDao(), database.modelDao(), crypto, chatApi)
     val chatRepository: ChatRepository =
-        ChatRepository(database.chatDao(), database.messageDao(), providerRepository, settingsRepository, chatApi)
+        ChatRepository(
+            database.chatDao(),
+            database.messageDao(),
+            providerRepository,
+            settingsRepository,
+            workspaceManager,
+            chatApi,
+        )
 
     val chatViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            ChatViewModel(chatRepository, providerRepository, settingsRepository) as T
+            ChatViewModel(chatRepository, providerRepository, settingsRepository, alpineShell) as T
     }
 
     val providersViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
@@ -61,7 +81,7 @@ class AppContainer(context: Context) {
     val settingsViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            SettingsViewModel(settingsRepository, chatRepository, providerRepository) as T
+            SettingsViewModel(settingsRepository, chatRepository, providerRepository, workspaceManager) as T
     }
 }
 

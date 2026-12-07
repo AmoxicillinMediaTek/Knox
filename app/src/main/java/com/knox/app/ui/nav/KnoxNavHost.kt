@@ -6,6 +6,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.knox.app.AppContainer
 import com.knox.app.ui.chat.ChatScreen
+import com.knox.app.ui.settings.AlpineScreen
 import com.knox.app.ui.settings.AppearanceScreen
 import com.knox.app.ui.settings.DataControlsScreen
 import com.knox.app.ui.settings.FontSizeScreen
@@ -34,6 +35,9 @@ fun KnoxNavHost(container: AppContainer) {
         }
         composable("settings/providers") {
             ProvidersScreen(container = container, onBack = { navController.popBackStack() })
+        }
+        composable("settings/linux") {
+            AlpineScreen(container = container, onBack = { navController.popBackStack() })
         }
         composable("settings/data") {
             DataControlsScreen(container = container, onBack = { navController.popBackStack() })

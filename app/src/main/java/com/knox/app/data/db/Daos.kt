@@ -37,6 +37,9 @@ interface ChatDao {
     @Query("UPDATE chats SET title = :title, updatedAt = :updatedAt WHERE id = :id")
     suspend fun rename(id: Long, title: String, updatedAt: Long)
 
+    @Query("UPDATE chats SET workspaceDirName = :name WHERE id = :id")
+    suspend fun setWorkspaceDirName(id: Long, name: String)
+
     @Query("UPDATE chats SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touch(id: Long, updatedAt: Long)
 
@@ -75,6 +78,9 @@ interface MessageDao {
 
     @Query("SELECT COUNT(*) FROM messages WHERE chatId = :chatId")
     suspend fun count(chatId: Long): Int
+
+    @Query("UPDATE messages SET content = :content, toolStatus = :status WHERE id = :id")
+    suspend fun updateTool(id: Long, content: String, status: String)
 
     @Query("SELECT * FROM messages WHERE content LIKE '%' || :query || '%' OR reasoning LIKE '%' || :query || '%'")
     suspend fun search(query: String): List<MessageEntity>

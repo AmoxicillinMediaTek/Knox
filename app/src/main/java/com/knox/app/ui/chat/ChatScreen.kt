@@ -67,8 +67,10 @@ import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.export.StoredAttachment
+import com.knox.app.linux.AlpineState
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
+import com.knox.app.ui.components.KnoxConfirmDialog
 import com.knox.app.ui.components.KnoxDialog
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
@@ -104,6 +106,9 @@ fun ChatScreen(
     val models by viewModel.enabledModels.collectAsStateWithLifecycle()
     val streaming by viewModel.streaming.collectAsStateWithLifecycle()
     val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
+    val alpineState by container.alpineManager.state.collectAsStateWithLifecycle()
+    val workspace by viewModel.workspace.collectAsStateWithLifecycle()
+    val toolsNote by viewModel.toolsNote.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { viewModel.events.collect { context.toast(it) } }
 
@@ -116,6 +121,8 @@ fun ChatScreen(
     var selectedIds by remember { mutableStateOf(emptySet<Long>()) }
     var menuChat by remember { mutableStateOf<ChatEntity?>(null) }
     var renameChat by remember { mutableStateOf<ChatEntity?>(null) }
+    var deleteChatTarget by remember { mutableStateOf<ChatEntity?>(null) }
+    var filePreviewPath by remember { mutableStateOf<String?>(null) }
 
     val drawer = remember { Animatable(0f) }
     val drawerWidth = (LocalConfiguration.current.screenWidthDp * 0.64f).dp
@@ -215,11 +222,21 @@ fun ChatScreen(
                         viewModel.newChat()
                     },
                 )
+                if (!settings.alpineBannerHidden && alpineState !is AlpineState.Ready) {
+                    AlpineBanner(
+                        state = alpineState,
+                        onDownload = { container.alpineManager.install() },
+                        onCancel = { container.alpineManager.cancel() },
+                        onHide = { viewModel.setAlpineBannerHidden(true) },
+                    )
+                }
                 Box(Modifier.weight(1f)) {
                     MessageList(
                         messages = messages,
                         streamingActive = streaming.active,
                         streaming = streaming,
+                        workspace = workspace,
+                        toolsNote = toolsNote,
                         showEmpty = messages.isEmpty() && !streaming.active,
                         noProviders = providers.isEmpty(),
                         editingMessageId = editingMessage?.id,
@@ -233,6 +250,8 @@ fun ChatScreen(
                             editingMessage = null
                             viewModel.editAndRegenerate(message, text)
                         },
+                        onOpenFile = { filePreviewPath = it },
+                        onDownloadAlpine = { container.alpineManager.install() },
                     )
                 }
                 Composer(
@@ -343,6 +362,23 @@ fun ChatScreen(
             SelectSheet(text = text, onDismiss = { selectText = null })
         }
 
+        deleteChatTarget?.let { chat ->
+            KnoxConfirmDialog(
+                title = "Delete this chat?",
+                message = "Its workspace files will be deleted too. This cannot be undone.",
+                confirmText = "Delete",
+                onConfirm = { viewModel.deleteChat(chat.id) },
+                onDismiss = { deleteChatTarget = null },
+            )
+        }
+
+        filePreviewPath?.let { path ->
+            val ws = workspace
+            if (ws != null) {
+                FilePreviewSheet(workspace = ws, path = path, onDismiss = { filePreviewPath = null })
+            }
+        }
+
         menuChat?.let { chat ->
             KnoxDialog(onDismiss = { menuChat = null }) {
                 KText(chat.title, style = KnoxTheme.typography.row, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -354,7 +390,7 @@ fun ChatScreen(
                     }, filled = false)
                     Spacer(Modifier.width(10.dp))
                     KnoxButton("Delete", onClick = {
-                        viewModel.deleteChat(chat.id)
+                        deleteChatTarget = chat
                         menuChat = null
                     }, danger = true)
                 }
@@ -408,6 +444,8 @@ private fun MessageList(
     messages: List<MessageEntity>,
     streamingActive: Boolean,
     streaming: com.knox.app.vm.StreamingState,
+    workspace: java.io.File?,
+    toolsNote: String?,
     showEmpty: Boolean,
     noProviders: Boolean,
     editingMessageId: Long?,
@@ -418,6 +456,8 @@ private fun MessageList(
     onStartEdit: (MessageEntity) -> Unit,
     onCancelEdit: () -> Unit,
     onSendEdit: (MessageEntity, String) -> Unit,
+    onOpenFile: (String) -> Unit,
+    onDownloadAlpine: () -> Unit,
 ) {
     val listState = rememberLazyListState()
     val atBottom by remember {
@@ -441,6 +481,9 @@ private fun MessageList(
         }
     }
 
+    val rows = remember(messages) { buildChatRows(messages) }
+    val lastRow = rows.lastOrNull()
+
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -454,34 +497,52 @@ private fun MessageList(
                 }
             }
         }
-        items(messages, key = { it.id }) { message ->
-            when (message.roleEnum) {
-                Role.USER -> UserMessageRow(
-                    message = message,
-                    editing = editingMessageId == message.id,
-                    onCopy = { onCopy(message.content) },
-                    onSelect = { onSelect(message.content) },
-                    onShare = { onShare(message.content) },
-                    onStartEdit = { onStartEdit(message) },
+        items(
+            rows,
+            key = { row ->
+                when (row) {
+                    is ChatRow.User -> "u_${row.message.id}"
+                    is ChatRow.Turn -> "t_${row.messages.firstOrNull()?.id ?: 0L}"
+                }
+            },
+        ) { row ->
+            when (row) {
+                is ChatRow.User -> UserMessageRow(
+                    message = row.message,
+                    editing = editingMessageId == row.message.id,
+                    onCopy = { onCopy(row.message.content) },
+                    onSelect = { onSelect(row.message.content) },
+                    onShare = { onShare(row.message.content) },
+                    onStartEdit = { onStartEdit(row.message) },
                     onCancelEdit = onCancelEdit,
-                    onSendEdit = { text -> onSendEdit(message, text) },
+                    onSendEdit = { text -> onSendEdit(row.message, text) },
                 )
 
-                else -> AssistantMessageRow(
-                    message = message,
+                is ChatRow.Turn -> AiTurnRow(
+                    entries = row.messages,
+                    workspace = workspace,
                     onCopy = onCopy,
                     onSelect = onSelect,
                     onShare = onShare,
                     onCopyCode = onCopy,
+                    onOpenFile = onOpenFile,
+                    onDownloadAlpine = onDownloadAlpine,
+                    toolsNote = if (!streamingActive && row == lastRow) toolsNote else null,
                 )
             }
         }
         if (streamingActive) {
             item(key = "streaming") {
-                StreamingMessageRow(
-                    state = streaming,
-                    onCopyCode = onCopy,
-                )
+                Column(Modifier.fillMaxWidth()) {
+                    StreamingMessageRow(
+                        state = streaming,
+                        onCopyCode = onCopy,
+                    )
+                    if (!toolsNote.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        KText(toolsNote, color = KnoxTheme.colors.textSecondary, style = KnoxTheme.typography.small)
+                    }
+                }
             }
         }
     }

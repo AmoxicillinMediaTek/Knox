@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ProviderEntity::class,
         ModelEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -31,10 +31,22 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds per-chat workspaces and agent tool-call columns. */
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chats ADD COLUMN workspaceDirName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN toolCallsJson TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN toolCallId TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN toolName TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN toolArgsJson TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN toolStatus TEXT")
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
             "knox.db",
-        ).addMigrations(MIGRATION_1_2).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
     }
 }

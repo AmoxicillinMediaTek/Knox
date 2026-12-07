@@ -7,6 +7,7 @@ import com.knox.app.data.prefs.Appearance
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,6 +23,7 @@ class SettingsViewModel(
     private val settingsRepository: SettingsRepository,
     private val chatRepository: ChatRepository,
     private val providerRepository: ProviderRepository,
+    private val workspaceManager: WorkspaceManager,
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
@@ -44,6 +46,16 @@ class SettingsViewModel(
     fun setTemperature(value: Float) = viewModelScope.launch { settingsRepository.setTemperature(value) }
 
     fun setMaxTokens(value: Int) = viewModelScope.launch { settingsRepository.setMaxTokens(value) }
+
+    fun setAlpineBannerHidden(hidden: Boolean) =
+        viewModelScope.launch { settingsRepository.setAlpineBannerHidden(hidden) }
+
+    fun deleteAllWorkspaces() {
+        viewModelScope.launch {
+            workspaceManager.deleteAll()
+            _events.tryEmit("All workspaces deleted")
+        }
+    }
 
     fun requestExport() {
         viewModelScope.launch { _exportJson.value = chatRepository.exportJson() }

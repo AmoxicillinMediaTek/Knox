@@ -18,6 +18,11 @@ data class ExportMessage(
     val thinkingMs: Long? = null,
     val createdAt: Long,
     val attachments: List<StoredAttachment> = emptyList(),
+    val toolCallsJson: String? = null,
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val toolArgsJson: String? = null,
+    val toolStatus: String? = null,
 )
 
 @Serializable

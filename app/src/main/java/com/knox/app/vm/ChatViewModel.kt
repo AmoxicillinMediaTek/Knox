@@ -7,6 +7,7 @@ import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
 import com.knox.app.data.prefs.AppSettings
@@ -15,12 +16,15 @@ import com.knox.app.data.remote.StreamEvent
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.tools.AgentTools
+import com.knox.app.tools.BashExecutor
 import com.knox.app.util.ThinkingParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -29,9 +33,17 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class StreamingState(
     val active: Boolean = false,
@@ -47,6 +59,7 @@ class ChatViewModel(
     private val chatRepository: ChatRepository,
     private val providerRepository: ProviderRepository,
     private val settingsRepository: SettingsRepository,
+    private val shell: BashExecutor,
 ) : ViewModel() {
 
     val chats: StateFlow<List<ChatEntity>> = chatRepository.observeChats()
@@ -70,8 +83,15 @@ class ChatViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val workspace: StateFlow<File?> = _activeChatId
+        .map { id -> if (id != null && id > 0L) chatRepository.workspaceFor(id) else null }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
     private val _streaming = MutableStateFlow(StreamingState())
     val streaming: StateFlow<StreamingState> = _streaming.asStateFlow()
+
+    private val _toolsNote = MutableStateFlow<String?>(null)
+    val toolsNote: StateFlow<String?> = _toolsNote.asStateFlow()
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -88,11 +108,13 @@ class ChatViewModel(
 
     fun selectChat(id: Long?) {
         streamJob?.cancel()
+        _toolsNote.value = null
         _activeChatId.value = if (id != null && id > 0L) id else null
     }
 
     fun newChat() {
         streamJob?.cancel()
+        _toolsNote.value = null
         _activeChatId.value = null
     }
 
@@ -123,6 +145,7 @@ class ChatViewModel(
     ) {
         if (starting || streamJob?.isActive == true) return
         starting = true
+        _toolsNote.value = null
 
         // Persist on IO in viewModelScope so the chat survives navigation and Stop.
         viewModelScope.launch(Dispatchers.IO) {
@@ -155,18 +178,36 @@ class ChatViewModel(
 
     private fun startStreaming(chatId: Long) {
         streamJob?.cancel()
-        streamJob = viewModelScope.launch { streamAssistant(chatId) }
+        streamJob = viewModelScope.launch { runAssistant(chatId) }
     }
 
     fun stop() {
         streamJob?.cancel()
     }
 
-    private suspend fun streamAssistant(chatId: Long) {
+    private data class ToolCall(val id: String, val name: String, val arguments: String)
+
+    private class ToolCallAcc {
+        var id: String? = null
+        var name: String = ""
+        val arguments = StringBuilder()
+    }
+
+    private data class RoundData(
+        val content: String,
+        val reasoning: String,
+        val thinkingMs: Long?,
+        val toolCalls: List<ToolCall>,
+        val toolCallsJson: String?,
+        val failure: String?,
+    )
+
+    private suspend fun runAssistant(chatId: Long) {
         val current = settings.value
         val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
         if (provider == null || current.activeModelId.isBlank()) {
             _events.tryEmit("No model selected.")
+            _streaming.value = StreamingState()
             return
         }
         val params = ChatRequestParams(
@@ -176,12 +217,54 @@ class ChatViewModel(
             temperature = current.temperature,
             maxTokens = current.maxTokens,
         )
-        val modelKey = chatRepository.modelKey(params)
+        val workspace = chatRepository.workspaceFor(chatId)
+        if (workspace == null) {
+            _events.tryEmit("Could not create the chat workspace.")
+            _streaming.value = StreamingState()
+            return
+        }
+        val tools = AgentTools(workspace, shell, KnoxJson)
+
+        var rounds = 0
+        try {
+            while (rounds < MAX_ROUNDS) {
+                rounds++
+                val round = streamRound(chatId, params)
+                if (round.failure != null) {
+                    _events.tryEmit(round.failure)
+                    break
+                }
+                chatRepository.addAssistantMessage(
+                    chatId = chatId,
+                    content = round.content,
+                    reasoning = round.reasoning.ifBlank { null },
+                    thinkingMs = round.thinkingMs,
+                    toolCallsJson = round.toolCallsJson,
+                )
+                chatRepository.finalizeTitleIfTemporary(chatId)
+                if (round.toolCalls.isEmpty()) break
+
+                _streaming.value = StreamingState()
+                executeTools(chatId, tools, round.toolCalls)
+            }
+            if (rounds >= MAX_ROUNDS) {
+                _events.tryEmit("Stopped after $MAX_ROUNDS tool rounds.")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Exception) {
+            Log.e(TAG, "Assistant loop failed", t)
+            _events.tryEmit(t.message ?: "Request failed.")
+        } finally {
+            _streaming.value = StreamingState()
+        }
+    }
+
+    private suspend fun streamRound(chatId: Long, params: ChatRequestParams): RoundData {
         val startedAt = System.currentTimeMillis()
         _streaming.value = StreamingState(active = true, startedAt = startedAt)
-
-        // One parser builds reasoning and answer for this message.
         val parser = ThinkingParser()
+        val calls = sortedMapOf<Int, ToolCallAcc>()
         var answerStarted = false
         var thinkingMs: Long? = null
         var failure: String? = null
@@ -192,6 +275,12 @@ class ChatViewModel(
                     is StreamEvent.Delta -> {
                         event.reasoning?.let { parser.addReasoningDelta(it) }
                         event.content?.let { parser.addContentDelta(it) }
+                        event.toolCalls.forEach { delta ->
+                            val acc = calls.getOrPut(delta.index) { ToolCallAcc() }
+                            delta.id?.let { acc.id = it }
+                            delta.name?.let { acc.name = it }
+                            delta.arguments?.let { acc.arguments.append(it) }
+                        }
                         val answer = parser.answerText()
                         if (!answerStarted && answer.isNotBlank()) {
                             answerStarted = true
@@ -208,12 +297,16 @@ class ChatViewModel(
                     }
 
                     StreamEvent.Completed -> Unit
+
+                    StreamEvent.ToolsUnsupported -> {
+                        _toolsNote.value = "This model doesn't support tools."
+                    }
                 }
             }
         } catch (ce: CancellationException) {
             parser.finish()
             withContext(NonCancellable) {
-                persistAssistant(chatId, parser.answerText(), parser.reasoningText(), thinkingMs, startedAt)
+                persistAssistantPartial(chatId, parser.answerText(), parser.reasoningText(), thinkingMs, startedAt)
             }
             _streaming.value = StreamingState()
             throw ce
@@ -222,36 +315,79 @@ class ChatViewModel(
         }
 
         parser.finish()
-        val answer = parser.answerText()
-        val reasoning = parser.reasoningText()
-        if (failure != null) {
-            persistAssistant(chatId, answer, reasoning, thinkingMs, startedAt)
-            _streaming.value = StreamingState()
-            _events.tryEmit(failure)
-        } else {
-            persistAssistant(chatId, answer, reasoning, thinkingMs, startedAt)
-            updateReasoningMemory(modelKey, parser)
-            _streaming.value = StreamingState()
-        }
+        val toolCalls = calls.entries.map { (index, acc) ->
+            ToolCall(acc.id ?: "call_$index", acc.name, acc.arguments.toString())
+        }.filter { it.name.isNotBlank() }
+
+        return RoundData(
+            content = parser.answerText(),
+            reasoning = parser.reasoningText(),
+            thinkingMs = thinkingMs,
+            toolCalls = toolCalls,
+            toolCallsJson = if (toolCalls.isEmpty()) null else encodeToolCalls(toolCalls),
+            failure = failure,
+        )
     }
 
-    /**
-     * Remember, per provider+model, whether the hidden thinking instruction is
-     * needed: set it when a completed reply carried no reasoning at all, and
-     * clear it once the model streams native reasoning.
-     */
-    private suspend fun updateReasoningMemory(modelKey: String, parser: ThinkingParser) {
-        try {
-            when {
-                parser.hasNativeReasoning -> settingsRepository.setNeedsPromptReasoning(modelKey, false)
-                !parser.hadAnyReasoning -> settingsRepository.setNeedsPromptReasoning(modelKey, true)
+    private suspend fun executeTools(chatId: Long, tools: AgentTools, calls: List<ToolCall>) {
+        for (call in calls) {
+            val messageId = chatRepository.addToolMessage(
+                chatId = chatId,
+                callId = call.id,
+                name = call.name,
+                argsJson = call.arguments,
+                status = "running",
+                output = "",
+            )
+            val latest = AtomicReference("")
+            val done = AtomicBoolean(false)
+            val updater = viewModelScope.launch(Dispatchers.IO) {
+                while (!done.get()) {
+                    val text = latest.get()
+                    if (text.isNotEmpty()) {
+                        runCatching { chatRepository.updateToolMessage(messageId, capOutput(text), "running") }
+                    }
+                    delay(100)
+                }
             }
-        } catch (t: Exception) {
-            Log.e(TAG, "Could not update reasoning memory for $modelKey", t)
+            try {
+                val result = tools.executeFromJson(call.name, call.arguments) { output -> latest.set(output) }
+                done.set(true)
+                updater.join()
+                chatRepository.updateToolMessage(messageId, result.output, result.status)
+            } catch (ce: CancellationException) {
+                done.set(true)
+                withContext(NonCancellable) {
+                    chatRepository.updateToolMessage(messageId, "Cancelled by user", "cancelled")
+                }
+                throw ce
+            } finally {
+                done.set(true)
+                updater.cancel()
+            }
         }
     }
 
-    private suspend fun persistAssistant(
+    private fun encodeToolCalls(calls: List<ToolCall>): String = buildJsonArray {
+        calls.forEach { call ->
+            addJsonObject {
+                put("id", call.id)
+                put("type", "function")
+                putJsonObject("function") {
+                    put("name", call.name)
+                    put("arguments", call.arguments)
+                }
+            }
+        }
+    }.toString()
+
+    private fun capOutput(text: String): String {
+        if (text.length <= MAX_OUTPUT) return text
+        val half = MAX_OUTPUT / 2
+        return text.take(half) + "\n...[truncated]...\n" + text.takeLast(half)
+    }
+
+    private suspend fun persistAssistantPartial(
         chatId: Long,
         content: String,
         reasoning: String,
@@ -280,7 +416,10 @@ class ChatViewModel(
 
     fun deleteChat(id: Long) {
         viewModelScope.launch {
-            if (_activeChatId.value == id) _activeChatId.value = null
+            if (_activeChatId.value == id) {
+                streamJob?.cancel()
+                _activeChatId.value = null
+            }
             chatRepository.deleteChat(id)
         }
     }
@@ -288,7 +427,10 @@ class ChatViewModel(
     fun deleteChats(ids: List<Long>) {
         if (ids.isEmpty()) return
         viewModelScope.launch {
-            if (_activeChatId.value in ids) _activeChatId.value = null
+            if (_activeChatId.value in ids) {
+                streamJob?.cancel()
+                _activeChatId.value = null
+            }
             chatRepository.deleteChats(ids)
         }
     }
@@ -315,7 +457,13 @@ class ChatViewModel(
         _searchQuery.value = value
     }
 
+    fun setAlpineBannerHidden(hidden: Boolean) {
+        viewModelScope.launch { settingsRepository.setAlpineBannerHidden(hidden) }
+    }
+
     private companion object {
         const val TAG = "ChatViewModel"
+        const val MAX_ROUNDS = 20
+        const val MAX_OUTPUT = 20 * 1024
     }
 }

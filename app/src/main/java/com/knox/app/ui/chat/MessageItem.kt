@@ -273,7 +273,7 @@ private fun EditBubble(initial: String, onCancel: () -> Unit, onSend: (String) -
 }
 
 @Composable
-private fun MessageActions(
+internal fun MessageActions(
     onCopy: () -> Unit,
     onSelect: () -> Unit,
     onShare: () -> Unit,

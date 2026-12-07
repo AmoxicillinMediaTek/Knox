@@ -21,9 +21,24 @@ import okhttp3.Response
 import java.io.IOException
 
 /** A single SSE chunk from a streaming chat completion. */
+data class ToolCallDelta(
+    val index: Int,
+    val id: String?,
+    val name: String?,
+    val arguments: String?,
+)
+
 sealed interface StreamEvent {
-    data class Delta(val content: String?, val reasoning: String?) : StreamEvent
+    data class Delta(
+        val content: String?,
+        val reasoning: String?,
+        val toolCalls: List<ToolCallDelta> = emptyList(),
+    ) : StreamEvent
+
     data object Completed : StreamEvent
+
+    /** The provider rejected `tools`; the request is retried without them. */
+    data object ToolsUnsupported : StreamEvent
 }
 
 class ApiException(message: String, val code: Int? = null) : IOException(message)
@@ -126,7 +141,19 @@ class ChatApi(
             val content = delta["content"].stringOrNull()
             val reasoning = delta["reasoning_content"].stringOrNull()
                 ?: delta["reasoning"].stringOrNull()
-            StreamEvent.Delta(content, reasoning)
+            val toolCalls = (delta["tool_calls"] as? JsonArray)?.mapNotNull { element ->
+                val obj = element as? JsonObject ?: return@mapNotNull null
+                val index = (obj["index"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
+                val function = obj["function"] as? JsonObject
+                ToolCallDelta(
+                    index = index,
+                    id = obj["id"].stringOrNull(),
+                    name = function?.get("name").stringOrNull(),
+                    arguments = function?.get("arguments").stringOrNull(),
+                )
+            }.orEmpty()
+            if (content == null && reasoning == null && toolCalls.isEmpty()) return StreamEvent.Completed
+            StreamEvent.Delta(content, reasoning, toolCalls)
         } catch (t: Throwable) {
             StreamEvent.Completed
         }

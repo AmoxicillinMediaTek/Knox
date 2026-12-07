@@ -9,12 +9,14 @@ import androidx.room.PrimaryKey
 enum class Role {
     USER,
     ASSISTANT,
-    SYSTEM;
+    SYSTEM,
+    TOOL;
 
     companion object {
         fun from(raw: String): Role = when (raw.lowercase()) {
             "user" -> USER
             "assistant" -> ASSISTANT
+            "tool" -> TOOL
             else -> SYSTEM
         }
     }
@@ -26,6 +28,7 @@ data class ChatEntity(
     val title: String,
     val createdAt: Long,
     val updatedAt: Long,
+    @ColumnInfo(defaultValue = "") val workspaceDirName: String = "",
 )
 
 @Entity(
@@ -42,6 +45,11 @@ data class MessageEntity(
     val attachmentsJson: String? = null,
     val createdAt: Long,
     val orderIndex: Int,
+    val toolCallsJson: String? = null,
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val toolArgsJson: String? = null,
+    val toolStatus: String? = null,
 ) {
     val roleEnum: Role get() = Role.from(role)
 }
