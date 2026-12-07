@@ -23,7 +23,8 @@ data class AppSettings(
     val language: String = "en",
     val systemPrompt: String = "",
     val temperature: Float = 0.7f,
-    val maxTokens: Int = 2048,
+    /** null means Auto: `max_tokens` is omitted from the request. */
+    val maxTokens: Int? = null,
     val activeProviderId: Long = -1L,
     val activeModelId: String = "",
     val alpineBannerHidden: Boolean = false,
@@ -42,7 +43,7 @@ class SettingsRepository(private val context: Context) {
         val language = stringPreferencesKey("language")
         val systemPrompt = stringPreferencesKey("system_prompt")
         val temperature = floatPreferencesKey("temperature")
-        val maxTokens = intPreferencesKey("max_tokens")
+        val maxTokens = intPreferencesKey("max_tokens_v2")
         val activeProvider = longPreferencesKey("active_provider")
         val activeModel = stringPreferencesKey("active_model")
         val needsPromptReasoning = stringSetPreferencesKey("needs_prompt_reasoning")
@@ -58,7 +59,7 @@ class SettingsRepository(private val context: Context) {
             language = prefs[Keys.language] ?: "en",
             systemPrompt = prefs[Keys.systemPrompt] ?: "",
             temperature = prefs[Keys.temperature] ?: 0.7f,
-            maxTokens = prefs[Keys.maxTokens] ?: 2048,
+            maxTokens = prefs[Keys.maxTokens]?.takeIf { it > 0 },
             activeProviderId = prefs[Keys.activeProvider] ?: -1L,
             activeModelId = prefs[Keys.activeModel] ?: "",
             alpineBannerHidden = prefs[Keys.alpineBannerHidden] ?: false,
@@ -81,8 +82,10 @@ class SettingsRepository(private val context: Context) {
     suspend fun setTemperature(value: Float) =
         context.settingsDataStore.edit { it[Keys.temperature] = value }
 
-    suspend fun setMaxTokens(value: Int) =
-        context.settingsDataStore.edit { it[Keys.maxTokens] = value }
+    suspend fun setMaxTokens(value: Int?) =
+        context.settingsDataStore.edit {
+            if (value == null || value <= 0) it.remove(Keys.maxTokens) else it[Keys.maxTokens] = value
+        }
 
     suspend fun setActiveModel(providerId: Long, modelId: String) =
         context.settingsDataStore.edit {

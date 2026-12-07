@@ -143,7 +143,7 @@ fun AiTurnRow(
     toolsNote: String?,
     notice: String?,
 ) {
-    var lastAnswer = ""
+    val joinedAnswer = mutableListOf<String>()
     Column(Modifier.fillMaxWidth()) {
         entries.forEach { message ->
             if (message.roleEnum != Role.ASSISTANT) return@forEach
@@ -157,23 +157,27 @@ fun AiTurnRow(
                 )
                 Spacer(Modifier.height(10.dp))
             }
+            if (message.content.isNotBlank()) {
+                MarkdownText(message.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
+                joinedAnswer.add(message.content)
+            }
             val calls = parseToolCalls(message.toolCallsJson)
+            if (calls.isNotEmpty() && message.content.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+            }
             calls.forEach { call ->
                 val result = entries.firstOrNull { it.toolCallId == call.id }
                 ToolStepRow(call = call, result = result, onDownloadAlpine = onDownloadAlpine)
                 Spacer(Modifier.height(8.dp))
             }
-            if (message.content.isNotBlank()) {
-                MarkdownText(message.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
-                lastAnswer = message.content
-            }
         }
 
-        if (actionsVisible && lastAnswer.isNotBlank()) {
+        val answer = joinedAnswer.joinToString("\n\n")
+        if (actionsVisible && answer.isNotBlank()) {
             MessageActions(
-                onCopy = { onCopy(lastAnswer) },
-                onSelect = { onSelect(lastAnswer) },
-                onShare = { onShare(lastAnswer) },
+                onCopy = { onCopy(answer) },
+                onSelect = { onSelect(answer) },
+                onShare = { onShare(answer) },
                 onEdit = null,
             )
         }

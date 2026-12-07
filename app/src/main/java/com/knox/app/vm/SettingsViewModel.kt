@@ -45,7 +45,7 @@ class SettingsViewModel(
 
     fun setTemperature(value: Float) = viewModelScope.launch { settingsRepository.setTemperature(value) }
 
-    fun setMaxTokens(value: Int) = viewModelScope.launch { settingsRepository.setMaxTokens(value) }
+    fun setMaxTokens(value: Int?) = viewModelScope.launch { settingsRepository.setMaxTokens(value) }
 
     fun setAlpineBannerHidden(hidden: Boolean) =
         viewModelScope.launch { settingsRepository.setAlpineBannerHidden(hidden) }

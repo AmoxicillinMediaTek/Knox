@@ -1,18 +1,21 @@
 package com.knox.app.tools
 
+import com.knox.app.data.remote.ToolCallAccumulator
 import com.knox.app.util.FileTypes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 
 /**
- * The five agent tools, scoped to a single chat workspace. Paths are canonical
- * and must stay inside the workspace (relative or "/workspace/...").
+ * The five agent tools, scoped to a single chat workspace. Arguments are parsed
+ * leniently (fenced JSON, unknown keys, `cmd` alias) and errors shown to the
+ * model are short and actionable, never internal class names.
  */
 class AgentTools(
     private val workspaceRoot: File,
@@ -20,32 +23,19 @@ class AgentTools(
     private val json: Json,
 ) {
 
-    data class ToolResult(val status: String, val output: String) {
+    data class ToolResult(
+        val status: String,
+        val output: String,
+        val argsError: Boolean = false,
+    ) {
         val ok: Boolean get() = status == "ok"
     }
 
-    @Serializable
-    private data class WriteArgs(val path: String, val content: String)
-
-    @Serializable
-    private data class ReadArgs(val path: String, val offset: Int? = null, val limit: Int? = null)
-
-    @Serializable
-    private data class EditArgs(
-        val path: String,
-        val oldText: String,
-        val newText: String,
-        @SerialName("replace_all") val replaceAll: Boolean = false,
-    )
-
-    @Serializable
-    private data class BashArgs(
-        val command: String,
-        @SerialName("timeout_seconds") val timeoutSeconds: Int? = null,
-    )
-
-    @Serializable
-    private data class PresentArgs(val paths: List<String> = emptyList())
+    private val lenientJson = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+        coerceInputValues = true
+    }
 
     suspend fun executeFromJson(
         toolName: String,
@@ -53,36 +43,69 @@ class AgentTools(
         onOutput: (String) -> Unit = {},
     ): ToolResult = withContext(Dispatchers.IO) {
         try {
-            val args = argsJson.ifBlank { "{}" }
+            val cleaned = ToolCallAccumulator.stripJsonFences(argsJson)
+            if (cleaned.isBlank()) return@withContext emptyArguments(toolName)
+            val element = runCatching { lenientJson.parseToJsonElement(cleaned) }.getOrNull()
+            val args = element as? JsonObject ?: return@withContext invalidArguments(toolName)
+            if (args.isEmpty()) return@withContext emptyArguments(toolName)
             when (toolName) {
-                "bash" -> bash(json.decodeFromString<BashArgs>(args), onOutput)
-                "read" -> read(json.decodeFromString<ReadArgs>(args))
-                "write" -> write(json.decodeFromString<WriteArgs>(args))
-                "edit" -> edit(json.decodeFromString<EditArgs>(args))
-                "present_files" -> presentFiles(json.decodeFromString<PresentArgs>(args))
-                else -> error("Unknown tool: $toolName")
+                "bash" -> {
+                    val command = args.string("command")?.takeIf { it.isNotBlank() }
+                        ?: args.string("cmd")?.takeIf { it.isNotBlank() }
+                        ?: return@withContext missing("command")
+                    bash(command, args.int("timeout_seconds") ?: args.int("timeout"), onOutput)
+                }
+
+                "read" -> {
+                    val path = args.string("path")?.takeIf { it.isNotBlank() }
+                        ?: return@withContext missing("path")
+                    read(path, args.int("offset"), args.int("limit"))
+                }
+
+                "write" -> {
+                    val path = args.string("path")?.takeIf { it.isNotBlank() }
+                        ?: return@withContext missing("path")
+                    val content = args.string("content") ?: return@withContext missing("content")
+                    write(path, content)
+                }
+
+                "edit" -> {
+                    val path = args.string("path")?.takeIf { it.isNotBlank() }
+                        ?: return@withContext missing("path")
+                    val oldText = args.string("oldText") ?: args.string("old_text")
+                        ?: return@withContext missing("oldText")
+                    val newText = args.string("newText") ?: args.string("new_text")
+                        ?: return@withContext missing("newText")
+                    val replaceAll = args.bool("replace_all") ?: args.bool("replaceAll") ?: false
+                    edit(path, oldText, newText, replaceAll)
+                }
+
+                "present_files" -> {
+                    val paths = args.stringList("paths") ?: args.stringList("path")
+                        ?: return@withContext missing("paths")
+                    if (paths.isEmpty()) return@withContext missing("paths")
+                    presentFiles(paths)
+                }
+
+                else -> ToolResult("error", "Unknown tool: $toolName", argsError = true)
             }
-        } catch (e: SerializationException) {
-            error("Invalid JSON arguments: ${e.message ?: "could not parse arguments"}")
-        } catch (e: IllegalArgumentException) {
-            error("Invalid arguments: ${e.message ?: "bad arguments"}")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error("Tool failed: ${e.message ?: e.javaClass.simpleName}")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            ToolResult("error", "Tool failed: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
-    private suspend fun bash(args: BashArgs, onOutput: (String) -> Unit): ToolResult {
+    private suspend fun bash(command: String, timeoutSeconds: Int?, onOutput: (String) -> Unit): ToolResult {
         if (!shell.ready) {
-            return error(
+            return ToolResult(
+                "error",
                 "Alpine Linux is not installed. Ask the user to download it (the banner on the chat screen or " +
                     "Settings > Linux (Alpine)). read, write and edit still work.",
             )
         }
-        if (args.command.isBlank()) return error("Command is empty")
-        val timeout = (args.timeoutSeconds ?: 60).coerceIn(1, 300)
-        val result = shell.run(workspaceRoot, args.command, timeout, onOutput)
+        val timeout = (timeoutSeconds ?: 60).coerceIn(1, 300)
+        val result = shell.run(workspaceRoot, command, timeout, onOutput)
         val text = buildString {
             append(result.output)
             result.error?.takeIf { it.isNotBlank() }?.let {
@@ -96,19 +119,19 @@ class AgentTools(
         return ToolResult(if (result.exitCode == 0 && !result.timedOut) "ok" else "error", capOutput(text))
     }
 
-    private fun read(args: ReadArgs): ToolResult {
-        val file = resolveSafeFile(args.path) ?: return error("Path is outside the workspace: ${args.path}")
-        if (!file.exists() || !file.isFile) return error("File not found: ${args.path}")
-        if (file.length() > MAX_READ_HARD_LIMIT) return error("File is too large to read (max 200 KB): ${args.path}")
+    private fun read(path: String, offsetArg: Int?, limitArg: Int?): ToolResult {
+        val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
+        if (!file.exists() || !file.isFile) return error("File not found: $path")
+        if (file.length() > MAX_READ_HARD_LIMIT) return error("File is too large to read (max 200 KB): $path")
         val bytes = runCatching { file.readBytes() }.getOrElse { return error("Could not read file: ${it.message}") }
-        if (isBinary(bytes)) return error("Binary file: ${args.path}")
+        if (isBinary(bytes)) return error("Binary file: $path")
 
         var text = String(bytes, Charsets.UTF_8)
-        val offset = (args.offset ?: 0).coerceAtLeast(0)
-        if (offset > 0 || args.limit != null) {
+        val offset = (offsetArg ?: 0).coerceAtLeast(0)
+        if (offset > 0 || limitArg != null) {
             val lines = text.split("\n")
             val from = offset.coerceIn(0, lines.size)
-            val to = if (args.limit != null) (from + args.limit).coerceIn(from, lines.size) else lines.size
+            val to = if (limitArg != null) (from + limitArg).coerceIn(from, lines.size) else lines.size
             text = lines.subList(from, to).joinToString("\n")
         }
         if (text.length > MAX_READ) {
@@ -117,50 +140,49 @@ class AgentTools(
         return ToolResult("ok", text)
     }
 
-    private fun write(args: WriteArgs): ToolResult {
-        val file = resolveSafeFile(args.path) ?: return error("Path is outside the workspace: ${args.path}")
-        if (file.isDirectory) return error("Path is a directory: ${args.path}")
-        val bytes = args.content.toByteArray(Charsets.UTF_8)
+    private fun write(path: String, content: String): ToolResult {
+        val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
+        if (file.isDirectory) return error("Path is a directory: $path")
+        val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_WRITE) return error("Content too large (max 2 MB)")
         return try {
             file.parentFile?.mkdirs()
             file.writeBytes(bytes)
-            ToolResult("ok", "Wrote ${args.path} (${bytes.size} bytes)")
+            ToolResult("ok", "Wrote $path (${bytes.size} bytes)")
         } catch (t: Throwable) {
             error("Could not write file: ${t.message}")
         }
     }
 
-    private fun edit(args: EditArgs): ToolResult {
-        if (args.oldText.isEmpty()) return error("oldText is empty")
-        val file = resolveSafeFile(args.path) ?: return error("Path is outside the workspace: ${args.path}")
-        if (!file.exists() || !file.isFile) return error("File not found: ${args.path}")
+    private fun edit(path: String, oldText: String, newText: String, replaceAll: Boolean): ToolResult {
+        if (oldText.isEmpty()) return ToolResult("error", "Missing required argument 'oldText'.", argsError = true)
+        val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
+        if (!file.exists() || !file.isFile) return error("File not found: $path")
         val text = runCatching { file.readText() }.getOrElse { return error("Could not read file: ${it.message}") }
-        val count = countOccurrences(text, args.oldText)
+        val count = countOccurrences(text, oldText)
         when {
-            count == 0 -> return error("oldText was not found in ${args.path}")
-            count > 1 && !args.replaceAll -> return error(
-                "oldText occurs $count times in ${args.path}. Provide more context or set replace_all=true.",
+            count == 0 -> return error("oldText was not found in $path")
+            count > 1 && !replaceAll -> return error(
+                "oldText occurs $count times in $path. Provide more context or set replace_all=true.",
             )
         }
-        val updated = if (args.replaceAll) {
-            text.replace(args.oldText, args.newText)
+        val updated = if (replaceAll) {
+            text.replace(oldText, newText)
         } else {
-            val index = text.indexOf(args.oldText)
-            text.substring(0, index) + args.newText + text.substring(index + args.oldText.length)
+            val index = text.indexOf(oldText)
+            text.substring(0, index) + newText + text.substring(index + oldText.length)
         }
         return try {
             file.writeText(updated)
-            ToolResult("ok", if (args.replaceAll) "Replaced $count occurrences in ${args.path}" else "Edited ${args.path}")
+            ToolResult("ok", if (replaceAll) "Replaced $count occurrences in $path" else "Edited $path")
         } catch (t: Throwable) {
             error("Could not write file: ${t.message}")
         }
     }
 
-    private fun presentFiles(args: PresentArgs): ToolResult {
-        if (args.paths.isEmpty()) return error("paths is empty")
+    private fun presentFiles(paths: List<String>): ToolResult {
         val lines = mutableListOf<String>()
-        for (path in args.paths) {
+        for (path in paths) {
             val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
             if (!file.exists() || !file.isFile) return error("File not found: $path")
             lines.add("${file.name} • ${file.length()} bytes • ${FileTypes.mimeFor(file.name)}")
@@ -210,6 +232,62 @@ class AgentTools(
         if (text.length <= MAX_OUTPUT) return text
         val half = MAX_OUTPUT / 2
         return text.take(half) + "\n...[truncated]...\n" + text.takeLast(half)
+    }
+
+    private fun JsonObject.string(key: String): String? {
+        val element = this[key] as? JsonPrimitive ?: return null
+        if (element is JsonNull) return null
+        return element.content
+    }
+
+    private fun JsonObject.int(key: String): Int? =
+        (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.toIntOrNull()
+
+    private fun JsonObject.bool(key: String): Boolean? {
+        val raw = (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content ?: return null
+        return when (raw.lowercase()) {
+            "true", "1" -> true
+            "false", "0" -> false
+            else -> null
+        }
+    }
+
+    private fun JsonObject.stringList(key: String): List<String>? {
+        return when (val element = this[key]) {
+            is JsonArray -> element.mapNotNull { item ->
+                val primitive = item as? JsonPrimitive ?: return@mapNotNull null
+                if (primitive is JsonNull) null else primitive.content
+            }
+
+            is JsonPrimitive -> if (element is JsonNull) null else listOf(element.content)
+            else -> null
+        }
+    }
+
+    private fun emptyArguments(toolName: String): ToolResult = ToolResult(
+        "error",
+        "Tool '$toolName' was called with empty arguments. Call it again with a JSON object, " +
+            "for example ${exampleFor(toolName)}.",
+        argsError = true,
+    )
+
+    private fun invalidArguments(toolName: String): ToolResult = ToolResult(
+        "error",
+        "Tool '$toolName' was called with invalid JSON arguments. Call it again with a JSON object, " +
+            "for example ${exampleFor(toolName)}.",
+        argsError = true,
+    )
+
+    private fun missing(field: String): ToolResult =
+        ToolResult("error", "Missing required argument '$field'.", argsError = true)
+
+    private fun exampleFor(toolName: String): String = when (toolName) {
+        "bash" -> "{\"command\":\"ls -la\"}"
+        "read" -> "{\"path\":\"notes.txt\"}"
+        "write" -> "{\"path\":\"notes.txt\",\"content\":\"hello\"}"
+        "edit" -> "{\"path\":\"notes.txt\",\"oldText\":\"a\",\"newText\":\"b\"}"
+        "present_files" -> "{\"paths\":[\"report.pdf\"]}"
+        else -> "{}"
     }
 
     private fun error(message: String) = ToolResult("error", message)

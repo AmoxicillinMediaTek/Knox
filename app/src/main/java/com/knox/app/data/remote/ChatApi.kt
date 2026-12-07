@@ -21,14 +21,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 
-/** A tool-call delta from one SSE chunk. `index` may be missing. */
-data class ToolCallDelta(
-    val index: Int?,
-    val id: String?,
-    val name: String?,
-    val arguments: String?,
-)
-
 sealed interface StreamEvent {
     data class Delta(
         val content: String?,
@@ -85,7 +77,7 @@ class ChatApi(
             .post(requestJson.toRequestBody(JSON_MEDIA))
             .build()
 
-        RequestLog.start(request.url.toString(), requestJson)
+        RequestLog.beginRequest(request.url.toString(), requestJson)
         val call = client.newCall(request)
         val job = launch(Dispatchers.IO) {
             try {
@@ -146,16 +138,41 @@ class ChatApi(
             val root = json.parseToJsonElement(payload) as? JsonObject ?: return StreamEvent.Completed
             val choices = root["choices"] as? JsonArray
             if (choices == null || choices.isEmpty()) return StreamEvent.Completed
-            val choice = choices.firstOrNull() as? JsonObject ?: return StreamEvent.Completed
-            val delta = (choice["delta"] as? JsonObject) ?: (choice["message"] as? JsonObject)
-            val finishReason = choice["finish_reason"].stringOrNull()
-            val content = delta?.get("content").textContent()
-            val reasoning = delta?.get("reasoning_content").stringOrNull()
-                ?: delta?.get("reasoning").stringOrNull()
-            val toolCalls = parseToolCallDeltas(delta?.get("tool_calls"))
-            if (content == null && reasoning == null && toolCalls.isEmpty() && finishReason == null) {
-                return StreamEvent.Completed
+
+            var content: String? = null
+            var reasoning: String? = null
+            var finishReason: String? = null
+            val toolCalls = mutableListOf<ToolCallDelta>()
+            var signal = false
+
+            for (choiceElement in choices) {
+                val choice = choiceElement as? JsonObject ?: continue
+                val delta = choice["delta"] as? JsonObject
+                val message = choice["message"] as? JsonObject
+
+                val piece = delta?.get("content").textContent() ?: message?.get("content").textContent()
+                if (!piece.isNullOrEmpty()) {
+                    content = (content ?: "") + piece
+                    signal = true
+                }
+                val thought = delta?.get("reasoning_content").stringOrNull()
+                    ?: delta?.get("reasoning").stringOrNull()
+                    ?: message?.get("reasoning_content").stringOrNull()
+                    ?: message?.get("reasoning").stringOrNull()
+                if (!thought.isNullOrEmpty()) {
+                    reasoning = (reasoning ?: "") + thought
+                    signal = true
+                }
+                val reason = choice["finish_reason"].stringOrNull()
+                if (!reason.isNullOrBlank()) {
+                    finishReason = reason
+                    RequestLog.noteFinishReason(reason)
+                    signal = true
+                }
+                collectToolCalls(delta, message, toolCalls).let { if (it) signal = true }
             }
+
+            if (!signal && toolCalls.isEmpty()) return StreamEvent.Completed
             StreamEvent.Delta(content, reasoning, toolCalls, finishReason)
         } catch (t: Throwable) {
             Log.e("ChatApi", "Could not parse SSE payload: " + (t.message ?: ""), t)
@@ -163,23 +180,79 @@ class ChatApi(
         }
     }
 
-    private fun parseToolCallDeltas(element: JsonElement?): List<ToolCallDelta> {
+    /** Returns true when at least one tool call entry was found. */
+    private fun collectToolCalls(
+        delta: JsonObject?,
+        message: JsonObject?,
+        into: MutableList<ToolCallDelta>,
+    ): Boolean {
+        val deltaCalls = parseToolCallEntries(delta?.get("tool_calls"), fromMessage = false)
+        if (deltaCalls.isNotEmpty()) {
+            into.addAll(deltaCalls)
+            return true
+        }
+        val legacyDelta = delta?.get("function_call")
+        if (legacyDelta is JsonObject) {
+            into.add(legacyFunctionCall(legacyDelta))
+            return true
+        }
+        val messageCalls = parseToolCallEntries(message?.get("tool_calls"), fromMessage = true)
+        if (messageCalls.isNotEmpty()) {
+            into.addAll(messageCalls)
+            return true
+        }
+        val legacyMessage = message?.get("function_call")
+        if (legacyMessage is JsonObject) {
+            into.add(legacyFunctionCall(legacyMessage))
+            return true
+        }
+        return false
+    }
+
+    private fun parseToolCallEntries(element: JsonElement?, fromMessage: Boolean): List<ToolCallDelta> {
         val array = element as? JsonArray ?: return emptyList()
         return array.mapNotNull { item ->
             val obj = item as? JsonObject ?: return@mapNotNull null
             val function = obj["function"] as? JsonObject
-            val index = (obj["index"] as? JsonPrimitive)
-                ?.takeIf { it !is JsonNull }
-                ?.content
-                ?.toIntOrNull()
+            val indexElement = obj["index"]
+            val index = when (indexElement) {
+                is JsonPrimitive -> if (indexElement is JsonNull) null else indexElement.content.toIntOrNull()
+                else -> null
+            }
+            val id = (obj["id"] ?: function?.get("id")).stringOrNull()?.takeIf { it.isNotBlank() }
+            val name = (function?.get("name") ?: obj["name"]).stringOrNull()?.takeIf { it.isNotBlank() }
+            val argumentsElement = firstPresent(
+                function?.get("arguments"),
+                obj["arguments"],
+                obj["input"],
+                obj["parameters"],
+                function?.get("input"),
+                function?.get("parameters"),
+            )
+            val (argumentsText, completeValue) = ToolCallAccumulator.argumentsFrom(argumentsElement)
             ToolCallDelta(
                 index = index,
-                id = obj["id"].stringOrNull(),
-                name = function?.get("name").stringOrNull(),
-                arguments = function?.get("arguments").argumentsString(),
+                id = id,
+                name = name,
+                arguments = argumentsText,
+                argumentsComplete = completeValue || fromMessage,
             )
         }
     }
+
+    private fun legacyFunctionCall(function: JsonObject): ToolCallDelta {
+        val (argumentsText, completeValue) = ToolCallAccumulator.argumentsFrom(function["arguments"])
+        return ToolCallDelta(
+            index = 0,
+            id = null,
+            name = function["name"].stringOrNull()?.takeIf { it.isNotBlank() },
+            arguments = argumentsText,
+            argumentsComplete = completeValue,
+        )
+    }
+
+    private fun firstPresent(vararg elements: JsonElement?): JsonElement? =
+        elements.firstOrNull { it != null && it !is JsonNull }
 
     private fun JsonElement?.textContent(): String? {
         if (this == null || this is JsonNull) return null
@@ -187,14 +260,6 @@ class ChatApi(
             is JsonPrimitive -> content
             is JsonArray -> mapNotNull { (it as? JsonObject)?.get("text").stringOrNull() }.joinToString("")
             else -> null
-        }
-    }
-
-    private fun JsonElement?.argumentsString(): String? {
-        if (this == null || this is JsonNull) return null
-        return when (this) {
-            is JsonPrimitive -> content
-            else -> toString()
         }
     }
 

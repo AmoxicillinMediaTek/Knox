@@ -43,7 +43,9 @@ import com.knox.app.util.toast
 fun RequestLogSheet(onDismiss: () -> Unit) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
-    val log = remember { RequestLog.snapshot() }
+    val summary = remember { RequestLog.summary() }
+    val details = remember { RequestLog.details() }
+    val log = if (summary.isBlank()) "" else summary + details
 
     KnoxBottomSheet(onDismiss = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -68,6 +70,12 @@ fun RequestLogSheet(onDismiss: () -> Unit) {
             if (log.isBlank()) {
                 KText("No request yet", color = colors.textSecondary, style = KnoxTheme.typography.body)
             } else {
+                KText(
+                    summary.trimEnd(),
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.secondary,
+                )
+                Spacer(Modifier.height(10.dp))
                 Box(
                     Modifier
                         .fillMaxWidth()
@@ -83,7 +91,7 @@ fun RequestLogSheet(onDismiss: () -> Unit) {
                                 .horizontalScroll(rememberScrollState()),
                         ) {
                             BasicText(
-                                text = log,
+                                text = details.trimStart(),
                                 style = TextStyle(
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 12.sp,

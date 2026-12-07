@@ -14,6 +14,8 @@ import com.knox.app.data.prefs.AppSettings
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
+import com.knox.app.data.remote.ToolArgsState
+import com.knox.app.data.remote.ToolCallAccumulator
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
 import com.knox.app.data.repo.ProviderRepository
@@ -46,7 +48,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import java.io.File
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -198,12 +199,6 @@ class ChatViewModel(
 
     private data class ToolCall(val id: String, val name: String, val arguments: String)
 
-    private class ToolCallAcc {
-        var id: String? = null
-        var name: String = ""
-        val arguments = StringBuilder()
-    }
-
     private data class RoundData(
         val content: String,
         val reasoning: String,
@@ -211,6 +206,8 @@ class ChatViewModel(
         val toolCalls: List<ToolCall>,
         val toolCallsJson: String?,
         val failure: String?,
+        val finishReason: String?,
+        val cutOff: Boolean,
     )
 
     private suspend fun runAssistant(chatId: Long) {
@@ -236,15 +233,19 @@ class ChatViewModel(
         }
         val tools = AgentTools(workspace, shell, KnoxJson)
 
+        RequestLog.beginTurn()
         var rounds = 0
         var completed = false
+        var argumentFailureStreak = 0
+        var finalState = RequestLog.TurnState.FINISHED
         try {
             while (rounds < MAX_ROUNDS) {
                 rounds++
-                val round = streamRound(chatId, params.copy(allowToolsFallback = rounds == 1))
+                val round = streamRound(chatId, params.copy(allowToolsFallback = rounds == 1), rounds)
                 if (round.failure != null) {
                     _turnNotice.value = round.failure
                     _events.tryEmit(round.failure)
+                    finalState = RequestLog.TurnState.FAILED
                     break
                 }
                 val empty = round.content.isBlank() && round.reasoning.isBlank() && round.toolCalls.isEmpty()
@@ -259,34 +260,60 @@ class ChatViewModel(
                     toolCallsJson = round.toolCallsJson,
                 )
                 chatRepository.finalizeTitleIfTemporary(chatId)
+
                 if (round.toolCalls.isEmpty()) {
+                    if (round.finishReason == "length") {
+                        _turnNotice.value = "Response was cut off (max tokens). Increase Max tokens in Settings > Personalization."
+                    }
                     completed = true
                     break
                 }
+                if (round.cutOff) {
+                    persistCutOffResults(chatId, round.toolCalls)
+                    _turnNotice.value = "Response was cut off (max tokens). Increase Max tokens in Settings > Personalization."
+                    completed = true
+                    break
+                }
+
                 // Keep streaming for the whole turn; clear only the round's text.
                 _streaming.value = StreamingState(active = true)
-                executeTools(chatId, tools, round.toolCalls)
+                val allArgsFailed = executeTools(chatId, tools, round.toolCalls)
+                argumentFailureStreak = if (allArgsFailed) argumentFailureStreak + 1 else 0
+                if (argumentFailureStreak >= 2) {
+                    val message = "The model sent tool calls without arguments. See Settings > Data controls > Last request log."
+                    _turnNotice.value = message
+                    _events.tryEmit(message)
+                    break
+                }
             }
             if (!completed && rounds >= MAX_ROUNDS) {
                 _turnNotice.value = "Stopped after $MAX_ROUNDS tool rounds."
                 _events.tryEmit("Stopped after $MAX_ROUNDS tool rounds.")
             }
         } catch (ce: CancellationException) {
+            finalState = RequestLog.TurnState.STOPPED
             throw ce
         } catch (t: Exception) {
             Log.e(TAG, "Assistant loop failed", t)
+            finalState = RequestLog.TurnState.FAILED
             _turnNotice.value = "Request failed: ${t.message ?: t.javaClass.simpleName}"
             _events.tryEmit(t.message ?: "Request failed.")
         } finally {
+            RequestLog.finishTurn(finalState)
             _streaming.value = StreamingState()
         }
     }
 
-    private suspend fun streamRound(chatId: Long, params: ChatRequestParams): RoundData {
+    private suspend fun streamRound(
+        chatId: Long,
+        params: ChatRequestParams,
+        roundNumber: Int,
+    ): RoundData {
         val startedAt = System.currentTimeMillis()
+        RequestLog.beginRound(roundNumber)
         _streaming.value = StreamingState(active = true, startedAt = startedAt)
         val parser = ThinkingParser()
-        val calls = linkedMapOf<Int, ToolCallAcc>()
+        val accumulator = ToolCallAccumulator()
         var answerStarted = false
         var thinkingMs: Long? = null
         var lastFinishReason: String? = null
@@ -299,27 +326,7 @@ class ChatViewModel(
                         event.reasoning?.let { parser.addReasoningDelta(it) }
                         event.content?.let { parser.addContentDelta(it) }
                         event.finishReason?.let { lastFinishReason = it }
-                        event.toolCalls.forEach { delta ->
-                            val index = delta.index
-                            val existing = index?.let { calls[it] }
-                            val startsNew = existing == null ||
-                                (delta.id != null && existing.id != null && delta.id != existing.id)
-                            val acc: ToolCallAcc
-                            if (startsNew) {
-                                val newIndex = when {
-                                    index == null -> (calls.keys.maxOrNull() ?: -1) + 1
-                                    calls.containsKey(index) -> (calls.keys.maxOrNull() ?: index) + 1
-                                    else -> index
-                                }
-                                acc = ToolCallAcc()
-                                calls[newIndex] = acc
-                            } else {
-                                acc = existing!!
-                            }
-                            if (acc.id.isNullOrBlank()) delta.id?.let { acc.id = it }
-                            delta.name?.takeIf { it.isNotBlank() }?.let { acc.name = it }
-                            delta.arguments?.let { acc.arguments.append(it) }
-                        }
+                        event.toolCalls.forEach { accumulator.accept(it) }
                         val answer = parser.answerText()
                         if (!answerStarted && answer.isNotBlank()) {
                             answerStarted = true
@@ -355,15 +362,39 @@ class ChatViewModel(
         }
 
         parser.finish()
-        val nativeCalls = calls.entries.map { (_, acc) ->
-            ToolCall(
-                id = acc.id ?: generateCallId(),
-                name = acc.name,
-                arguments = acc.arguments.toString(),
-            )
-        }.filter { it.name.isNotBlank() }
+        val finalized = accumulator.finalize()
+        if (accumulator.droppedWithoutName.isNotEmpty()) {
+            Log.w(TAG, "Dropped tool calls without a name: " + accumulator.droppedWithoutName.joinToString())
+        }
+        val cutOff = lastFinishReason == "length"
+        val nativeCalls = finalized.map { call ->
+            ToolCall(call.stableId, call.name, call.rawArguments)
+        }
         val toolCalls = if (nativeCalls.isNotEmpty()) nativeCalls else parseTextToolCalls(parser.toolCallBlocks())
-        RequestLog.recordRound(toolCalls.map { it.name }, lastFinishReason)
+        val snapshots = if (finalized.isNotEmpty()) {
+            finalized.map { call ->
+                RequestLog.CallSnapshot(
+                    stableId = call.stableId,
+                    providerId = call.providerId,
+                    index = call.index,
+                    name = call.name,
+                    arguments = call.rawArguments,
+                    state = call.argsState(cutOff),
+                )
+            }
+        } else {
+            toolCalls.map { call ->
+                RequestLog.CallSnapshot(
+                    stableId = call.id,
+                    providerId = null,
+                    index = null,
+                    name = call.name,
+                    arguments = call.arguments,
+                    state = argsState(call.arguments, cutOff),
+                )
+            }
+        }
+        RequestLog.setParsedCalls(snapshots)
 
         return RoundData(
             content = parser.answerText(),
@@ -372,10 +403,15 @@ class ChatViewModel(
             toolCalls = toolCalls,
             toolCallsJson = if (toolCalls.isEmpty()) null else encodeToolCalls(toolCalls),
             failure = failure,
+            finishReason = lastFinishReason,
+            cutOff = cutOff && toolCalls.isNotEmpty(),
         )
     }
 
-    private suspend fun executeTools(chatId: Long, tools: AgentTools, calls: List<ToolCall>) {
+    /** Returns true when every call failed because its arguments were empty or invalid. */
+    private suspend fun executeTools(chatId: Long, tools: AgentTools, calls: List<ToolCall>): Boolean {
+        var allArgsError = calls.isNotEmpty()
+        val cachedResults = mutableMapOf<String, AgentTools.ToolResult>()
         for (call in calls) {
             val messageId = chatRepository.addToolMessage(
                 chatId = chatId,
@@ -385,6 +421,13 @@ class ChatViewModel(
                 status = "running",
                 output = "",
             )
+            val cacheKey = call.name + "\u0000" + call.arguments.trim()
+            val cached = if (call.arguments.isNotBlank()) cachedResults[cacheKey] else null
+            if (cached != null) {
+                chatRepository.updateToolMessage(messageId, cached.output, cached.status)
+                if (!cached.argsError) allArgsError = false
+                continue
+            }
             val latest = AtomicReference("")
             val done = AtomicBoolean(false)
             val updater = viewModelScope.launch(Dispatchers.IO) {
@@ -401,6 +444,8 @@ class ChatViewModel(
                 done.set(true)
                 updater.join()
                 chatRepository.updateToolMessage(messageId, result.output, result.status)
+                if (!result.argsError) allArgsError = false
+                if (call.arguments.isNotBlank()) cachedResults[cacheKey] = result
             } catch (ce: CancellationException) {
                 done.set(true)
                 withContext(NonCancellable) {
@@ -410,6 +455,7 @@ class ChatViewModel(
             } catch (t: Exception) {
                 Log.e(TAG, "Tool execution failed", t)
                 done.set(true)
+                allArgsError = false
                 runCatching {
                     chatRepository.updateToolMessage(
                         messageId,
@@ -423,6 +469,7 @@ class ChatViewModel(
                 updater.cancel()
             }
         }
+        return allArgsError
     }
 
     private fun encodeToolCalls(calls: List<ToolCall>): String = buildJsonArray {
@@ -438,15 +485,13 @@ class ChatViewModel(
         }
     }.toString()
 
-    private fun generateCallId(): String =
-        "call_" + UUID.randomUUID().toString().replace("-", "").take(8)
-
     private fun parseTextToolCalls(blocks: List<String>): List<ToolCall> {
         if (blocks.isEmpty()) return emptyList()
         val validTools = setOf("bash", "read", "write", "edit", "present_files")
         return blocks.mapNotNull { block ->
-            val obj = runCatching { KnoxJson.parseToJsonElement(block) as? JsonObject }.getOrNull()
-                ?: return@mapNotNull null
+            val obj = runCatching {
+                KnoxJson.parseToJsonElement(ToolCallAccumulator.stripJsonFences(block)) as? JsonObject
+            }.getOrNull() ?: return@mapNotNull null
             val nameElement = obj["name"]
             val name = if (nameElement is JsonPrimitive && nameElement !is JsonNull) nameElement.content else null
             if (name == null || name !in validTools) return@mapNotNull null
@@ -456,7 +501,30 @@ class ChatViewModel(
                 is JsonPrimitive -> argsElement.content
                 else -> argsElement.toString()
             }
-            ToolCall(generateCallId(), name, arguments)
+            ToolCall(ToolCallAccumulator.generateCallId(), name, arguments)
+        }
+    }
+
+    private fun argsState(raw: String, cutOff: Boolean): ToolArgsState {
+        if (cutOff) return ToolArgsState.CUT_OFF
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ToolArgsState.EMPTY
+        val element = runCatching {
+            KnoxJson.parseToJsonElement(ToolCallAccumulator.stripJsonFences(trimmed))
+        }.getOrNull()
+        return if (element is JsonObject) ToolArgsState.VALID else ToolArgsState.INVALID
+    }
+
+    private suspend fun persistCutOffResults(chatId: Long, calls: List<ToolCall>) {
+        calls.forEach { call ->
+            chatRepository.addToolMessage(
+                chatId = chatId,
+                callId = call.id,
+                name = call.name,
+                argsJson = call.arguments,
+                status = "error",
+                output = CUT_OFF_MESSAGE,
+            )
         }
     }
 
@@ -544,5 +612,7 @@ class ChatViewModel(
         const val TAG = "ChatViewModel"
         const val MAX_ROUNDS = 20
         const val MAX_OUTPUT = 20 * 1024
+        const val CUT_OFF_MESSAGE =
+            "Response was cut off (max tokens) before the arguments were complete."
     }
 }

@@ -59,6 +59,7 @@ import com.knox.app.ui.components.KnoxConfirmDialog
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxSlider
+import com.knox.app.ui.components.KnoxSwitch
 import com.knox.app.ui.components.SettingRow
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.SupportedLanguages
@@ -268,7 +269,13 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
 
     var prompt by remember { mutableStateOf(settings.systemPrompt) }
     var temperature by remember { mutableStateOf(settings.temperature) }
-    var maxTokens by remember { mutableStateOf(settings.maxTokens) }
+    var autoMaxTokens by remember { mutableStateOf(settings.maxTokens == null) }
+    var maxTokens by remember { mutableStateOf(settings.maxTokens ?: 4096) }
+
+    LaunchedEffect(settings.maxTokens) {
+        autoMaxTokens = settings.maxTokens == null
+        settings.maxTokens?.let { maxTokens = it }
+    }
 
     Column(
         Modifier
@@ -327,21 +334,46 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
 
             CardContainer {
                 Column(Modifier.padding(18.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         KText("Max tokens", style = KnoxTheme.typography.row)
-                        KText("$maxTokens", color = colors.accent, style = KnoxTheme.typography.secondary)
+                        KText(
+                            if (autoMaxTokens) "Auto" else "$maxTokens",
+                            color = colors.accent,
+                            style = KnoxTheme.typography.secondary,
+                        )
                     }
                     Spacer(Modifier.height(10.dp))
-                    KnoxSlider(
-                        value = maxTokens.toFloat(),
-                        onValueChange = {
-                            val rounded = ((it / 256f).roundToInt() * 256).coerceIn(256, 8192)
-                            maxTokens = rounded
-                            viewModel.setMaxTokens(rounded)
-                        },
-                        valueRange = 256f..8192f,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        KText(
+                            "Auto (recommended)",
+                            style = KnoxTheme.typography.row,
+                            modifier = Modifier.weight(1f),
+                        )
+                        KnoxSwitch(
+                            checked = autoMaxTokens,
+                            onCheckedChange = {
+                                autoMaxTokens = it
+                                viewModel.setMaxTokens(if (it) null else maxTokens)
+                            },
+                        )
+                    }
+                    if (!autoMaxTokens) {
+                        Spacer(Modifier.height(10.dp))
+                        KnoxSlider(
+                            value = maxTokens.toFloat(),
+                            onValueChange = {
+                                val rounded = ((it / 256f).roundToInt() * 256).coerceIn(256, 8192)
+                                maxTokens = rounded
+                                viewModel.setMaxTokens(rounded)
+                            },
+                            valueRange = 256f..8192f,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
         }

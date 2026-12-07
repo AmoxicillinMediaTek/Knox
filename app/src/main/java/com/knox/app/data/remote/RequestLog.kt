@@ -2,129 +2,293 @@ package com.knox.app.data.remote
 
 import com.knox.app.data.export.KnoxJson
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 
 /**
- * In-memory log of the last request only. Never includes the Authorization
- * header or API key, and never touches disk.
+ * In-memory log of the whole last turn (all rounds). It never contains the
+ * Authorization header or the API key and is never written to disk.
  */
 object RequestLog {
 
-    private const val MAX_LINES = 300
-    private const val MAX_LINE_LENGTH = 500
-    private const val MAX_TOTAL = 100_000
+    private const val MAX_TOTAL = 200_000
+    private const val MAX_INTERESTING_LINES = 200
+    private const val MAX_LAST_LINES = 30
+    private const val MAX_LINE = 1_000
+    private const val MAX_MESSAGE = 300
+    private const val MAX_TOOL_TEXT = 2_000
+
+    enum class TurnState { IDLE, STREAMING, FINISHED, FAILED, STOPPED }
+
+    data class CallSnapshot(
+        val stableId: String,
+        val providerId: String?,
+        val index: Int?,
+        val name: String,
+        val arguments: String,
+        val state: ToolArgsState,
+    )
+
+    private class Round(val number: Int) {
+        var url: String? = null
+        var model: String? = null
+        var params: String = ""
+        val addedMessages = StringBuilder()
+        var httpStatus: Int? = null
+        var attempts = 0
+        val interesting = ArrayDeque<String>()
+        val lastLines = ArrayDeque<String>()
+        val finishReasons = mutableListOf<String>()
+        val calls = mutableListOf<CallSnapshot>()
+        var retryTools = false
+        var retryReasoning = false
+        var retryParallel = false
+    }
 
     private val lock = Any()
-    private var url: String? = null
-    private var body: String? = null
-    private val lines = ArrayDeque<String>()
-    private var status: Int? = null
-    private var rounds = 0
-    private val callsPerRound = mutableListOf<List<String>>()
-    private val finishReasons = mutableListOf<String>()
-    private var toolsRetry = false
-    private var reasoningRetry = false
-    private var timestamp = 0L
+    private val rounds = mutableListOf<Round>()
+    private var current: Round? = null
+    private var state = TurnState.IDLE
+    private var loggedMessageCount = 0
+    private var startedAt = 0L
 
-    fun isEmpty(): Boolean = synchronized(lock) { url == null }
+    fun beginTurn() = synchronized(lock) {
+        rounds.clear()
+        current = null
+        state = TurnState.STREAMING
+        loggedMessageCount = 0
+        startedAt = System.currentTimeMillis()
+    }
 
-    fun start(requestUrl: String, requestBody: String) {
-        synchronized(lock) {
-            url = requestUrl.substringBefore('?')
-            body = trimBody(requestBody)
-            lines.clear()
-            status = null
-            rounds = 0
-            callsPerRound.clear()
-            finishReasons.clear()
-            toolsRetry = false
-            reasoningRetry = false
-            timestamp = System.currentTimeMillis()
+    fun beginRound(number: Int) = synchronized(lock) {
+        if (state == TurnState.IDLE) {
+            rounds.clear()
+            loggedMessageCount = 0
+            startedAt = System.currentTimeMillis()
+            state = TurnState.STREAMING
+        }
+        val round = Round(number)
+        rounds.add(round)
+        current = round
+        state = TurnState.STREAMING
+    }
+
+    fun beginRequest(url: String, requestJson: String) = synchronized(lock) {
+        if (state == TurnState.IDLE) {
+            startedAt = System.currentTimeMillis()
+            state = TurnState.STREAMING
+        }
+        val round = current ?: Round(rounds.size + 1).also {
+            rounds.add(it)
+            current = it
+        }
+        round.attempts++
+        round.url = url.substringBefore('?')
+        val root = runCatching { KnoxJson.parseToJsonElement(requestJson) as? JsonObject }.getOrNull()
+        round.model = root?.get("model").asStringOrNull()
+        round.params = describeParams(root)
+        val messages = root?.get("messages") as? JsonArray
+        if (messages != null) {
+            val start = loggedMessageCount.coerceAtMost(messages.size)
+            for (index in start until messages.size) {
+                round.addedMessages.appendLine(formatMessage(messages[index]))
+            }
+            loggedMessageCount = messages.size
+        }
+        if (round.attempts == 1) {
+            round.httpStatus = null
+            round.interesting.clear()
+            round.lastLines.clear()
         }
     }
 
-    fun setStatus(code: Int) {
-        synchronized(lock) { status = code }
-    }
+    fun setStatus(code: Int) = synchronized(lock) { current?.httpStatus = code }
 
     fun recordLine(line: String) {
         synchronized(lock) {
-            lines.addLast(line.take(MAX_LINE_LENGTH))
-            while (lines.size > MAX_LINES) lines.removeFirst()
-        }
-    }
-
-    fun recordRound(toolNames: List<String>, finishReason: String?) {
-        synchronized(lock) {
-            rounds++
-            callsPerRound.add(toolNames)
-            if (!finishReason.isNullOrBlank() && !finishReasons.contains(finishReason)) {
-                finishReasons.add(finishReason)
+            val round = current ?: return
+            val cut = line.take(MAX_LINE)
+            round.lastLines.addLast(cut)
+            while (round.lastLines.size > MAX_LAST_LINES) round.lastLines.removeFirst()
+            val lower = line.lowercase()
+            val finishReason = lower.contains("\"finish_reason\"") &&
+                !lower.contains("\"finish_reason\":null") &&
+                !lower.contains("\"finish_reason\": null")
+            if (lower.contains("\"tool_calls\"") || lower.contains("\"function_call\"") || finishReason) {
+                round.interesting.addLast(cut)
+                while (round.interesting.size > MAX_INTERESTING_LINES) round.interesting.removeFirst()
             }
         }
     }
 
-    fun noteToolsRetry() = synchronized(lock) { toolsRetry = true }
-
-    fun noteReasoningRetry() = synchronized(lock) { reasoningRetry = true }
-
-    fun snapshot(): String = synchronized(lock) {
-        if (url == null) return ""
-        val builder = StringBuilder()
-        builder.appendLine("HTTP status: ${status ?: "?"}")
-        builder.appendLine("Rounds: $rounds")
-        builder.appendLine("Tool calls per round:")
-        callsPerRound.forEachIndexed { index, names ->
-            builder.appendLine("  ${index + 1}: ${if (names.isEmpty()) "(none)" else names.joinToString(", ")}")
+    fun noteFinishReason(reason: String) {
+        synchronized(lock) {
+            val round = current ?: return
+            if (reason.isNotBlank() && reason !in round.finishReasons) round.finishReasons.add(reason)
         }
-        builder.appendLine("finish_reason seen: ${finishReasons.joinToString(", ").ifBlank { "(none)" }}")
-        builder.appendLine("Retry without tools: ${if (toolsRetry) "yes" else "no"}")
-        builder.appendLine("Retry without reasoning_effort: ${if (reasoningRetry) "yes" else "no"}")
-        builder.appendLine(
-            "Time: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(timestamp))}",
-        )
-        builder.appendLine()
-        builder.appendLine("URL: $url")
-        builder.appendLine("Request body (message content trimmed to 200 chars):")
-        builder.appendLine(body.orEmpty())
-        builder.appendLine()
-        builder.appendLine("Last ${lines.size} SSE lines (cut to 500 chars):")
-        lines.forEach { builder.appendLine(it) }
-        builder.toString().take(MAX_TOTAL)
     }
 
-    private fun trimBody(json: String): String {
-        return try {
-            val root = KnoxJson.parseToJsonElement(json) as? JsonObject ?: return json.take(MAX_TOTAL)
-            val copy = root.toMutableMap()
-            val messages = copy["messages"] as? JsonArray
-            if (messages != null) {
-                val trimmed = buildJsonArray {
-                    messages.forEach { element ->
-                        val obj = element as? JsonObject
-                        if (obj == null) {
-                            add(element)
-                        } else {
-                            val map = obj.toMutableMap()
-                            val content = map["content"]
-                            if (content is JsonPrimitive && content.isString) {
-                                map["content"] = JsonPrimitive(content.content.take(200))
-                            }
-                            add(JsonObject(map))
-                        }
+    fun noteToolsRetry() = synchronized(lock) { current?.retryTools = true }
+
+    fun noteReasoningRetry() = synchronized(lock) { current?.retryReasoning = true }
+
+    fun noteParallelRetry() = synchronized(lock) { current?.retryParallel = true }
+
+    fun setParsedCalls(calls: List<CallSnapshot>) = synchronized(lock) {
+        current?.calls?.clear()
+        current?.calls?.addAll(calls)
+    }
+
+    fun finishTurn(result: TurnState) = synchronized(lock) {
+        state = result
+        current = null
+    }
+
+    fun isEmpty(): Boolean = synchronized(lock) { rounds.isEmpty() }
+
+    fun summary(): String {
+        return synchronized(lock) {
+            if (rounds.isEmpty()) return ""
+            val builder = StringBuilder()
+            builder.appendLine("Last turn request log")
+            builder.appendLine("State: ${state.label()}")
+            builder.appendLine("Rounds: ${rounds.size}")
+            builder.appendLine("Tool calls per round:")
+            rounds.forEach { round ->
+                val calls = round.calls
+                val text = if (calls.isEmpty()) {
+                    "(none)"
+                } else {
+                    calls.joinToString(", ") { "${it.name}(args ${it.arguments.length})" }
+                }
+                builder.appendLine("  ${round.number}: $text")
+            }
+            val reasons = rounds.flatMap { it.finishReasons }.distinct()
+            builder.appendLine("finish_reason seen: ${reasons.joinToString(", ").ifBlank { "(none)" }}")
+            builder.appendLine(
+                "Retries: tools=${yesNo(rounds.any { it.retryTools })}, " +
+                    "reasoning_effort=${yesNo(rounds.any { it.retryReasoning })}, " +
+                    "parallel_tool_calls=${yesNo(rounds.any { it.retryParallel })}",
+            )
+            builder.appendLine(
+                "Started: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(startedAt))}",
+            )
+            return builder.toString()
+        }
+    }
+
+    fun details(): String {
+        return synchronized(lock) {
+            if (rounds.isEmpty()) return ""
+            val builder = StringBuilder()
+            for (round in rounds) {
+                builder.appendLine()
+                builder.appendLine("=== Round ${round.number} ===")
+                builder.appendLine("Request: ${round.url ?: "(none)"}")
+                builder.appendLine("Model: ${round.model ?: "(unknown)"}")
+                builder.appendLine("Attempts: ${round.attempts}")
+                builder.appendLine("Params: ${round.params}")
+                builder.appendLine("Messages added since previous round:")
+                if (round.addedMessages.isEmpty()) {
+                    builder.appendLine("  (none)")
+                } else {
+                    builder.append(round.addedMessages)
+                }
+                builder.appendLine("Response: HTTP ${round.httpStatus ?: "(none)"}")
+                builder.appendLine("SSE lines with tool_calls/function_call/finish_reason (${round.interesting.size}):")
+                if (round.interesting.isEmpty()) {
+                    builder.appendLine("  (none)")
+                } else {
+                    round.interesting.forEach { builder.appendLine(it) }
+                }
+                builder.appendLine("Last ${round.lastLines.size} raw SSE lines:")
+                if (round.lastLines.isEmpty()) {
+                    builder.appendLine("  (none)")
+                } else {
+                    round.lastLines.forEach { builder.appendLine(it) }
+                }
+                builder.appendLine("Parsed tool calls:")
+                if (round.calls.isEmpty()) {
+                    builder.appendLine("  (none)")
+                } else {
+                    round.calls.forEach { call ->
+                        builder.appendLine(
+                            "  id=${call.stableId} provider_id=${call.providerId ?: "(none)"} " +
+                                "index=${call.index ?: "(none)"} name=${call.name} " +
+                                "args_len=${call.arguments.length} state=${call.state.name.lowercase()}",
+                        )
+                        builder.appendLine("    args=${call.arguments.take(MAX_TOOL_TEXT)}")
                     }
                 }
-                copy["messages"] = trimmed
             }
-            JsonObject(copy).toString().take(MAX_TOTAL)
-        } catch (t: Throwable) {
-            json.take(MAX_TOTAL)
+            return builder.toString().take(MAX_TOTAL)
         }
+    }
+
+    fun snapshot(): String {
+        return synchronized(lock) {
+            if (rounds.isEmpty()) return ""
+            val builder = StringBuilder()
+            builder.append(summary())
+            builder.append(details())
+            return builder.toString().take(MAX_TOTAL)
+        }
+    }
+
+    private fun describeParams(root: JsonObject?): String {
+        if (root == null) return "(unreadable)"
+        val parts = mutableListOf<String>()
+        parts.add("stream=${root["stream"].asStringOrNull() ?: "?"}")
+        parts.add("temperature=${root["temperature"].asStringOrNull() ?: "omitted"}")
+        parts.add("max_tokens=${root["max_tokens"].asStringOrNull() ?: "omitted"}")
+        parts.add("reasoning_effort=${root["reasoning_effort"].asStringOrNull() ?: "omitted"}")
+        parts.add("tools=${if (root["tools"] is JsonArray) "yes" else "omitted"}")
+        parts.add("tool_choice=${root["tool_choice"].asStringOrNull() ?: "omitted"}")
+        parts.add("parallel_tool_calls=${root["parallel_tool_calls"].asStringOrNull() ?: "omitted"}")
+        return parts.joinToString(", ")
+    }
+
+    private fun formatMessage(element: JsonElement): String {
+        val obj = element as? JsonObject ?: return "  ? ${element.toString().take(MAX_MESSAGE)}"
+        val role = obj["role"].asStringOrNull() ?: "?"
+        val builder = StringBuilder("  [$role]")
+        val content = obj["content"].asStringOrNull()
+        if (!content.isNullOrBlank()) {
+            val limit = if (role == "tool") MAX_TOOL_TEXT else MAX_MESSAGE
+            builder.append(' ').append(content.take(limit))
+        }
+        obj["tool_call_id"].asStringOrNull()?.let { builder.append(" tool_call_id=").append(it) }
+        (obj["tool_calls"] as? JsonArray)?.forEach { call ->
+            val callObject = call as? JsonObject ?: return@forEach
+            val function = callObject["function"] as? JsonObject
+            builder.appendLine()
+            builder.append("    tool_call id=").append(callObject["id"].asStringOrNull() ?: "?")
+            builder.append(" name=").append(function?.get("name").asStringOrNull() ?: "?")
+            val arguments = function?.get("arguments").asStringOrNull() ?: ""
+            builder.append(" arguments=").append(arguments.take(MAX_TOOL_TEXT))
+        }
+        return builder.toString()
+    }
+
+    private fun JsonElement?.asStringOrNull(): String? {
+        val primitive = this as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return primitive.content
+    }
+
+    private fun yesNo(value: Boolean): String = if (value) "yes" else "no"
+
+    private fun TurnState.label(): String = when (this) {
+        TurnState.IDLE -> "idle"
+        TurnState.STREAMING -> "streaming"
+        TurnState.FINISHED -> "finished"
+        TurnState.FAILED -> "failed"
+        TurnState.STOPPED -> "stopped"
     }
 }

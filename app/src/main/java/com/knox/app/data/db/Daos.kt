@@ -79,6 +79,9 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE chatId = :chatId")
     suspend fun count(chatId: Long): Int
 
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND toolCallId = :callId LIMIT 1")
+    suspend fun findTool(chatId: Long, callId: String): MessageEntity?
+
     @Query("UPDATE messages SET content = :content, toolStatus = :status WHERE id = :id")
     suspend fun updateTool(id: Long, content: String, status: String)
 

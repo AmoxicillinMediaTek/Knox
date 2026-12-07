@@ -19,6 +19,7 @@ import com.knox.app.data.remote.ApiException
 import com.knox.app.data.remote.ChatApi
 import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
+import com.knox.app.data.remote.ToolCallAccumulator
 import com.knox.app.tools.toolDefinitions
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.flow.Flow
@@ -43,7 +44,7 @@ data class ChatRequestParams(
     val modelId: String,
     val systemPrompt: String,
     val temperature: Float,
-    val maxTokens: Int,
+    val maxTokens: Int?,
     val enableTools: Boolean = true,
     val allowToolsFallback: Boolean = true,
 )
@@ -144,6 +145,11 @@ class ChatRepository(
         status: String,
         output: String,
     ): Long {
+        val existing = messageDao.findTool(chatId, callId)
+        if (existing != null) {
+            messageDao.updateTool(existing.id, output, status)
+            return existing.id
+        }
         val count = messageDao.count(chatId)
         val now = System.currentTimeMillis()
         val id = messageDao.insert(
@@ -187,6 +193,9 @@ class ChatRepository(
     /** Provider+model keys that rejected `tools`, remembered for the session. */
     private val toolsUnsupportedModels = mutableSetOf<String>()
 
+    /** Provider+model keys that rejected `parallel_tool_calls`, remembered for the session. */
+    private val parallelUnsupportedModels = mutableSetOf<String>()
+
     fun modelKey(params: ChatRequestParams): String = "${params.provider.id}:${params.modelId}"
 
     fun streamReply(chatId: Long, params: ChatRequestParams): Flow<StreamEvent> = flow {
@@ -194,6 +203,7 @@ class ChatRepository(
         val apiKey = providerRepository.apiKeyOf(params.provider)
         var includeReasoningEffort = params.provider.id !in reasoningUnsupportedProviders
         var includeTools = params.enableTools && modelKey(params) !in toolsUnsupportedModels
+        var includeParallel = params.enableTools && modelKey(params) !in parallelUnsupportedModels
         var attempts = 0
 
         if (params.enableTools && modelKey(params) in toolsUnsupportedModels) {
@@ -209,6 +219,7 @@ class ChatRepository(
                 maxTokens = params.maxTokens,
                 includeReasoningEffort = includeReasoningEffort,
                 includeTools = includeTools,
+                includeParallel = includeParallel,
                 injectThinkingInstruction = settingsRepository.needsPromptReasoning(modelKey(params)),
             )
             try {
@@ -219,14 +230,20 @@ class ChatRepository(
                 val code = error.code
                 val message = error.message.orEmpty()
                 val parameterError = code == 400 || code == 422
-                if (attempts <= 2 && parameterError && params.allowToolsFallback && includeTools && mentionsToolsError(message)) {
+                if (attempts <= 4 && parameterError && params.allowToolsFallback && includeTools && mentionsToolsError(message)) {
                     includeTools = false
                     toolsUnsupportedModels.add(modelKey(params))
                     RequestLog.noteToolsRetry()
                     emit(StreamEvent.ToolsUnsupported)
                     continue
                 }
-                if (attempts <= 2 && parameterError && includeReasoningEffort && mentionsParameterError(message)) {
+                if (parameterError && includeParallel && mentionsParallelError(message)) {
+                    includeParallel = false
+                    parallelUnsupportedModels.add(modelKey(params))
+                    RequestLog.noteParallelRetry()
+                    continue
+                }
+                if (attempts <= 4 && parameterError && includeReasoningEffort && mentionsParameterError(message)) {
                     includeReasoningEffort = false
                     reasoningUnsupportedProviders.add(params.provider.id)
                     RequestLog.noteReasoningRetry()
@@ -239,12 +256,27 @@ class ChatRepository(
 
     private fun mentionsToolsError(message: String): Boolean {
         val text = message.lowercase()
+        // "parallel_tool_calls" contains "tool", but the tool list itself is fine.
+        if (text.contains("parallel")) return false
         val mentionsTool = text.contains("tool") || text.contains("function") || text.contains("tool_choice")
         val rejects = text.contains("unsupported") || text.contains("not support") ||
             text.contains("does not support") || text.contains("not allowed") ||
             text.contains("not permitted") || text.contains("unknown parameter") ||
             text.contains("unknown field")
         return mentionsTool && rejects
+    }
+
+    private fun mentionsParallelError(message: String): Boolean {
+        val text = message.lowercase()
+        if (text.contains("reasoning")) return false
+        if (text.contains("tool") && !text.contains("parallel")) return false
+        return text.contains("parallel_tool_calls") ||
+            text.contains("parallel tool") ||
+            text.contains("unknown parameter") ||
+            text.contains("unsupported parameter") ||
+            text.contains("unrecognized") ||
+            text.contains("extra inputs") ||
+            text.contains("extra_forbidden")
     }
 
     private fun mentionsParameterError(message: String): Boolean {
@@ -357,9 +389,10 @@ class ChatRepository(
         history: List<MessageEntity>,
         systemPrompt: String,
         temperature: Float,
-        maxTokens: Int,
+        maxTokens: Int?,
         includeReasoningEffort: Boolean,
         includeTools: Boolean,
+        includeParallel: Boolean,
         injectThinkingInstruction: Boolean,
     ): String {
         val messages = mutableListOf<JsonObject>()
@@ -420,11 +453,12 @@ class ChatRepository(
             put("model", modelId)
             put("stream", true)
             put("temperature", temperature)
-            put("max_tokens", maxTokens)
+            if (maxTokens != null) put("max_tokens", maxTokens)
             if (includeReasoningEffort) put("reasoning_effort", "high")
             if (includeTools) {
                 put("tools", toolDefinitions())
                 put("tool_choice", "auto")
+                if (includeParallel) put("parallel_tool_calls", false)
             }
             putJsonArray("messages") { messages.forEach { add(it) } }
         }.toString()
@@ -466,7 +500,7 @@ class ChatRepository(
                         put("type", "function")
                         putJsonObject("function") {
                             put("name", call.name)
-                            put("arguments", call.arguments)
+                            put("arguments", sanitizeArguments(call.arguments))
                         }
                     }
                 }
@@ -496,6 +530,28 @@ class ChatRepository(
         }
     }
 
+    /** The provider must never receive blank or invalid JSON arguments back. */
+    private fun sanitizeArguments(raw: String): String {
+        val cleaned = ToolCallAccumulator.stripJsonFences(raw)
+        if (cleaned.isBlank()) return "{}"
+        val element = runCatching { KnoxJson.parseToJsonElement(cleaned) }.getOrNull()
+        return when (element) {
+            is JsonObject -> cleaned
+            is JsonPrimitive -> {
+                if (element.isString) {
+                    val inner = runCatching {
+                        KnoxJson.parseToJsonElement(ToolCallAccumulator.stripJsonFences(element.content))
+                    }.getOrNull()
+                    if (inner is JsonObject) inner.toString() else "{}"
+                } else {
+                    "{}"
+                }
+            }
+
+            else -> "{}"
+        }
+    }
+
     private fun JsonElement?.asString(): String? {
         val primitive = this as? JsonPrimitive ?: return null
         if (primitive is JsonNull) return null
@@ -516,7 +572,8 @@ class ChatRepository(
                 "and so on are not installed by default, use `apk add <pkg>`; the network is available). Each bash " +
                 "call starts a new shell in /workspace, so chain steps with &&. Prefer read, write and edit for file " +
                 "changes. When you produce a file the user should receive, write it and then call present_files with " +
-                "its path; do not paste the full file in your answer."
+                "its path; do not paste the full file in your answer. Call one tool at a time and wait for its " +
+                "result before the next call. Always include all required arguments."
 
         /** Temporary title shown until the first reply arrives. */
         fun temporaryTitle(message: String): String =
