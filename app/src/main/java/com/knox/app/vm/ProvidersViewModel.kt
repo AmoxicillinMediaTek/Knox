@@ -1,0 +1,137 @@
+package com.knox.app.vm
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.knox.app.data.db.ModelEntity
+import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.repo.ProviderRepository
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class EditorModel(
+    val modelId: String,
+    val enabled: Boolean,
+)
+
+data class ProviderEditorState(
+    val providerId: Long? = null,
+    val name: String = "",
+    val baseUrl: String = "",
+    val apiKey: String = "",
+    val models: List<EditorModel> = emptyList(),
+    val loading: Boolean = false,
+    val status: String? = null,
+    val error: String? = null,
+)
+
+class ProvidersViewModel(
+    private val repository: ProviderRepository,
+) : ViewModel() {
+
+    val providers: StateFlow<List<ProviderEntity>> = repository.observeProviders()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _editor = MutableStateFlow<ProviderEditorState?>(null)
+    val editor: StateFlow<ProviderEditorState?> = _editor.asStateFlow()
+
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val events: SharedFlow<String> = _events
+
+    fun startNewProvider() {
+        _editor.value = ProviderEditorState()
+    }
+
+    fun startEditProvider(provider: ProviderEntity) {
+        _editor.value = ProviderEditorState(
+            providerId = provider.id,
+            name = provider.name,
+            baseUrl = provider.baseUrl,
+            apiKey = repository.apiKeyOf(provider),
+        )
+        viewModelScope.launch {
+            val models = repository.getModels(provider.id).map { EditorModel(it.modelId, it.enabled) }
+            _editor.update { it?.copy(models = models) }
+        }
+    }
+
+    fun closeEditor() {
+        _editor.value = null
+    }
+
+    fun setName(value: String) = _editor.update { it?.copy(name = value, error = null) }
+
+    fun setBaseUrl(value: String) = _editor.update { it?.copy(baseUrl = value, error = null) }
+
+    fun setApiKey(value: String) = _editor.update { it?.copy(apiKey = value, error = null) }
+
+    fun toggleModel(modelId: String) = _editor.update { state ->
+        state?.copy(
+            models = state.models.map {
+                if (it.modelId == modelId) it.copy(enabled = !it.enabled) else it
+            },
+        )
+    }
+
+    fun loadModels() {
+        val state = _editor.value ?: return
+        if (state.baseUrl.isBlank()) {
+            _editor.update { it?.copy(error = "Enter a base URL first.") }
+            return
+        }
+        _editor.update { it?.copy(loading = true, status = null, error = null) }
+        viewModelScope.launch {
+            runCatching { repository.loadModels(state.baseUrl, state.apiKey) }
+                .onSuccess { ids ->
+                    val existing = state.models.associateBy { it.modelId }
+                    val models = ids.map { EditorModel(it, existing[it]?.enabled ?: true) }
+                    _editor.update {
+                        it?.copy(
+                            loading = false,
+                            models = models,
+                            status = "${models.size} models loaded",
+                        )
+                    }
+                }
+                .onFailure { error ->
+                    _editor.update { it?.copy(loading = false, error = error.message ?: "Failed to load models") }
+                }
+        }
+    }
+
+    fun save() {
+        val state = _editor.value ?: return
+        if (state.name.isBlank() || state.baseUrl.isBlank()) {
+            _editor.update { it?.copy(error = "Provider name and base URL are required.") }
+            return
+        }
+        viewModelScope.launch {
+            repository.saveProvider(
+                id = state.providerId,
+                name = state.name,
+                baseUrl = state.baseUrl,
+                apiKey = state.apiKey,
+                models = state.models.map {
+                    ModelEntity(providerId = state.providerId ?: 0L, modelId = it.modelId, enabled = it.enabled)
+                },
+            )
+            _editor.value = null
+            _events.tryEmit("Provider saved")
+        }
+    }
+
+    fun delete() {
+        val id = _editor.value?.providerId ?: return
+        viewModelScope.launch {
+            repository.deleteProvider(id)
+            _editor.value = null
+            _events.tryEmit("Provider deleted")
+        }
+    }
+}

@@ -1,0 +1,253 @@
+package com.knox.app.vm
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.knox.app.data.db.ChatEntity
+import com.knox.app.data.db.MessageEntity
+import com.knox.app.data.db.ModelEntity
+import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.export.StoredAttachment
+import com.knox.app.data.export.attachments
+import com.knox.app.data.prefs.AppSettings
+import com.knox.app.data.prefs.SettingsRepository
+import com.knox.app.data.remote.StreamEvent
+import com.knox.app.data.repo.ChatRepository
+import com.knox.app.data.repo.ChatRequestParams
+import com.knox.app.data.repo.ProviderRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class StreamingState(
+    val active: Boolean = false,
+    val content: String = "",
+    val reasoning: String = "",
+    val startedAt: Long = 0L,
+    val answerStarted: Boolean = false,
+    val thinkingMs: Long? = null,
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ChatViewModel(
+    private val chatRepository: ChatRepository,
+    private val providerRepository: ProviderRepository,
+    private val settingsRepository: SettingsRepository,
+) : ViewModel() {
+
+    val chats: StateFlow<List<ChatEntity>> = chatRepository.observeChats()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val providers: StateFlow<List<ProviderEntity>> = providerRepository.observeProviders()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val enabledModels: StateFlow<List<ModelEntity>> = providerRepository.observeEnabledModels()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val settings: StateFlow<AppSettings> = settingsRepository.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
+
+    private val _activeChatId = MutableStateFlow<Long?>(null)
+    val activeChatId: StateFlow<Long?> = _activeChatId.asStateFlow()
+
+    val messages: StateFlow<List<MessageEntity>> = _activeChatId
+        .flatMapLatest { id ->
+            if (id == null || id <= 0L) flowOf(emptyList()) else chatRepository.observeMessages(id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _streaming = MutableStateFlow(StreamingState())
+    val streaming: StateFlow<StreamingState> = _streaming.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    val searchResults: StateFlow<List<ChatEntity>> = _searchQuery
+        .flatMapLatest { query -> flow { emit(chatRepository.searchChats(query)) } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val events: SharedFlow<String> = _events
+
+    private var streamJob: Job? = null
+
+    fun selectChat(id: Long?) {
+        streamJob?.cancel()
+        _activeChatId.value = if (id != null && id > 0L) id else null
+    }
+
+    fun newChat() {
+        streamJob?.cancel()
+        _activeChatId.value = null
+    }
+
+    fun send(text: String, attachments: List<StoredAttachment>) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (!settings.value.hasActiveModel) {
+            _events.tryEmit("Add a provider and select a model first.")
+            return
+        }
+        startConversation(trimmed, attachments, editFromIndex = null)
+    }
+
+    fun editAndRegenerate(message: MessageEntity, newText: String) {
+        val trimmed = newText.trim()
+        if (trimmed.isEmpty()) return
+        if (!settings.value.hasActiveModel) {
+            _events.tryEmit("Add a provider and select a model first.")
+            return
+        }
+        startConversation(trimmed, message.attachments(), editFromIndex = message.orderIndex)
+    }
+
+    private fun startConversation(
+        text: String,
+        attachments: List<StoredAttachment>,
+        editFromIndex: Int?,
+    ) {
+        if (streamJob?.isActive == true) return
+        streamJob = viewModelScope.launch {
+            val chatId = chatRepository.ensureChat(_activeChatId.value)
+            if (_activeChatId.value != chatId) _activeChatId.value = chatId
+            if (editFromIndex != null) {
+                chatRepository.truncateFrom(chatId, editFromIndex)
+            }
+            chatRepository.addUserMessage(chatId, text, attachments)
+            streamAssistant(chatId)
+        }
+    }
+
+    fun stop() {
+        streamJob?.cancel()
+    }
+
+    private suspend fun streamAssistant(chatId: Long) {
+        val current = settings.value
+        val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
+        if (provider == null || current.activeModelId.isBlank()) {
+            _events.tryEmit("No model selected.")
+            return
+        }
+        val params = ChatRequestParams(
+            provider = provider,
+            modelId = current.activeModelId,
+            systemPrompt = current.systemPrompt,
+            temperature = current.temperature,
+            maxTokens = current.maxTokens,
+        )
+        val startedAt = System.currentTimeMillis()
+        _streaming.value = StreamingState(active = true, startedAt = startedAt)
+
+        val content = StringBuilder()
+        val reasoning = StringBuilder()
+        var answerStarted = false
+        var thinkingMs: Long? = null
+        var failure: String? = null
+
+        try {
+            chatRepository.streamReply(chatId, params).collect { event ->
+                when (event) {
+                    is StreamEvent.Delta -> {
+                        event.reasoning?.let { reasoning.append(it) }
+                        event.content?.let {
+                            content.append(it)
+                            if (!answerStarted) {
+                                answerStarted = true
+                                thinkingMs = System.currentTimeMillis() - startedAt
+                            }
+                        }
+                        _streaming.value = StreamingState(
+                            active = true,
+                            content = content.toString(),
+                            reasoning = reasoning.toString(),
+                            startedAt = startedAt,
+                            answerStarted = answerStarted,
+                            thinkingMs = thinkingMs,
+                        )
+                    }
+
+                    StreamEvent.Completed -> Unit
+                }
+            }
+        } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                persistAssistant(chatId, content.toString(), reasoning.toString(), thinkingMs, startedAt)
+            }
+            _streaming.value = StreamingState()
+            throw ce
+        } catch (t: Throwable) {
+            failure = t.message ?: "Request failed."
+        }
+
+        if (failure != null) {
+            persistAssistant(chatId, content.toString(), reasoning.toString(), thinkingMs, startedAt)
+            _streaming.value = StreamingState()
+            _events.tryEmit(failure)
+        } else {
+            persistAssistant(chatId, content.toString(), reasoning.toString(), thinkingMs, startedAt)
+            _streaming.value = StreamingState()
+        }
+    }
+
+    private suspend fun persistAssistant(
+        chatId: Long,
+        content: String,
+        reasoning: String,
+        thinkingMs: Long?,
+        startedAt: Long,
+    ) {
+        val text = content.trim()
+        val think = reasoning.trim()
+        if (text.isEmpty() && think.isEmpty()) return
+        chatRepository.addAssistantMessage(
+            chatId = chatId,
+            content = text,
+            reasoning = think.ifEmpty { null },
+            thinkingMs = if (think.isEmpty()) null else (thinkingMs ?: (System.currentTimeMillis() - startedAt)),
+        )
+    }
+
+    fun renameChat(id: Long, title: String) {
+        viewModelScope.launch { chatRepository.renameChat(id, title) }
+    }
+
+    fun deleteChat(id: Long) {
+        viewModelScope.launch {
+            if (_activeChatId.value == id) _activeChatId.value = null
+            chatRepository.deleteChat(id)
+        }
+    }
+
+    fun deleteChats(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            if (_activeChatId.value in ids) _activeChatId.value = null
+            chatRepository.deleteChats(ids)
+        }
+    }
+
+    fun selectModel(providerId: Long, modelId: String) {
+        viewModelScope.launch { settingsRepository.setActiveModel(providerId, modelId) }
+    }
+
+    fun toggleThink() {
+        viewModelScope.launch { settingsRepository.setThinkEnabled(!settings.value.thinkEnabled) }
+    }
+
+    fun setSearchQuery(value: String) {
+        _searchQuery.value = value
+    }
+}

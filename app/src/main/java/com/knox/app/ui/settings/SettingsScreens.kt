@@ -1,0 +1,508 @@
+package com.knox.app.ui.settings
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Dns
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.FileUpload
+import androidx.compose.material.icons.outlined.FormatSize
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.knox.app.AppContainer
+import com.knox.app.data.prefs.Appearance
+import com.knox.app.ui.components.AccentPill
+import com.knox.app.ui.components.CardContainer
+import com.knox.app.ui.components.KText
+import com.knox.app.ui.components.KnoxButton
+import com.knox.app.ui.components.KnoxConfirmDialog
+import com.knox.app.ui.components.KnoxIconButton
+import com.knox.app.ui.components.KnoxInputField
+import com.knox.app.ui.components.KnoxSlider
+import com.knox.app.ui.components.KnoxSwitch
+import com.knox.app.ui.components.SettingRow
+import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.util.SupportedLanguages
+import com.knox.app.util.applyLocaleLanguage
+import com.knox.app.util.toast
+import com.knox.app.vm.SettingsViewModel
+import java.util.Locale
+import kotlin.math.roundToInt
+
+@Composable
+fun SettingsTopBar(title: String, onBack: () -> Unit) {
+    val colors = KnoxTheme.colors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(60.dp)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        KnoxIconButton(
+            imageVector = Icons.Outlined.ChevronLeft,
+            contentDescription = "Back",
+            onClick = onBack,
+            modifier = Modifier.align(Alignment.CenterStart),
+            tint = colors.textPrimary,
+            background = colors.settingsCard,
+            size = 40.dp,
+            iconSize = 22.dp,
+        )
+        KText(title, style = KnoxTheme.typography.title)
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    container: AppContainer,
+    onBack: () -> Unit,
+    onOpenTab: (String) -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+    val appearanceLabel = when (settings.appearance) {
+        Appearance.SYSTEM -> "System"
+        Appearance.LIGHT -> "Light"
+        Appearance.DARK -> "Dark"
+    }
+    val languageLabel = SupportedLanguages.firstOrNull { it.tag == settings.language }?.label ?: "English"
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(colors.settingsBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        SettingsTopBar("Settings", onBack)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            CardContainer { SettingRow(Icons.Outlined.Dns, "Providers", { onOpenTab("providers") }) }
+            CardContainer { SettingRow(Icons.Outlined.Storage, "Data controls", { onOpenTab("data") }) }
+            CardContainer {
+                SettingRow(Icons.Outlined.Language, "Language", { onOpenTab("language") }, value = languageLabel)
+            }
+            CardContainer {
+                SettingRow(Icons.Outlined.Contrast, "Appearance", { onOpenTab("appearance") }, value = appearanceLabel)
+            }
+            CardContainer { SettingRow(Icons.Outlined.FormatSize, "Font size", { onOpenTab("font") }) }
+            CardContainer { SettingRow(Icons.Outlined.Tune, "Personalization", { onOpenTab("personalization") }) }
+        }
+    }
+}
+
+@Composable
+fun AppearanceScreen(container: AppContainer, onBack: () -> Unit) {
+    val colors = KnoxTheme.colors
+    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(colors.settingsBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        SettingsTopBar("Appearance", onBack)
+        Column(Modifier.padding(16.dp)) {
+            CardContainer {
+                Appearance.entries.forEachIndexed { index, option ->
+                    RadioSettingRow(
+                        label = when (option) {
+                            Appearance.SYSTEM -> "System"
+                            Appearance.LIGHT -> "Light"
+                            Appearance.DARK -> "Dark"
+                        },
+                        selected = settings.appearance == option,
+                        onClick = { viewModel.setAppearance(option) },
+                    )
+                    if (index != Appearance.entries.lastIndex) {
+                        Box(Modifier.height(1.dp).fillMaxWidth().background(colors.border))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun LanguageScreen(container: AppContainer, onBack: () -> Unit) {
+    val colors = KnoxTheme.colors
+    val context = LocalContext.current
+    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(colors.settingsBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        SettingsTopBar("Language", onBack)
+        Column(Modifier.padding(16.dp)) {
+            CardContainer {
+                SupportedLanguages.forEachIndexed { index, option ->
+                    CheckSettingRow(
+                        label = option.label,
+                        checked = settings.language == option.tag,
+                        onClick = {
+                            viewModel.setLanguage(option.tag)
+                            applyLocaleLanguage(context, option.tag)
+                        },
+                    )
+                    if (index != SupportedLanguages.lastIndex) {
+                        Box(Modifier.height(1.dp).fillMaxWidth().background(colors.border))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FontSizeScreen(container: AppContainer, onBack: () -> Unit) {
+    val colors = KnoxTheme.colors
+    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    var localScale by remember { mutableStateOf(settings.fontScale) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(colors.settingsBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        SettingsTopBar("Font size", onBack)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            CardContainer {
+                Column(Modifier.padding(18.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        KText("Preview", color = colors.textSecondary, style = KnoxTheme.typography.secondary)
+                        KText(
+                            "${(localScale * 100).roundToInt()}%",
+                            color = colors.accent,
+                            style = KnoxTheme.typography.secondary,
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    KnoxSlider(
+                        value = localScale,
+                        onValueChange = {
+                            localScale = it
+                            viewModel.setFontScale(it)
+                        },
+                        valueRange = 0.85f..1.3f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    KText(
+                        "The quick brown fox jumps over the lazy dog.",
+                        style = KnoxTheme.typography.body,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
+    val colors = KnoxTheme.colors
+    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+
+    var prompt by remember { mutableStateOf(settings.systemPrompt) }
+    var temperature by remember { mutableStateOf(settings.temperature) }
+    var maxTokens by remember { mutableStateOf(settings.maxTokens) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(colors.settingsBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        SettingsTopBar("Personalization", onBack)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            CardContainer {
+                Column(Modifier.padding(18.dp)) {
+                    KText("Default system prompt", style = KnoxTheme.typography.row)
+                    Spacer(Modifier.height(10.dp))
+                    KnoxInputField(
+                        value = prompt,
+                        onValueChange = {
+                            prompt = it
+                            viewModel.setSystemPrompt(it)
+                        },
+                        placeholder = "You are Knox, a helpful assistant.",
+                        singleLine = false,
+                        minHeight = 120.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            CardContainer {
+                Column(Modifier.padding(18.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        KText("Temperature", style = KnoxTheme.typography.row)
+                        KText(
+                            String.format(Locale.US, "%.2f", temperature),
+                            color = colors.accent,
+                            style = KnoxTheme.typography.secondary,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    KnoxSlider(
+                        value = temperature,
+                        onValueChange = {
+                            temperature = it
+                            viewModel.setTemperature(it)
+                        },
+                        valueRange = 0f..2f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            CardContainer {
+                Column(Modifier.padding(18.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        KText("Max tokens", style = KnoxTheme.typography.row)
+                        KText("$maxTokens", color = colors.accent, style = KnoxTheme.typography.secondary)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    KnoxSlider(
+                        value = maxTokens.toFloat(),
+                        onValueChange = {
+                            val rounded = ((it / 256f).roundToInt() * 256).coerceIn(256, 8192)
+                            maxTokens = rounded
+                            viewModel.setMaxTokens(rounded)
+                        },
+                        valueRange = 256f..8192f,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            CardContainer {
+                SwitchSettingRow(
+                    label = "Auto-collapse thinking",
+                    checked = settings.autoCollapseThinking,
+                    onCheckedChange = viewModel::setAutoCollapse,
+                )
+                Box(Modifier.height(1.dp).fillMaxWidth().background(colors.border))
+                SwitchSettingRow(
+                    label = "Send on Enter",
+                    checked = settings.sendOnEnter,
+                    onCheckedChange = viewModel::setSendOnEnter,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
+    val colors = KnoxTheme.colors
+    val context = LocalContext.current
+    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
+    val exportJson by viewModel.exportJson.collectAsStateWithLifecycle()
+
+    var pendingExportUri by remember { mutableStateOf<Uri?>(null) }
+    var showDeleteAll by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { context.toast(it) }
+    }
+
+    val createDocument = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri != null) {
+            pendingExportUri = uri
+            viewModel.requestExport()
+        }
+    }
+
+    val openDocument = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            val text = runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            }.getOrNull()
+            if (text != null) viewModel.importJson(text) else context.toast("Could not read file")
+        }
+    }
+
+    LaunchedEffect(exportJson) {
+        val json = exportJson ?: return@LaunchedEffect
+        val uri = pendingExportUri ?: return@LaunchedEffect
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { output ->
+                output.write(json.toByteArray(Charsets.UTF_8))
+            }
+        }.onSuccess { context.toast("Chats exported") }
+            .onFailure { context.toast("Export failed") }
+        pendingExportUri = null
+        viewModel.consumeExport()
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(colors.settingsBackground)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        SettingsTopBar("Data controls", onBack)
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            CardContainer {
+                SettingRow(
+                    icon = Icons.Outlined.FileUpload,
+                    label = "Export chats to JSON",
+                    onClick = { createDocument.launch("knox-chats.json") },
+                    showChevron = false,
+                )
+            }
+            CardContainer {
+                SettingRow(
+                    icon = Icons.Outlined.FileDownload,
+                    label = "Import chats from JSON",
+                    onClick = { openDocument.launch(arrayOf("application/json")) },
+                    showChevron = false,
+                )
+            }
+            CardContainer {
+                SettingRow(
+                    icon = Icons.Outlined.CleaningServices,
+                    label = "Clear cached models",
+                    onClick = { viewModel.clearModels() },
+                    showChevron = false,
+                )
+            }
+            CardContainer {
+                SettingRow(
+                    icon = Icons.Outlined.Delete,
+                    label = "Delete all chats",
+                    onClick = { showDeleteAll = true },
+                    showChevron = false,
+                    labelColor = colors.danger,
+                )
+            }
+        }
+    }
+
+    if (showDeleteAll) {
+        KnoxConfirmDialog(
+            title = "Delete all chats?",
+            message = "This removes every chat and message from this device. It cannot be undone.",
+            confirmText = "Delete all",
+            onConfirm = viewModel::deleteAllChats,
+            onDismiss = { showDeleteAll = false },
+        )
+    }
+}
+
+/* ---------------------------------------------------------------- rows */
+
+@Composable
+private fun SwitchSettingRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KText(label, style = KnoxTheme.typography.row, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(12.dp))
+        KnoxSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun RadioSettingRow(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KText(label, style = KnoxTheme.typography.row, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(12.dp))
+        com.knox.app.ui.components.KnoxRadio(selected = selected, onClick = onClick)
+    }
+}
+
+@Composable
+private fun CheckSettingRow(label: String, checked: Boolean, onClick: () -> Unit) {
+    val colors = KnoxTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KText(label, style = KnoxTheme.typography.row, modifier = Modifier.weight(1f))
+        if (checked) {
+            Spacer(Modifier.width(12.dp))
+            com.knox.app.ui.components.KnoxIcon(Icons.Outlined.Check, null, Modifier.size(20.dp), colors.accent)
+        }
+    }
+}

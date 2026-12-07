@@ -1,0 +1,118 @@
+package com.knox.app.data.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface ChatDao {
+    @Query("SELECT * FROM chats ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<ChatEntity>>
+
+    @Query("SELECT * FROM chats ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<ChatEntity>
+
+    @Query("SELECT * FROM chats WHERE id = :id")
+    suspend fun getById(id: Long): ChatEntity?
+
+    @Insert
+    suspend fun insert(chat: ChatEntity): Long
+
+    @Query("UPDATE chats SET title = :title, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun rename(id: Long, title: String, updatedAt: Long)
+
+    @Query("UPDATE chats SET updatedAt = :updatedAt WHERE id = :id")
+    suspend fun touch(id: Long, updatedAt: Long)
+
+    @Query("DELETE FROM chats WHERE id = :id")
+    suspend fun delete(id: Long)
+
+    @Query("DELETE FROM chats WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
+    @Query("DELETE FROM chats")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface MessageDao {
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY orderIndex ASC")
+    fun observeByChat(chatId: Long): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY orderIndex ASC")
+    suspend fun getByChat(chatId: Long): List<MessageEntity>
+
+    @Insert
+    suspend fun insert(message: MessageEntity): Long
+
+    @Update
+    suspend fun update(message: MessageEntity)
+
+    @Query("DELETE FROM messages WHERE chatId = :chatId AND orderIndex >= :fromIndex")
+    suspend fun deleteFrom(chatId: Long, fromIndex: Int)
+
+    @Query("DELETE FROM messages WHERE chatId = :chatId")
+    suspend fun deleteByChat(chatId: Long)
+
+    @Query("DELETE FROM messages")
+    suspend fun deleteAll()
+
+    @Query("SELECT COUNT(*) FROM messages WHERE chatId = :chatId")
+    suspend fun count(chatId: Long): Int
+
+    @Query("SELECT * FROM messages WHERE content LIKE '%' || :query || '%' OR reasoning LIKE '%' || :query || '%'")
+    suspend fun search(query: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages")
+    suspend fun getAll(): List<MessageEntity>
+}
+
+@Dao
+interface ProviderDao {
+    @Query("SELECT * FROM providers ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<ProviderEntity>>
+
+    @Query("SELECT * FROM providers ORDER BY createdAt ASC")
+    suspend fun getAll(): List<ProviderEntity>
+
+    @Query("SELECT * FROM providers WHERE id = :id")
+    suspend fun getById(id: Long): ProviderEntity?
+
+    @Insert
+    suspend fun insert(provider: ProviderEntity): Long
+
+    @Update
+    suspend fun update(provider: ProviderEntity)
+
+    @Query("DELETE FROM providers WHERE id = :id")
+    suspend fun delete(id: Long)
+}
+
+@Dao
+interface ModelDao {
+    @Query("SELECT * FROM models ORDER BY modelId ASC")
+    fun observeAll(): Flow<List<ModelEntity>>
+
+    @Query("SELECT * FROM models WHERE enabled = 1 ORDER BY modelId ASC")
+    fun observeEnabled(): Flow<List<ModelEntity>>
+
+    @Query("SELECT * FROM models WHERE providerId = :providerId ORDER BY modelId ASC")
+    fun observeByProvider(providerId: Long): Flow<List<ModelEntity>>
+
+    @Query("SELECT * FROM models WHERE providerId = :providerId ORDER BY modelId ASC")
+    suspend fun getByProvider(providerId: Long): List<ModelEntity>
+
+    @Insert
+    suspend fun insertAll(models: List<ModelEntity>)
+
+    @Query("UPDATE models SET enabled = :enabled WHERE id = :id")
+    suspend fun setEnabled(id: Long, enabled: Boolean)
+
+    @Query("DELETE FROM models WHERE providerId = :providerId")
+    suspend fun deleteByProvider(providerId: Long)
+
+    @Query("DELETE FROM models")
+    suspend fun deleteAll()
+}

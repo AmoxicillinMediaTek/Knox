@@ -1,0 +1,557 @@
+package com.knox.app.ui.chat
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AddComment
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.knox.app.AppContainer
+import com.knox.app.R
+import com.knox.app.data.db.ChatEntity
+import com.knox.app.data.db.MessageEntity
+import com.knox.app.data.db.Role
+import com.knox.app.data.export.StoredAttachment
+import com.knox.app.ui.components.KText
+import com.knox.app.ui.components.KnoxButton
+import com.knox.app.ui.components.KnoxDialog
+import com.knox.app.ui.components.KnoxIcon
+import com.knox.app.ui.components.KnoxIconButton
+import com.knox.app.ui.components.KnoxInputField
+import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.util.AttachmentKind
+import com.knox.app.util.AttachmentLoader
+import com.knox.app.util.AttachmentResult
+import com.knox.app.util.PendingAttachment
+import com.knox.app.util.copyToClipboard
+import com.knox.app.util.shareText
+import com.knox.app.util.toast
+import com.knox.app.vm.ChatViewModel
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+@Composable
+fun ChatScreen(
+    container: AppContainer,
+    onOpenSettings: () -> Unit,
+    onOpenProviders: () -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val viewModel: ChatViewModel = viewModel(factory = container.chatViewModelFactory)
+
+    val chats by viewModel.searchResults.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val providers by viewModel.providers.collectAsStateWithLifecycle()
+    val models by viewModel.enabledModels.collectAsStateWithLifecycle()
+    val streaming by viewModel.streaming.collectAsStateWithLifecycle()
+    val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) { viewModel.events.collect { context.toast(it) } }
+
+    var input by rememberSaveable { mutableStateOf("") }
+    var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
+    var showModelPicker by remember { mutableStateOf(false) }
+    var selectText by remember { mutableStateOf<String?>(null) }
+    var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var selecting by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(emptySet<Long>()) }
+    var menuChat by remember { mutableStateOf<ChatEntity?>(null) }
+    var renameChat by remember { mutableStateOf<ChatEntity?>(null) }
+
+    val drawer = remember { Animatable(0f) }
+    val drawerWidth = (LocalConfiguration.current.screenWidthDp * 0.64f).dp
+    val drawerWidthPx = with(LocalDensity.current) { drawerWidth.toPx() }
+
+    val filePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val loaded = mutableListOf<PendingAttachment>()
+            var skipped = false
+            uris.forEach { uri ->
+                when (val result = AttachmentLoader.load(context, uri, System.nanoTime())) {
+                    is AttachmentResult.Ok -> loaded.add(result.attachment)
+                    AttachmentResult.Unsupported -> skipped = true
+                    AttachmentResult.Failed -> skipped = true
+                }
+            }
+            if (loaded.isNotEmpty()) attachments = attachments + loaded
+            if (skipped) context.toast("Some files were skipped")
+        }
+    }
+
+    val activeProvider = providers.firstOrNull { it.id == settings.activeProviderId }
+    val activeModelValid = activeProvider != null && settings.activeModelId.isNotBlank() &&
+        models.any { it.providerId == activeProvider.id && it.modelId == settings.activeModelId }
+    val modelLabel = if (activeModelValid) settings.activeModelId else "Select model"
+    val sendEnabled = !streaming.active && (input.isNotBlank() || attachments.isNotEmpty()) && activeModelValid
+
+    val doSend: () -> Unit = {
+        val typed = input.trim()
+        if (typed.isNotEmpty() || attachments.isNotEmpty()) {
+            val inlineBlocks = attachments
+                .filter { it.kind == AttachmentKind.TEXT }
+                .map { "Attached file: ${it.name}\n\n${it.textContent.orEmpty()}" }
+            val body = buildString {
+                append(typed)
+                if (inlineBlocks.isNotEmpty()) {
+                    if (typed.isNotEmpty()) append("\n\n")
+                    append(inlineBlocks.joinToString("\n\n"))
+                }
+            }.trim()
+            val stored = attachments
+                .filter { it.kind == AttachmentKind.IMAGE }
+                .mapNotNull { attachment -> attachment.dataUrl?.let { StoredAttachment("image", attachment.name, it) } }
+            viewModel.send(body, stored)
+            input = ""
+            attachments = emptyList()
+            editingMessage = null
+        }
+    }
+
+    val copyText: (String) -> Unit = { text ->
+        context.copyToClipboard(text)
+        context.toast("Copied")
+    }
+
+    val drawerOpen: () -> Unit = { scope.launch { drawer.animateTo(1f, tween(250)) } }
+    val drawerClose: () -> Unit = { scope.launch { drawer.animateTo(0f, tween(200)) } }
+
+    BackHandler(
+        enabled = drawer.value > 0.5f || selectText != null || showModelPicker || editingMessage != null || selecting,
+    ) {
+        when {
+            drawer.value > 0.5f -> drawerClose()
+            selectText != null -> selectText = null
+            showModelPicker -> showModelPicker = false
+            editingMessage != null -> editingMessage = null
+            else -> {
+                selecting = false
+                selectedIds = emptySet()
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(colors.background)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { translationX = drawerWidthPx * drawer.value },
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
+            ) {
+                ChatTopBar(
+                    onMenu = drawerOpen,
+                    onNewChat = {
+                        editingMessage = null
+                        input = ""
+                        attachments = emptyList()
+                        viewModel.setSearchQuery("")
+                        viewModel.newChat()
+                    },
+                )
+                Box(Modifier.weight(1f)) {
+                    MessageList(
+                        messages = messages,
+                        streamingActive = streaming.active,
+                        streaming = streaming,
+                        autoCollapse = settings.autoCollapseThinking,
+                        showEmpty = messages.isEmpty() && !streaming.active,
+                        noProviders = providers.isEmpty(),
+                        editingMessageId = editingMessage?.id,
+                        onOpenProviders = onOpenProviders,
+                        onCopy = copyText,
+                        onSelect = { selectText = it },
+                        onShare = { context.shareText(it) },
+                        onStartEdit = { editingMessage = it },
+                        onCancelEdit = { editingMessage = null },
+                        onSendEdit = { message, text ->
+                            editingMessage = null
+                            viewModel.editAndRegenerate(message, text)
+                        },
+                    )
+                }
+                Composer(
+                    input = input,
+                    onInputChange = { input = it },
+                    attachments = attachments,
+                    onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
+                    onPickFiles = { filePicker.launch(arrayOf("*/*")) },
+                    thinkEnabled = settings.thinkEnabled,
+                    onToggleThink = viewModel::toggleThink,
+                    modelLabel = modelLabel,
+                    onOpenModelPicker = { showModelPicker = true },
+                    streaming = streaming.active,
+                    sendEnabled = sendEnabled,
+                    sendOnEnter = settings.sendOnEnter,
+                    onSend = doSend,
+                    onStop = viewModel::stop,
+                )
+            }
+        }
+
+        if (drawer.value > 0.001f) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f * drawer.value))
+                    .pointerInput(Unit) { detectTapGestures { drawerClose() } },
+            )
+        }
+
+        Box(
+            Modifier
+                .fillMaxHeight()
+                .width(drawerWidth)
+                .offset { IntOffset(((drawer.value - 1f) * drawerWidthPx).roundToInt(), 0) },
+        ) {
+            SidebarContent(
+                chats = chats,
+                activeChatId = activeChatId,
+                searchQuery = searchQuery,
+                onSearchChange = viewModel::setSearchQuery,
+                onSelectChat = { id ->
+                    editingMessage = null
+                    viewModel.selectChat(id)
+                    drawerClose()
+                },
+                onChatLongPress = { menuChat = it },
+                selecting = selecting,
+                selectedIds = selectedIds,
+                onStartSelecting = {
+                    selecting = true
+                    selectedIds = emptySet()
+                },
+                onStopSelecting = {
+                    selecting = false
+                    selectedIds = emptySet()
+                },
+                onToggleSelected = { id ->
+                    selectedIds = if (selectedIds.contains(id)) selectedIds - id else selectedIds + id
+                },
+                onDeleteSelected = {
+                    viewModel.deleteChats(selectedIds.toList())
+                    selectedIds = emptySet()
+                    selecting = false
+                },
+                onOpenSettings = {
+                    drawerClose()
+                    onOpenSettings()
+                },
+            )
+        }
+
+        if (drawer.value < 0.99f) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .width(22.dp)
+                    .pointerInput(Unit) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { scope.launch { drawer.stop() } },
+                            onDragEnd = {
+                                scope.launch { drawer.animateTo(if (drawer.value > 0.4f) 1f else 0f, tween(220)) }
+                            },
+                            onDragCancel = {
+                                scope.launch { drawer.animateTo(if (drawer.value > 0.4f) 1f else 0f, tween(220)) }
+                            },
+                            onHorizontalDrag = { change, amount ->
+                                change.consume()
+                                scope.launch { drawer.snapTo((drawer.value + amount / drawerWidthPx).coerceIn(0f, 1f)) }
+                            },
+                        )
+                    },
+            )
+        }
+
+        if (showModelPicker) {
+            ModelPickerSheet(
+                models = models,
+                providers = providers,
+                activeProviderId = settings.activeProviderId,
+                activeModelId = settings.activeModelId,
+                onSelect = { providerId, modelId -> viewModel.selectModel(providerId, modelId) },
+                onDismiss = { showModelPicker = false },
+            )
+        }
+
+        selectText?.let { text ->
+            SelectSheet(text = text, onDismiss = { selectText = null })
+        }
+    }
+
+    menuChat?.let { chat ->
+        KnoxDialog(onDismiss = { menuChat = null }) {
+            KText(chat.title, style = KnoxTheme.typography.row, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(18.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                KnoxButton("Rename", onClick = {
+                    renameChat = chat
+                    menuChat = null
+                }, filled = false)
+                Spacer(Modifier.width(10.dp))
+                KnoxButton("Delete", onClick = {
+                    viewModel.deleteChat(chat.id)
+                    menuChat = null
+                }, danger = true)
+            }
+        }
+    }
+
+    renameChat?.let { chat ->
+        RenameChatDialog(
+            initial = chat.title,
+            onRename = { title ->
+                viewModel.renameChat(chat.id, title)
+                renameChat = null
+            },
+            onDismiss = { renameChat = null },
+        )
+    }
+}
+
+@Composable
+private fun ChatTopBar(onMenu: () -> Unit, onNewChat: () -> Unit) {
+    val colors = KnoxTheme.colors
+    Box(
+        Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .align(Alignment.CenterStart)
+                .size(40.dp)
+                .clip(RoundedCornerShape(50))
+                .clickable { onMenu() },
+            contentAlignment = Alignment.Center,
+        ) {
+            KnoxIcon(painterResource(R.drawable.ic_menu), "Open menu", Modifier.size(22.dp), colors.textPrimary)
+        }
+        KnoxIconButton(
+            imageVector = Icons.Outlined.AddComment,
+            contentDescription = "New chat",
+            onClick = onNewChat,
+            modifier = Modifier.align(Alignment.CenterEnd),
+            tint = colors.textPrimary,
+            size = 40.dp,
+            iconSize = 22.dp,
+        )
+    }
+}
+
+@Composable
+private fun MessageList(
+    messages: List<MessageEntity>,
+    streamingActive: Boolean,
+    streaming: com.knox.app.vm.StreamingState,
+    autoCollapse: Boolean,
+    showEmpty: Boolean,
+    noProviders: Boolean,
+    editingMessageId: Long?,
+    onOpenProviders: () -> Unit,
+    onCopy: (String) -> Unit,
+    onSelect: (String) -> Unit,
+    onShare: (String) -> Unit,
+    onStartEdit: (MessageEntity) -> Unit,
+    onCancelEdit: () -> Unit,
+    onSendEdit: (MessageEntity, String) -> Unit,
+) {
+    val listState = rememberLazyListState()
+    val atBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            info.totalItemsCount == 0 ||
+                (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 1
+        }
+    }
+
+    LaunchedEffect(messages.size, streamingActive) {
+        if (atBottom) {
+            val count = listState.layoutInfo.totalItemsCount
+            if (count > 0) listState.animateScrollToItem(count - 1)
+        }
+    }
+    LaunchedEffect(streaming.content, streaming.reasoning) {
+        if (atBottom && streamingActive) {
+            val count = listState.layoutInfo.totalItemsCount
+            if (count > 0) listState.scrollToItem(count - 1)
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        if (showEmpty) {
+            item {
+                Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
+                    EmptyState(noProviders = noProviders, onAddProvider = onOpenProviders)
+                }
+            }
+        }
+        items(messages, key = { it.id }) { message ->
+            when (message.roleEnum) {
+                Role.USER -> UserMessageRow(
+                    message = message,
+                    editing = editingMessageId == message.id,
+                    onCopy = { onCopy(message.content) },
+                    onSelect = { onSelect(message.content) },
+                    onShare = { onShare(message.content) },
+                    onStartEdit = { onStartEdit(message) },
+                    onCancelEdit = onCancelEdit,
+                    onSendEdit = { text -> onSendEdit(message, text) },
+                )
+
+                else -> AssistantMessageRow(
+                    message = message,
+                    autoCollapse = autoCollapse,
+                    onCopy = { onCopy(message.content) },
+                    onSelect = { onSelect(message.content) },
+                    onShare = { onShare(message.content) },
+                    onCopyCode = onCopy,
+                )
+            }
+        }
+        if (streamingActive) {
+            item(key = "streaming") {
+                StreamingMessageRow(
+                    state = streaming,
+                    autoCollapse = autoCollapse,
+                    onCopyCode = onCopy,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyState(noProviders: Boolean, onAddProvider: () -> Unit) {
+    val colors = KnoxTheme.colors
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        KnoxIcon(painterResource(R.drawable.ic_knox_mark), "Knox", Modifier.size(64.dp), colors.accent)
+        Spacer(Modifier.height(20.dp))
+        KText("Hi. How can I help?", style = KnoxTheme.typography.greeting)
+        if (noProviders) {
+            Spacer(Modifier.height(24.dp))
+            KnoxButton("Add a provider", onClick = onAddProvider, leading = Icons.Outlined.Add)
+        }
+    }
+}
+
+@Composable
+private fun SelectSheet(text: String, onDismiss: () -> Unit) {
+    com.knox.app.ui.components.KnoxBottomSheet(onDismiss = onDismiss) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            KText("Select text", style = KnoxTheme.typography.row)
+            Spacer(Modifier.height(12.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                SelectionContainer {
+                    KText(text, style = KnoxTheme.typography.body)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenameChatDialog(
+    initial: String,
+    onRename: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by remember { mutableStateOf(initial) }
+    KnoxDialog(onDismiss) {
+        KText("Rename chat", style = KnoxTheme.typography.title)
+        Spacer(Modifier.height(14.dp))
+        KnoxInputField(
+            value = text,
+            onValueChange = { text = it },
+            placeholder = "Chat title",
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            KnoxButton("Cancel", onDismiss, filled = false)
+            Spacer(Modifier.width(10.dp))
+            KnoxButton(
+                "Rename",
+                onClick = { onRename(text.trim()) },
+                enabled = text.isNotBlank(),
+            )
+        }
+    }
+}
