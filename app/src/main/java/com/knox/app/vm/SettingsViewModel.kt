@@ -43,10 +43,6 @@ class SettingsViewModel(
 
     fun setMaxTokens(value: Int) = viewModelScope.launch { settingsRepository.setMaxTokens(value) }
 
-    fun setAutoCollapse(value: Boolean) = viewModelScope.launch { settingsRepository.setAutoCollapseThinking(value) }
-
-    fun setSendOnEnter(value: Boolean) = viewModelScope.launch { settingsRepository.setSendOnEnter(value) }
-
     fun requestExport() {
         viewModelScope.launch { _exportJson.value = chatRepository.exportJson() }
     }

@@ -107,8 +107,23 @@ interface ModelDao {
     @Insert
     suspend fun insertAll(models: List<ModelEntity>)
 
+    @Insert
+    suspend fun insert(model: ModelEntity): Long
+
+    @Query("SELECT * FROM models WHERE providerId = :providerId AND modelId = :modelId LIMIT 1")
+    suspend fun find(providerId: Long, modelId: String): ModelEntity?
+
     @Query("UPDATE models SET enabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: Long, enabled: Boolean)
+
+    @Query("DELETE FROM models WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM models WHERE providerId = :providerId AND isCustom = 0")
+    suspend fun deleteNonCustomByProvider(providerId: Long)
+
+    @Query("DELETE FROM models WHERE isCustom = 0")
+    suspend fun deleteAllNonCustom()
 
     @Query("DELETE FROM models WHERE providerId = :providerId")
     suspend fun deleteByProvider(providerId: Long)

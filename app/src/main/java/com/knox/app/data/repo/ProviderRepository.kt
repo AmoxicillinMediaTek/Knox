@@ -31,8 +31,9 @@ class ProviderRepository(
     fun apiKeyOf(provider: ProviderEntity): String = crypto.decrypt(provider.encryptedApiKey)
 
     /**
-     * Insert or update a provider, then replace its stored model list.
-     * Returns the provider id.
+     * Insert or update a provider, then refresh its model list. Custom models
+     * (added through "Use model id") are always kept; only provider-loaded
+     * models are replaced by [models].
      */
     suspend fun saveProvider(
         id: Long?,
@@ -63,13 +64,37 @@ class ProviderRepository(
                     createdAt = existing?.createdAt ?: now,
                 ),
             )
-            modelDao.deleteByProvider(id)
             id
         }
-        if (models.isNotEmpty()) {
+
+        // Custom models are user data: upsert and never delete them here.
+        val customModels = models.filter { it.isCustom }.distinctBy { it.modelId }
+        customModels.forEach { custom ->
+            val existing = modelDao.find(providerId, custom.modelId)
+            if (existing == null) {
+                modelDao.insert(
+                    ModelEntity(
+                        providerId = providerId,
+                        modelId = custom.modelId,
+                        enabled = custom.enabled,
+                        isCustom = true,
+                    ),
+                )
+            } else {
+                modelDao.setEnabled(existing.id, custom.enabled)
+            }
+        }
+
+        // Replace only the provider-loaded models.
+        val customIds = customModels.map { it.modelId }.toSet()
+        val nonCustom = models
+            .filter { !it.isCustom && it.modelId !in customIds }
+            .distinctBy { it.modelId }
+        modelDao.deleteNonCustomByProvider(providerId)
+        if (nonCustom.isNotEmpty()) {
             modelDao.insertAll(
-                models.map {
-                    ModelEntity(providerId = providerId, modelId = it.modelId, enabled = it.enabled)
+                nonCustom.map {
+                    ModelEntity(providerId = providerId, modelId = it.modelId, enabled = it.enabled, isCustom = false)
                 },
             )
         }
@@ -83,7 +108,18 @@ class ProviderRepository(
 
     suspend fun loadModels(baseUrl: String, apiKey: String): List<String> = api.listModels(baseUrl, apiKey)
 
+    /** Persist a model typed by hand. Returns false when provider + id already exist. */
+    suspend fun addCustomModel(providerId: Long, modelId: String): Boolean {
+        val trimmed = modelId.trim()
+        if (providerId <= 0L || trimmed.isEmpty()) return false
+        if (modelDao.find(providerId, trimmed) != null) return false
+        modelDao.insert(ModelEntity(providerId = providerId, modelId = trimmed, enabled = true, isCustom = true))
+        return true
+    }
+
+    suspend fun removeModel(id: Long) = modelDao.deleteById(id)
+
     suspend fun setModelEnabled(id: Long, enabled: Boolean) = modelDao.setEnabled(id, enabled)
 
-    suspend fun clearModels() = modelDao.deleteAll()
+    suspend fun clearModels() = modelDao.deleteAllNonCustom()
 }

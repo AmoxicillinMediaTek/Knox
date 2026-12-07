@@ -17,8 +17,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowUpward
@@ -26,7 +24,6 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
-import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,10 +31,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.knox.app.ui.components.AccentPill
 import com.knox.app.ui.components.ChevronPill
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxIcon
@@ -53,13 +48,10 @@ fun Composer(
     attachments: List<PendingAttachment>,
     onRemoveAttachment: (Long) -> Unit,
     onPickFiles: () -> Unit,
-    thinkEnabled: Boolean,
-    onToggleThink: () -> Unit,
     modelLabel: String,
     onOpenModelPicker: () -> Unit,
     streaming: Boolean,
     sendEnabled: Boolean,
-    sendOnEnter: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -95,10 +87,6 @@ fun Composer(
             textStyle = KnoxTheme.typography.body.copy(color = colors.textPrimary),
             cursorBrush = SolidColor(colors.accent),
             maxLines = 6,
-            keyboardOptions = KeyboardOptions(
-                imeAction = if (sendOnEnter) ImeAction.Send else ImeAction.Default,
-            ),
-            keyboardActions = KeyboardActions(onSend = { onSend() }),
             decorationBox = { innerTextField ->
                 Box {
                     if (input.isEmpty()) {
@@ -117,18 +105,11 @@ fun Composer(
             Modifier.fillMaxWidth().padding(top = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AccentPill(
-                text = "Think",
-                onClick = onToggleThink,
-                selected = thinkEnabled,
-                leading = Icons.Outlined.Psychology,
-            )
-            Spacer(Modifier.width(8.dp))
             ChevronPill(
                 text = modelLabel,
                 onClick = onOpenModelPicker,
                 chevron = Icons.Outlined.KeyboardArrowDown,
-                modifier = Modifier.widthIn(max = 170.dp),
+                modifier = Modifier.widthIn(max = 220.dp),
             )
             Spacer(Modifier.weight(1f))
             KnoxIconButton(

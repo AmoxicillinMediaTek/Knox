@@ -243,8 +243,18 @@ class ChatViewModel(
         viewModelScope.launch { settingsRepository.setActiveModel(providerId, modelId) }
     }
 
-    fun toggleThink() {
-        viewModelScope.launch { settingsRepository.setThinkEnabled(!settings.value.thinkEnabled) }
+    /** Sets a hand-typed model as active and stores it as a custom model. */
+    fun useCustomModel(providerId: Long, modelId: String) {
+        val trimmed = modelId.trim()
+        if (providerId <= 0L || trimmed.isEmpty()) return
+        viewModelScope.launch {
+            providerRepository.addCustomModel(providerId, trimmed)
+            settingsRepository.setActiveModel(providerId, trimmed)
+        }
+    }
+
+    fun removeCustomModel(modelDatabaseId: Long) {
+        viewModelScope.launch { providerRepository.removeModel(modelDatabaseId) }
     }
 
     fun setSearchQuery(value: String) {

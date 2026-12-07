@@ -50,15 +50,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
 import com.knox.app.data.prefs.Appearance
-import com.knox.app.ui.components.AccentPill
 import com.knox.app.ui.components.CardContainer
 import com.knox.app.ui.components.KText
-import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxSlider
-import com.knox.app.ui.components.KnoxSwitch
 import com.knox.app.ui.components.SettingRow
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.SupportedLanguages
@@ -335,20 +332,6 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
                     )
                 }
             }
-
-            CardContainer {
-                SwitchSettingRow(
-                    label = "Auto-collapse thinking",
-                    checked = settings.autoCollapseThinking,
-                    onCheckedChange = viewModel::setAutoCollapse,
-                )
-                Box(Modifier.height(1.dp).fillMaxWidth().background(colors.border))
-                SwitchSettingRow(
-                    label = "Send on Enter",
-                    checked = settings.sendOnEnter,
-                    onCheckedChange = viewModel::setSendOnEnter,
-                )
-            }
         }
     }
 }
@@ -456,24 +439,6 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
 }
 
 /* ---------------------------------------------------------------- rows */
-
-@Composable
-private fun SwitchSettingRow(
-    label: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 18.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        KText(label, style = KnoxTheme.typography.row, modifier = Modifier.weight(1f))
-        Spacer(Modifier.width(12.dp))
-        KnoxSwitch(checked = checked, onCheckedChange = onCheckedChange)
-    }
-}
 
 @Composable
 private fun RadioSettingRow(label: String, selected: Boolean, onClick: () -> Unit) {

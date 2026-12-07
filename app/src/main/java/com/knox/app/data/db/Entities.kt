@@ -1,5 +1,6 @@
 package com.knox.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -63,4 +64,5 @@ data class ModelEntity(
     val providerId: Long,
     val modelId: String,
     val enabled: Boolean = true,
+    @ColumnInfo(defaultValue = "0") val isCustom: Boolean = false,
 )

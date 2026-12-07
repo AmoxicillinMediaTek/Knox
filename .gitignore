@@ -12,3 +12,7 @@ local.properties
 *.keystore
 /app/build
 /app/release
+
+# Build outputs / APKs
+*.apk
+*.aab

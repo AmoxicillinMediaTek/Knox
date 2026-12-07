@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 data class EditorModel(
     val modelId: String,
     val enabled: Boolean,
+    val isCustom: Boolean = false,
 )
 
 data class ProviderEditorState(
@@ -56,7 +57,7 @@ class ProvidersViewModel(
             apiKey = repository.apiKeyOf(provider),
         )
         viewModelScope.launch {
-            val models = repository.getModels(provider.id).map { EditorModel(it.modelId, it.enabled) }
+            val models = repository.getModels(provider.id).map { EditorModel(it.modelId, it.enabled, it.isCustom) }
             _editor.update { it?.copy(models = models) }
         }
     }
@@ -89,13 +90,17 @@ class ProvidersViewModel(
         viewModelScope.launch {
             runCatching { repository.loadModels(state.baseUrl, state.apiKey) }
                 .onSuccess { ids ->
+                    val custom = state.models.filter { it.isCustom }
+                    val customIds = custom.map { it.modelId }.toSet()
                     val existing = state.models.associateBy { it.modelId }
-                    val models = ids.map { EditorModel(it, existing[it]?.enabled ?: true) }
+                    val loaded = ids
+                        .filter { it !in customIds }
+                        .map { EditorModel(it, existing[it]?.enabled ?: true, isCustom = false) }
                     _editor.update {
                         it?.copy(
                             loading = false,
-                            models = models,
-                            status = "${models.size} models loaded",
+                            models = custom + loaded,
+                            status = "${loaded.size} models loaded",
                         )
                     }
                 }
@@ -118,7 +123,12 @@ class ProvidersViewModel(
                 baseUrl = state.baseUrl,
                 apiKey = state.apiKey,
                 models = state.models.map {
-                    ModelEntity(providerId = state.providerId ?: 0L, modelId = it.modelId, enabled = it.enabled)
+                    ModelEntity(
+                        providerId = state.providerId ?: 0L,
+                        modelId = it.modelId,
+                        enabled = it.enabled,
+                        isCustom = it.isCustom,
+                    )
                 },
             )
             _editor.value = null

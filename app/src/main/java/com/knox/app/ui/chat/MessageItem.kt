@@ -1,5 +1,7 @@
 package com.knox.app.ui.chat
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -90,7 +92,6 @@ fun UserMessageRow(
 @Composable
 fun AssistantMessageRow(
     message: MessageEntity,
-    autoCollapse: Boolean,
     onCopy: () -> Unit,
     onSelect: () -> Unit,
     onShare: () -> Unit,
@@ -101,9 +102,7 @@ fun AssistantMessageRow(
             ThinkingAccordion(
                 reasoning = message.reasoning,
                 thinkingMs = message.thinkingMs,
-                streaming = false,
-                autoCollapse = autoCollapse,
-                contentStarted = true,
+                thinking = false,
             )
             Spacer(Modifier.height(10.dp))
         }
@@ -117,7 +116,6 @@ fun AssistantMessageRow(
 @Composable
 fun StreamingMessageRow(
     state: StreamingState,
-    autoCollapse: Boolean,
     onCopyCode: (String) -> Unit,
 ) {
     val colors = KnoxTheme.colors
@@ -125,10 +123,8 @@ fun StreamingMessageRow(
         if (state.reasoning.isNotBlank()) {
             ThinkingAccordion(
                 reasoning = state.reasoning,
-                thinkingMs = null,
-                streaming = true,
-                autoCollapse = autoCollapse,
-                contentStarted = state.answerStarted,
+                thinkingMs = state.thinkingMs,
+                thinking = !state.answerStarted,
             )
             Spacer(Modifier.height(10.dp))
         }
@@ -144,29 +140,33 @@ fun StreamingMessageRow(
 fun ThinkingAccordion(
     reasoning: String,
     thinkingMs: Long?,
-    streaming: Boolean,
-    autoCollapse: Boolean,
-    contentStarted: Boolean,
+    thinking: Boolean,
 ) {
     val colors = KnoxTheme.colors
-    var expanded by remember { mutableStateOf(streaming) }
+    var expanded by remember { mutableStateOf(thinking) }
+    var userToggled by remember { mutableStateOf(false) }
 
-    LaunchedEffect(streaming, contentStarted, autoCollapse) {
-        expanded = if (streaming) !(contentStarted && autoCollapse) else false
+    LaunchedEffect(thinking) {
+        if (!userToggled) expanded = thinking
     }
 
-    Column(Modifier.fillMaxWidth()) {
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, label = "accordionChevron")
+
+    Column(Modifier.fillMaxWidth().animateContentSize()) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .clickable { expanded = !expanded }
+                .clickable {
+                    userToggled = true
+                    expanded = !expanded
+                }
                 .padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             KnoxIcon(Icons.Outlined.Psychology, null, Modifier.size(18.dp), colors.textSecondary)
             Spacer(Modifier.width(8.dp))
-            if (streaming) {
+            if (thinking) {
                 ShimmerText("Thinking...", style = KnoxTheme.typography.secondary)
             } else {
                 KText(
@@ -179,7 +179,7 @@ fun ThinkingAccordion(
             KnoxIcon(
                 Icons.Outlined.KeyboardArrowDown,
                 null,
-                Modifier.size(18.dp).rotate(if (expanded) 180f else 0f),
+                Modifier.size(18.dp).rotate(rotation),
                 colors.textSecondary,
             )
         }

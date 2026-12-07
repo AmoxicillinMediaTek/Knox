@@ -220,7 +220,6 @@ fun ChatScreen(
                         messages = messages,
                         streamingActive = streaming.active,
                         streaming = streaming,
-                        autoCollapse = settings.autoCollapseThinking,
                         showEmpty = messages.isEmpty() && !streaming.active,
                         noProviders = providers.isEmpty(),
                         editingMessageId = editingMessage?.id,
@@ -242,13 +241,10 @@ fun ChatScreen(
                     attachments = attachments,
                     onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
                     onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-                    thinkEnabled = settings.thinkEnabled,
-                    onToggleThink = viewModel::toggleThink,
                     modelLabel = modelLabel,
                     onOpenModelPicker = { showModelPicker = true },
                     streaming = streaming.active,
                     sendEnabled = sendEnabled,
-                    sendOnEnter = settings.sendOnEnter,
                     onSend = doSend,
                     onStop = viewModel::stop,
                 )
@@ -337,6 +333,8 @@ fun ChatScreen(
                 activeProviderId = settings.activeProviderId,
                 activeModelId = settings.activeModelId,
                 onSelect = { providerId, modelId -> viewModel.selectModel(providerId, modelId) },
+                onRemoveCustom = { modelDatabaseId -> viewModel.removeCustomModel(modelDatabaseId) },
+                onUseModelId = { providerId, modelId -> viewModel.useCustomModel(providerId, modelId) },
                 onDismiss = { showModelPicker = false },
             )
         }
@@ -410,7 +408,6 @@ private fun MessageList(
     messages: List<MessageEntity>,
     streamingActive: Boolean,
     streaming: com.knox.app.vm.StreamingState,
-    autoCollapse: Boolean,
     showEmpty: Boolean,
     noProviders: Boolean,
     editingMessageId: Long?,
@@ -472,7 +469,6 @@ private fun MessageList(
 
                 else -> AssistantMessageRow(
                     message = message,
-                    autoCollapse = autoCollapse,
                     onCopy = { onCopy(message.content) },
                     onSelect = { onSelect(message.content) },
                     onShare = { onShare(message.content) },
@@ -484,7 +480,6 @@ private fun MessageList(
             item(key = "streaming") {
                 StreamingMessageRow(
                     state = streaming,
-                    autoCollapse = autoCollapse,
                     onCopyCode = onCopy,
                 )
             }

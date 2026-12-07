@@ -3,7 +3,6 @@ package com.knox.app.data.prefs
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -22,9 +21,6 @@ data class AppSettings(
     val systemPrompt: String = "",
     val temperature: Float = 0.7f,
     val maxTokens: Int = 2048,
-    val autoCollapseThinking: Boolean = true,
-    val sendOnEnter: Boolean = true,
-    val thinkEnabled: Boolean = false,
     val activeProviderId: Long = -1L,
     val activeModelId: String = "",
 ) {
@@ -42,9 +38,6 @@ class SettingsRepository(private val context: Context) {
         val systemPrompt = stringPreferencesKey("system_prompt")
         val temperature = floatPreferencesKey("temperature")
         val maxTokens = intPreferencesKey("max_tokens")
-        val autoCollapse = booleanPreferencesKey("auto_collapse_thinking")
-        val sendOnEnter = booleanPreferencesKey("send_on_enter")
-        val thinkEnabled = booleanPreferencesKey("think_enabled")
         val activeProvider = longPreferencesKey("active_provider")
         val activeModel = stringPreferencesKey("active_model")
     }
@@ -58,9 +51,6 @@ class SettingsRepository(private val context: Context) {
             systemPrompt = prefs[Keys.systemPrompt] ?: "",
             temperature = prefs[Keys.temperature] ?: 0.7f,
             maxTokens = prefs[Keys.maxTokens] ?: 2048,
-            autoCollapseThinking = prefs[Keys.autoCollapse] ?: true,
-            sendOnEnter = prefs[Keys.sendOnEnter] ?: true,
-            thinkEnabled = prefs[Keys.thinkEnabled] ?: false,
             activeProviderId = prefs[Keys.activeProvider] ?: -1L,
             activeModelId = prefs[Keys.activeModel] ?: "",
         )
@@ -83,15 +73,6 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setMaxTokens(value: Int) =
         context.settingsDataStore.edit { it[Keys.maxTokens] = value }
-
-    suspend fun setAutoCollapseThinking(value: Boolean) =
-        context.settingsDataStore.edit { it[Keys.autoCollapse] = value }
-
-    suspend fun setSendOnEnter(value: Boolean) =
-        context.settingsDataStore.edit { it[Keys.sendOnEnter] = value }
-
-    suspend fun setThinkEnabled(value: Boolean) =
-        context.settingsDataStore.edit { it[Keys.thinkEnabled] = value }
 
     suspend fun setActiveModel(providerId: Long, modelId: String) =
         context.settingsDataStore.edit {

@@ -10,14 +10,22 @@ over SSE, renders Markdown, and keeps everything on device.
 - **Chat** with streaming answers, auto-scroll that stops when you scroll up, and
   a Markdown renderer (headings, lists, tables, inline code and fenced code
   blocks with a language label and a copy button).
-- **Thinking accordion** for reasoning models: reads `reasoning_content` /
-  `reasoning` stream fields and `<think>...</think>` tags in the content. It
-  shimmers as "Thinking..." while streaming, then shows "Thought for Ns".
+- **Thinking accordion** for reasoning models: reasoning is always on. The app
+  sends `reasoning_effort: high` and a hidden system instruction (retrying once
+  without the parameter if a provider rejects it), and reads
+  `reasoning_content` / `reasoning` stream fields and `<think>...</think>` tags.
+  It shimmers as "Thinking..." while the model thinks, then collapses
+  automatically to "Thought for Ns" when the answer starts (a manual tap wins).
 - **Per-message actions**: copy, select (a bottom sheet with a selectable copy),
   edit (user messages) and share.
-- **Composer** with a Think toggle, a model picker, file attachments (text files
-  inlined into the prompt, images sent as base64 `image_url` parts), a send
-  button that becomes a stop button while streaming, and `imePadding`.
+- **Composer** with a model picker, file attachments (text files inlined into
+  the prompt, images sent as base64 `image_url` parts), a send button that
+  becomes a stop button while streaming, and `imePadding`. Enter always inserts
+  a new line; messages are sent with the send button.
+- **Model picker**: search, models grouped by provider, and a pinned
+  "Use model id" block that sets an active model by hand even when it is not in
+  a provider's loaded list. Hand-typed ids are stored as `custom` models
+  (tagged, removable) and provider "Load models" never deletes them.
 - **Sidebar** drawer: search across message text, chats grouped by Today /
   Yesterday / 7 Days / 30 Days / Month Year, multi-select bulk delete and
   long-press rename/delete.
@@ -27,7 +35,7 @@ over SSE, renders Markdown, and keeps everything on device.
 - **Settings**: Providers, Data controls (export/import JSON, delete all chats,
   clear cached models), Language, Appearance (System/Light/Dark), Font size
   (0.85x-1.3x with live preview) and Personalization (system prompt,
-  temperature, max tokens, auto-collapse thinking, send on Enter).
+  temperature, max tokens).
 
 API keys are encrypted with an AES-256-GCM key held in the Android Keystore
 before they are stored in Room.
@@ -36,7 +44,8 @@ before they are stored in Room.
 
 - Single activity, MVVM: `ViewModel` + `StateFlow`, manual dependency injection
   through `AppContainer`.
-- Room for chats, messages, providers and models; DataStore for settings.
+- Room for chats, messages, providers and models (schema v2 adds a `isCustom`
+  flag to models via an additive migration); DataStore for settings.
 - OkHttp with manual SSE parsing; kotlinx.serialization for JSON.
 - Navigation Compose for screens.
 - A custom theme (colors, typography, shapes and font scale in

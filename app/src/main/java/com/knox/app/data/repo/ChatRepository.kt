@@ -13,6 +13,7 @@ import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
 import com.knox.app.data.export.encodeAttachments
+import com.knox.app.data.remote.ApiException
 import com.knox.app.data.remote.ChatApi
 import com.knox.app.data.remote.StreamEvent
 import kotlinx.coroutines.flow.Flow
@@ -119,17 +120,58 @@ class ChatRepository(
 
     suspend fun messageCount(chatId: Long): Int = messageDao.count(chatId)
 
+    /**
+     * Providers that rejected `reasoning_effort`. Remembered for the session so
+     * later requests skip the parameter instead of failing again.
+     */
+    private val reasoningUnsupportedProviders = mutableSetOf<Long>()
+
     fun streamReply(chatId: Long, params: ChatRequestParams): Flow<StreamEvent> = flow {
         val history = messageDao.getByChat(chatId)
         val apiKey = providerRepository.apiKeyOf(params.provider)
+        val includeReasoningEffort = params.provider.id !in reasoningUnsupportedProviders
+
         val body = buildRequestBody(
             modelId = params.modelId,
             history = history,
             systemPrompt = params.systemPrompt,
             temperature = params.temperature,
             maxTokens = params.maxTokens,
+            includeReasoningEffort = includeReasoningEffort,
         )
-        emitAll(api.streamChat(params.provider.baseUrl, apiKey, body))
+
+        try {
+            emitAll(api.streamChat(params.provider.baseUrl, apiKey, body))
+        } catch (error: ApiException) {
+            val code = error.code
+            val parameterError = (code == 400 || code == 422) && mentionsParameterError(error.message.orEmpty())
+            if (includeReasoningEffort && parameterError) {
+                reasoningUnsupportedProviders.add(params.provider.id)
+                val retryBody = buildRequestBody(
+                    modelId = params.modelId,
+                    history = history,
+                    systemPrompt = params.systemPrompt,
+                    temperature = params.temperature,
+                    maxTokens = params.maxTokens,
+                    includeReasoningEffort = false,
+                )
+                emitAll(api.streamChat(params.provider.baseUrl, apiKey, retryBody))
+            } else {
+                throw error
+            }
+        }
+    }
+
+    private fun mentionsParameterError(message: String): Boolean {
+        val text = message.lowercase()
+        return text.contains("reasoning_effort") ||
+            text.contains("unknown parameter") ||
+            text.contains("unsupported parameter") ||
+            text.contains("unknown field") ||
+            text.contains("unrecognized") ||
+            text.contains("not supported") ||
+            (text.contains("unknown") && text.contains("param")) ||
+            (text.contains("unsupported") && text.contains("param"))
     }
 
     suspend fun searchChats(query: String): List<ChatEntity> {
@@ -202,17 +244,22 @@ class ChatRepository(
         systemPrompt: String,
         temperature: Float,
         maxTokens: Int,
+        includeReasoningEffort: Boolean,
     ): String = buildJsonObject {
         put("model", modelId)
         put("stream", true)
         put("temperature", temperature)
         put("max_tokens", maxTokens)
+        if (includeReasoningEffort) {
+            put("reasoning_effort", "high")
+        }
         putJsonArray("messages") {
-            if (systemPrompt.isNotBlank()) {
-                addJsonObject {
-                    put("role", "system")
-                    put("content", systemPrompt)
-                }
+            val systemContent = listOf(systemPrompt.trim(), HIDDEN_THINKING_INSTRUCTION)
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+            addJsonObject {
+                put("role", "system")
+                put("content", systemContent)
             }
             history.forEach { message ->
                 val role = message.roleEnum
@@ -240,4 +287,11 @@ class ChatRepository(
             }
         }
     }.toString()
+
+    private companion object {
+        /** Hidden instruction appended to every system message; never shown in the UI. */
+        const val HIDDEN_THINKING_INSTRUCTION =
+            "Before answering, think step by step inside <think></think> tags, " +
+                "then give the final answer after the closing tag."
+    }
 }

@@ -176,9 +176,10 @@ fun KnoxButton(
     enabled: Boolean = true,
     danger: Boolean = false,
     leading: VectorIcon? = null,
+    cornerRadius: Dp = 16.dp,
 ) {
     val colors = KnoxTheme.colors
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(cornerRadius)
     val bg = when {
         !enabled -> colors.surface
         filled && danger -> colors.danger

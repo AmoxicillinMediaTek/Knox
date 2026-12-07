@@ -26,7 +26,7 @@ sealed interface StreamEvent {
     data object Completed : StreamEvent
 }
 
-class ApiException(message: String) : IOException(message)
+class ApiException(message: String, val code: Int? = null) : IOException(message)
 
 class ChatApi(
     private val client: OkHttpClient,
@@ -74,9 +74,11 @@ class ChatApi(
                 val response = call.execute()
                 if (!response.isSuccessful) {
                     val code = response.code
-                    val message = response.message
+                    val statusMessage = response.message
+                    val errorBody = runCatching { response.body?.string() }.getOrNull().orEmpty()
                     response.close()
-                    if (isActive) close(ApiException(readableError(code, message)))
+                    val detail = extractErrorDetail(errorBody).ifBlank { statusMessage }
+                    if (isActive) close(ApiException(readableError(code, detail), code))
                     return@launch
                 }
                 parseStream(response) { event -> trySend(event) }
@@ -202,6 +204,23 @@ class ChatApi(
         429 -> "Rate limited (429). Try again in a moment."
         in 500..599 -> "Server error ($code). The provider is having trouble."
         else -> "HTTP $code: $message"
+    }
+
+    /** Pulls a human message out of an OpenAI-style error body, if possible. */
+    private fun extractErrorDetail(body: String): String {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return ""
+        val root = runCatching { json.parseToJsonElement(trimmed) }.getOrNull()
+        if (root is JsonObject) {
+            val error = root["error"]
+            val message = when (error) {
+                is JsonObject -> error["message"].stringOrNull()
+                is JsonPrimitive -> error.takeIf { it !is JsonNull }?.content
+                else -> null
+            } ?: root["message"].stringOrNull()
+            if (!message.isNullOrBlank()) return message.take(400)
+        }
+        return trimmed.take(400)
     }
 
     private fun JsonElement?.stringOrNull(): String? {
