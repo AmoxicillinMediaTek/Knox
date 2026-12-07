@@ -383,12 +383,16 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
         viewModel.consumeExport()
     }
 
-    Column(
+    Box(
         Modifier
             .fillMaxSize()
-            .background(colors.settingsBackground)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .background(colors.settingsBackground),
     ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
         SettingsTopBar("Data controls", onBack)
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             CardContainer {
@@ -435,6 +439,7 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
             onConfirm = viewModel::deleteAllChats,
             onDismiss = { showDeleteAll = false },
         )
+    }
     }
 }
 

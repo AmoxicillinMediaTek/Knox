@@ -1,33 +1,60 @@
 package com.knox.app.ui.components
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import com.knox.app.ui.theme.KnoxTheme
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun KnoxDivider(modifier: Modifier = Modifier, color: Color = KnoxTheme.colors.border) {
@@ -91,20 +118,45 @@ fun SettingRow(
     }
 }
 
+/**
+ * In-composition modal dialog. It lives inside the root composition so the
+ * Activity's window insets apply: the scrim covers the whole screen and the
+ * surface is centered inside the safe area, capped with scrollable content.
+ */
 @Composable
 fun KnoxDialog(
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
+    val colors = KnoxTheme.colors
+    Box(Modifier.fillMaxSize()) {
+        Box(
             Modifier
-                .fillMaxWidth()
-                .clip(KnoxTheme.shapes.card)
-                .background(KnoxTheme.colors.settingsCard)
-                .padding(20.dp),
-            content = content,
+                .fillMaxSize()
+                .background(colors.scrim)
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } },
         )
+        BackHandler { onDismiss() }
+        BoxWithConstraints(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 420.dp)
+                    .heightIn(max = maxHeight)
+                    .clip(KnoxTheme.shapes.card)
+                    .background(colors.settingsCard)
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                content = content,
+            )
+        }
     }
 }
 
@@ -137,28 +189,148 @@ fun KnoxConfirmDialog(
     }
 }
 
-/** In-layout modal sheet: a dimming backdrop plus a bottom-anchored panel. */
+/**
+ * In-composition bottom sheet. The scrim covers the whole screen (behind the
+ * bars). The surface background is drawn first so it reaches the bottom edge,
+ * then the bottom/horizontal safe inset is applied to the content so it sits
+ * above the 3-button bar, gesture bar, keyboard and side bars.
+ */
 @Composable
 fun KnoxBottomSheet(
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(KnoxTheme.colors.scrim)
-            .pointerInput(Unit) { detectTapGestures { onDismiss() } },
-        contentAlignment = Alignment.BottomCenter,
-    ) {
-        Column(
-            modifier = modifier
-                .fillMaxWidth()
-                .clip(KnoxTheme.shapes.sheet)
-                .background(KnoxTheme.colors.surface)
-                .pointerInput(Unit) { detectTapGestures { } }
-                .padding(vertical = 14.dp),
-            content = content,
+    val colors = KnoxTheme.colors
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val drag = remember { Animatable(0f) }
+
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(colors.scrim)
+                .pointerInput(Unit) { detectTapGestures { onDismiss() } },
         )
+        BackHandler { onDismiss() }
+        BoxWithConstraints(
+            Modifier.fillMaxSize(),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            val maxSheetHeight = maxHeight * 0.85f
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxSheetHeight)
+                    .offset { IntOffset(0, drag.value.roundToInt()) }
+                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                    .background(colors.surface)
+                    .pointerInput(Unit) { detectTapGestures { } }
+                    .windowInsetsPadding(
+                        WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                    ),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragEnd = {
+                                    if (drag.value > with(density) { 72.dp.toPx() }) {
+                                        onDismiss()
+                                    } else {
+                                        scope.launch { drag.animateTo(0f) }
+                                    }
+                                },
+                            ) { _, amount ->
+                                scope.launch { drag.snapTo((drag.value + amount).coerceAtLeast(0f)) }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .padding(vertical = 10.dp)
+                            .width(40.dp)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(colors.textSecondary.copy(alpha = 0.5f)),
+                    )
+                }
+                content()
+            }
+        }
+    }
+}
+
+/**
+ * Anchored dropdown. Uses a Popup window (unavoidable for an anchored overlay)
+ * with a position provider that keeps it fully inside the screen minus the
+ * status bar, navigation bar and IME insets, and caps its max height.
+ */
+@Composable
+fun KnoxDropdown(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    anchor: @Composable () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val topInset = WindowInsets.safeDrawing.getTop(density)
+    val bottomInset = WindowInsets.safeDrawing.getBottom(density)
+    val availableHeightPx = (with(density) { configuration.screenHeightDp.dp.toPx() } - topInset - bottomInset)
+        .coerceAtLeast(0f)
+    val maxHeight = with(density) { (availableHeightPx * 0.9f).toDp() }
+
+    Box(modifier) {
+        anchor()
+        if (expanded) {
+            Popup(
+                popupPositionProvider = remember(topInset, bottomInset) {
+                    DropdownPositionProvider(topInset, bottomInset)
+                },
+                onDismissRequest = onDismiss,
+                properties = PopupProperties(focusable = true),
+            ) {
+                Column(
+                    Modifier
+                        .widthIn(min = 200.dp, max = 300.dp)
+                        .heightIn(max = maxHeight)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(colors.settingsCard)
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 6.dp),
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
+private class DropdownPositionProvider(
+    private val topInsetPx: Int,
+    private val bottomInsetPx: Int,
+) : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val minY = topInsetPx
+        val maxY = windowSize.height - bottomInsetPx
+        val below = anchorBounds.bottom
+        val above = anchorBounds.top - popupContentSize.height
+        val y = when {
+            below + popupContentSize.height <= maxY -> below
+            above >= minY -> above
+            else -> (maxY - popupContentSize.height).coerceAtLeast(minY)
+        }
+        val maxX = (windowSize.width - popupContentSize.width).coerceAtLeast(0)
+        val x = anchorBounds.left.coerceIn(0, maxX)
+        return IntOffset(x, y)
     }
 }

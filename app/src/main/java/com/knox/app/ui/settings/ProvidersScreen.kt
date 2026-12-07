@@ -70,10 +70,13 @@ fun ProvidersScreen(container: AppContainer, onBack: () -> Unit) {
     Box(
         Modifier
             .fillMaxSize()
-            .background(colors.settingsBackground)
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .background(colors.settingsBackground),
     ) {
-        Column(Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
             SettingsTopBar("Providers", onBack)
             Column(
                 Modifier
@@ -139,11 +142,16 @@ private fun ProviderEditor(
     var modelQuery by remember { mutableStateOf("") }
     var showDelete by remember { mutableStateOf(false) }
 
-    Column(
+    Box(
         Modifier
             .fillMaxSize()
             .background(colors.settingsBackground),
     ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
         SettingsTopBar(
             title = if (state.providerId == null) "Add provider" else "Edit provider",
             onBack = onClose,
@@ -250,6 +258,7 @@ private fun ProviderEditor(
             onConfirm = { viewModel.delete() },
             onDismiss = { showDelete = false },
         )
+    }
     }
 }
 

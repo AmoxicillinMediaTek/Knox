@@ -342,35 +342,35 @@ fun ChatScreen(
         selectText?.let { text ->
             SelectSheet(text = text, onDismiss = { selectText = null })
         }
-    }
 
-    menuChat?.let { chat ->
-        KnoxDialog(onDismiss = { menuChat = null }) {
-            KText(chat.title, style = KnoxTheme.typography.row, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(18.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                KnoxButton("Rename", onClick = {
-                    renameChat = chat
-                    menuChat = null
-                }, filled = false)
-                Spacer(Modifier.width(10.dp))
-                KnoxButton("Delete", onClick = {
-                    viewModel.deleteChat(chat.id)
-                    menuChat = null
-                }, danger = true)
+        menuChat?.let { chat ->
+            KnoxDialog(onDismiss = { menuChat = null }) {
+                KText(chat.title, style = KnoxTheme.typography.row, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(18.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    KnoxButton("Rename", onClick = {
+                        renameChat = chat
+                        menuChat = null
+                    }, filled = false)
+                    Spacer(Modifier.width(10.dp))
+                    KnoxButton("Delete", onClick = {
+                        viewModel.deleteChat(chat.id)
+                        menuChat = null
+                    }, danger = true)
+                }
             }
         }
-    }
 
-    renameChat?.let { chat ->
-        RenameChatDialog(
-            initial = chat.title,
-            onRename = { title ->
-                viewModel.renameChat(chat.id, title)
-                renameChat = null
-            },
-            onDismiss = { renameChat = null },
-        )
+        renameChat?.let { chat ->
+            RenameChatDialog(
+                initial = chat.title,
+                onRename = { title ->
+                    viewModel.renameChat(chat.id, title)
+                    renameChat = null
+                },
+                onDismiss = { renameChat = null },
+            )
+        }
     }
 }
 
@@ -516,8 +516,11 @@ private fun SelectSheet(text: String, onDismiss: () -> Unit) {
                     .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
             ) {
-                SelectionContainer {
-                    KText(text, style = KnoxTheme.typography.body)
+                Column {
+                    SelectionContainer {
+                        KText(text, style = KnoxTheme.typography.body)
+                    }
+                    Spacer(Modifier.height(16.dp))
                 }
             }
         }

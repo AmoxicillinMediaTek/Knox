@@ -3,21 +3,16 @@ package com.knox.app.ui.chat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,16 +30,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.ui.components.KText
+import com.knox.app.ui.components.KnoxBottomSheet
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxDivider
+import com.knox.app.ui.components.KnoxDropdown
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.theme.KnoxTheme
@@ -61,103 +55,86 @@ fun ModelPickerSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
-    var query by remember { mutableStateOf("") }
+    KnoxBottomSheet(onDismiss = onDismiss) {
+        var query by remember { mutableStateOf("") }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .imePadding()
-            .background(colors.scrim)
-            .pointerInput(Unit) { detectTapGestures { onDismiss() } },
-        contentAlignment = Alignment.BottomCenter,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 560.dp)
-                .clip(KnoxTheme.shapes.sheet)
-                .background(colors.surface)
-                .pointerInput(Unit) { detectTapGestures { } }
-                .padding(top = 14.dp),
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                KText("Select model", style = KnoxTheme.typography.title)
-                Spacer(Modifier.height(12.dp))
-                KnoxInputField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = "Search models",
-                    modifier = Modifier.fillMaxWidth(),
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            KText("Select model", style = KnoxTheme.typography.title)
+            Spacer(Modifier.height(12.dp))
+            KnoxInputField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = "Search models",
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+
+        if (models.isEmpty()) {
+            Box(
+                Modifier.fillMaxWidth().padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                KText(
+                    "No models. Add a provider in Settings",
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.body,
                 )
             }
-            Spacer(Modifier.height(6.dp))
-
-            if (models.isEmpty()) {
-                Box(
-                    Modifier.fillMaxWidth().padding(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    KText(
-                        "No models. Add a provider in Settings",
-                        color = colors.textSecondary,
-                        style = KnoxTheme.typography.body,
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                ) {
-                    var firstGroup = true
-                    providers.forEach { provider ->
-                        val providerModels = models.filter {
-                            it.providerId == provider.id && it.modelId.contains(query.trim(), ignoreCase = true)
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 16.dp),
+            ) {
+                var firstGroup = true
+                providers.forEach { provider ->
+                    val providerModels = models.filter {
+                        it.providerId == provider.id && it.modelId.contains(query.trim(), ignoreCase = true)
+                    }
+                    if (providerModels.isNotEmpty()) {
+                        if (!firstGroup) {
+                            item(key = "divider_${provider.id}") {
+                                KnoxDivider(modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp))
+                            }
                         }
-                        if (providerModels.isNotEmpty()) {
-                            if (!firstGroup) {
-                                item(key = "divider_${provider.id}") {
-                                    KnoxDivider(modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp))
-                                }
-                            }
-                            firstGroup = false
-                            item(key = "header_${provider.id}") {
-                                KText(
-                                    provider.name,
-                                    color = colors.textSecondary,
-                                    style = KnoxTheme.typography.small,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                )
-                            }
-                            items(providerModels, key = { "model_${it.id}" }) { model ->
-                                ModelRow(
-                                    model = model,
-                                    selected = provider.id == activeProviderId && model.modelId == activeModelId,
-                                    onSelect = {
-                                        onSelect(provider.id, model.modelId)
-                                        onDismiss()
-                                    },
-                                    onRemoveCustom = { onRemoveCustom(model.id) },
-                                )
-                            }
+                        firstGroup = false
+                        item(key = "header_${provider.id}") {
+                            KText(
+                                provider.name,
+                                color = colors.textSecondary,
+                                style = KnoxTheme.typography.small,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                        items(providerModels, key = { "model_${it.id}" }) { model ->
+                            ModelRow(
+                                model = model,
+                                selected = provider.id == activeProviderId && model.modelId == activeModelId,
+                                onSelect = {
+                                    onSelect(provider.id, model.modelId)
+                                    onDismiss()
+                                },
+                                onRemoveCustom = { onRemoveCustom(model.id) },
+                            )
                         }
                     }
                 }
             }
-
-            KnoxDivider(modifier = Modifier.padding(top = 8.dp))
-            UseModelIdBlock(
-                providers = providers,
-                defaultProviderId = if (activeProviderId > 0L) {
-                    activeProviderId
-                } else {
-                    providers.firstOrNull()?.id ?: -1L
-                },
-                onUse = { providerId, modelId ->
-                    onUseModelId(providerId, modelId)
-                    onDismiss()
-                },
-            )
         }
+
+        KnoxDivider(modifier = Modifier.padding(top = 8.dp))
+        UseModelIdBlock(
+            providers = providers,
+            defaultProviderId = if (activeProviderId > 0L) {
+                activeProviderId
+            } else {
+                providers.firstOrNull()?.id ?: -1L
+            },
+            onUse = { providerId, modelId ->
+                onUseModelId(providerId, modelId)
+                onDismiss()
+            },
+        )
     }
 }
 
@@ -255,63 +232,53 @@ private fun UseModelIdBlock(
                 style = KnoxTheme.typography.secondary,
             )
         } else {
-            Box {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.background)
-                        .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-                        .clickable { showProviderPopup = true }
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    KText(
-                        selectedProvider?.name ?: "Select provider",
-                        style = KnoxTheme.typography.body,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    KnoxIcon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(20.dp), colors.textSecondary)
-                }
-                if (showProviderPopup) {
-                    Popup(
-                        onDismissRequest = { showProviderPopup = false },
-                        properties = PopupProperties(focusable = true),
+            KnoxDropdown(
+                expanded = showProviderPopup,
+                onDismiss = { showProviderPopup = false },
+                anchor = {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.background)
+                            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                            .clickable { showProviderPopup = true }
+                            .padding(horizontal = 14.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(
-                            Modifier
-                                .widthIn(min = 200.dp, max = 300.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(colors.settingsCard)
-                                .padding(vertical = 6.dp),
-                        ) {
-                            providers.forEach { provider ->
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selectedProviderId = provider.id
-                                            showProviderPopup = false
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    KText(
-                                        provider.name,
-                                        style = KnoxTheme.typography.body,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (provider.id == selectedProviderId) {
-                                        Spacer(Modifier.width(10.dp))
-                                        KnoxIcon(Icons.Outlined.Check, null, Modifier.size(18.dp), colors.accent)
-                                    }
-                                }
+                        KText(
+                            selectedProvider?.name ?: "Select provider",
+                            style = KnoxTheme.typography.body,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        KnoxIcon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(20.dp), colors.textSecondary)
+                    }
+                },
+            ) {
+                providers.forEach { provider ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                selectedProviderId = provider.id
+                                showProviderPopup = false
                             }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        KText(
+                            provider.name,
+                            style = KnoxTheme.typography.body,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (provider.id == selectedProviderId) {
+                            Spacer(Modifier.width(10.dp))
+                            KnoxIcon(Icons.Outlined.Check, null, Modifier.size(18.dp), colors.accent)
                         }
                     }
                 }
