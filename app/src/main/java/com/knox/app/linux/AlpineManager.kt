@@ -22,6 +22,9 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 
+/** Alpine release with apk-tools 2, the one that works inside proot on most devices. */
+const val ALPINE_RECOMMENDED_RELEASE = "v3.22"
+
 /**
  * Downloads, verifies, extracts and self-tests Alpine. App-level singleton: the
  * install work runs in [scope] so it survives navigation and ViewModels.
@@ -37,7 +40,11 @@ class AlpineManager(
     private val rootfs = File(alpineDir, "rootfs")
     private val marker = File(alpineDir, ".installed")
     private val launcher = ProotLauncher(appContext)
-    private val http = OkHttpClient()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+    private var chosenRelease = ALPINE_RECOMMENDED_RELEASE
 
     private val _state = MutableStateFlow(readInstalledState())
     val state: StateFlow<AlpineState> = _state.asStateFlow()
@@ -54,6 +61,8 @@ class AlpineManager(
             runCatching { writeGuardScript() }
         }
         selfTestJob = scope.launch {
+            chosenRelease = runCatching { settingsRepository.getAlpineRelease() }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: ALPINE_RECOMMENDED_RELEASE
             val stored = runCatching { settingsRepository.getAlpineSelfTest() }.getOrDefault(ApkSelfTestResult())
             _selfTest.value = stored
             if (_state.value is AlpineState.Ready &&
@@ -69,16 +78,19 @@ class AlpineManager(
      * Downloads, extracts and checks if the rootfs is missing; otherwise only
      * re-runs the checks and the apk self-test (the "Retry" action).
      */
-    fun install(release: String = DEFAULT_RELEASE) {
+    fun install(release: String = ALPINE_RECOMMENDED_RELEASE) {
         if (installJob?.isActive == true) return
         installJob = scope.launch { installOrCheck(release) }
     }
 
     fun reinstall(release: String? = null) {
-        val target = release ?: markerRelease() ?: DEFAULT_RELEASE
+        val target = release ?: markerRelease() ?: chosenRelease
         delete()
         install(target)
     }
+
+    /** The release recorded in the install marker, or null when not installed. */
+    fun installedRelease(): String? = markerRelease()
 
     fun cancel() {
         installJob?.cancel()
@@ -119,11 +131,19 @@ class AlpineManager(
 
     private suspend fun installOrCheck(release: String) {
         try {
-            if (!rootfs.exists()) {
+            chosenRelease = release
+            runCatching { settingsRepository.setAlpineRelease(release) }
+            val fresh = !rootfs.exists()
+            if (fresh) {
                 downloadAndExtract(release)
             }
             AlpineLayout.ensure(rootfs)
-            runChecksAndFinish(release)
+            val effectiveRelease = if (fresh) {
+                release
+            } else {
+                markerRelease() ?: releaseFromRootfs() ?: release
+            }
+            runChecksAndFinish(effectiveRelease)
         } catch (ce: CancellationException) {
             _state.value = readInstalledState()
             throw ce
@@ -168,10 +188,37 @@ class AlpineManager(
             return
         }
 
+        // The install-time smoke test chooses the proot configuration. The
+        // self-test never tries other configs; it only checks apk with this one.
+        val saved = ProotConfig.fromSaved(
+            runCatching { settingsRepository.getAlpineProotConfig() }.getOrDefault(ProotConfig.NORMAL.name),
+        )
+        val attempts = mutableListOf<Pair<ProotConfig, ProotResult>>()
+        val chosen = listOf(saved, ProotConfig.NORMAL, ProotConfig.NO_LINK)
+            .distinct()
+            .firstOrNull { config ->
+                val result = launcher.smokeTest(config)
+                attempts += config to result
+                result.exitCode == 0 && result.output.contains("knox-ok")
+            }
+        if (chosen == null) {
+            val detail = buildString {
+                appendLine(buildDiagnostics(versionResult.output))
+                appendLine()
+                appendLine("Smoke test attempts:")
+                attempts.forEach { (config, result) ->
+                    appendLine("${config.name}: exit=${result.exitCode}")
+                    appendLine(result.output.take(STEP_OUTPUT_CAP).ifBlank { "(no output)" })
+                }
+            }
+            _state.value = AlpineState.Error("proot cannot run inside the Alpine rootfs", detail.take(MAX_REPORT))
+            return
+        }
+        runCatching { settingsRepository.setAlpineProotConfig(chosen.name) }
+
         val arch = detectArch() ?: "?"
         val version = readAlpineVersion() ?: "latest"
-        val installedRelease = markerRelease() ?: release
-        marker.writeText("version=$version\narch=$arch\nrelease=$installedRelease\n")
+        marker.writeText("version=$version\narch=$arch\nrelease=$release\n")
         _state.value = AlpineState.Ready(version, arch)
 
         // Successful install: leave the state Ready and diagnose apk separately.
@@ -184,8 +231,11 @@ class AlpineManager(
         val name: String,
         val config: ProotConfig,
         val rewriteHttp: Boolean,
-        val full: Boolean,
+        val shim: Boolean,
+        val steps: List<Int>,
     )
+
+    private data class StepVerdict(val passed: Boolean, val reason: String? = null)
 
     private suspend fun runSelfTestInternal() {
         if (rootfs.exists()) AlpineLayout.ensure(rootfs)
@@ -200,122 +250,158 @@ class AlpineManager(
             report = previous.report,
             versionCode = appVersionCode(),
             apkVersion = previous.apkVersion,
+            shim = previous.shim,
         )
         runCatching { settingsRepository.setAlpineSelfTest(_selfTest.value) }
 
+        val release = markerRelease() ?: releaseFromRootfs() ?: ALPINE_RECOMMENDED_RELEASE
+        val arch = detectArch()
         val originalRepositories = readRepositories()
         val savedConfig = ProotConfig.fromSaved(
             runCatching { settingsRepository.getAlpineProotConfig() }.getOrDefault(ProotConfig.NORMAL.name),
         )
-        val rungs = buildRungs(savedConfig)
         val workspace = File(appContext.cacheDir, "selftest-ws").apply { deleteRecursively(); mkdirs() }
+        val shimFile = File(rootfs, "usr/local/bin/apk")
+        val shimBackup = File(appContext.cacheDir, "apk-shim.bak")
+
+        // Move an existing shim out of PATH so R1/R2 test the real apk. R3 can
+        // restore this copy without a download.
+        val hadShim = shimFile.isFile
+        if (hadShim) {
+            shimBackup.delete()
+            shimFile.parentFile?.mkdirs()
+            runCatching { shimFile.copyTo(shimBackup, overwrite = true) }
+            runCatching { shimFile.delete() }
+        }
+
+        var apkVersion = previous.apkVersion
+        val preflight = if (rootfs.exists()) {
+            launcher.runSelfTestCommand(workspace, "apk --version", 20, savedConfig)
+        } else {
+            ProotResult(1, "", false)
+        }
+        apkVersion = extractApkVersion(preflight.output) ?: apkVersion
+
         val report = StringBuilder()
         report.appendLine("Alpine package manager self-test")
         report.appendLine("================================")
         report.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
         report.appendLine("ABI: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
-        report.appendLine("Alpine arch: ${detectArch() ?: "unsupported"}")
+        report.appendLine("Alpine arch: ${arch ?: "unsupported"}")
         report.appendLine("SDK_INT: ${Build.VERSION.SDK_INT}")
+        report.appendLine("Alpine release: $release")
+        report.appendLine("apk-tools version: ${apkVersion.ifBlank { "unknown" }}")
         report.appendLine("Saved proot config: ${savedConfig.name}")
         report.appendLine("Started: ${formatTime(startedAt)}")
         report.appendLine()
 
         var passing: Rung? = null
-        var apkVersion = previous.apkVersion
-
         try {
+            val rungs = buildRungs(savedConfig, release, apkVersion)
             for (rung in rungs) {
                 currentCoroutineContext().ensureActive()
                 if (System.currentTimeMillis() >= deadline) {
                     report.appendLine("Stopped: total self-test timeout reached.")
                     break
                 }
+                if (rung.shim) {
+                    val error = installApkShim(arch, shimBackup)
+                    if (error != null) {
+                        report.appendLine("--- ${rung.name}: skipped (apk-2 shim unavailable: $error) ---")
+                        report.appendLine()
+                        continue
+                    }
+                }
                 applyRepositories(rung.rewriteHttp, originalRepositories)
                 report.appendLine(
                     "--- ${rung.name}: proot=${rung.config.name}, " +
                         "repositories=${if (rung.rewriteHttp) "http" else "original"}, " +
-                        "steps=${if (rung.full) "1-6" else "2,5"} ---",
+                        "steps=${rung.steps.joinToString(",")}" +
+                        (if (rung.shim) ", apk=v2 compatibility shim" else "") + " ---",
                 )
 
-                val stepNumbers = if (rung.full) listOf(1, 2, 3, 4, 5, 6) else listOf(2, 5)
-                var passed = true
-                var step5Passed = false
+                val stepPass = mutableMapOf<Int, Boolean>()
+                var step1Reason: String? = null
+                var step2Reason: String? = null
 
-                for (number in stepNumbers) {
+                for (number in rung.steps) {
                     currentCoroutineContext().ensureActive()
-                    if (number == 6 && !step5Passed) {
-                        report.appendLine("Step 6 skipped: apk update did not pass.")
+                    if (number == 5 && !(stepPass[1] == true && stepPass[2] == true)) {
+                        val reason = step1Reason ?: step2Reason ?: "prerequisite step failed"
+                        report.appendLine("step 5 (apk update): skipped: proot configuration unusable ($reason)")
+                        report.appendLine()
+                        stepPass[5] = false
+                        continue
+                    }
+                    if (number == 6 && stepPass[5] != true) {
+                        report.appendLine("step 6 (apk add/del tree): skipped: apk update did not pass")
+                        report.appendLine()
+                        stepPass[6] = false
                         continue
                     }
                     val remainingMs = deadline - System.currentTimeMillis()
                     if (remainingMs <= 0) {
                         report.appendLine("Step $number skipped: total self-test timeout reached.")
-                        passed = false
+                        stepPass[number] = false
                         break
                     }
                     val timeout = minOf(STEP_TIMEOUT_MS / 1000.0, remainingMs / 1000.0).toInt().coerceAtLeast(1)
                     val result = runStep(number, workspace, rung.config, timeout)
+                    val verdict = judgeStep(number, result)
+                    stepPass[number] = verdict.passed
+                    if (number == 1 && !verdict.passed) step1Reason = verdict.reason
+                    if (number == 2 && !verdict.passed) step2Reason = verdict.reason
                     report.appendLine(
-                        "step $number (${stepTitle(number)}): exit=${result.exitCode}" +
-                            if (result.timedOut) " TIMEOUT" else "",
+                        "step $number (${stepTitle(number)}): " +
+                            if (verdict.passed) "PASS" else "FAIL (${verdict.reason ?: "unknown"})",
                     )
                     report.appendLine(result.output.take(STEP_OUTPUT_CAP).ifBlank { "(no output)" })
                     report.appendLine()
 
                     when (number) {
-                        1 -> {
-                            val ok = result.exitCode == 0 && result.output.contains("knox-ok")
-                            passed = passed && ok
-                            apkVersion = extractApkVersion(result.output) ?: apkVersion
-                        }
-
-                        2 -> passed = passed && probePassed(result)
-
-                        5 -> {
-                            step5Passed = result.exitCode == 0 && result.output.contains("apk=0")
-                            passed = passed && step5Passed
-                        }
-
-                        6 -> {
-                            // Step 6 is diagnostic only; a failure does not reject the rung.
-                            report.appendLine(
-                                if (result.output.contains("add=0")) {
-                                    "tree package test: ok"
-                                } else {
-                                    "tree package test: failed"
-                                },
-                            )
-                            report.appendLine()
+                        1 -> apkVersion = extractApkVersion(result.output) ?: apkVersion
+                        5 -> if (!verdict.passed) {
+                            runStep5Diagnostics(report, workspace, rung.config, release, arch, deadline)
                         }
                     }
                 }
 
-                // Only steps 1/2/5 decide whether a rung is usable. Step 6 is opt-in.
+                val required = if (rung.shim) listOf(1, 2, 5, 6) else listOf(1, 2, 5)
+                val passed = required.all { stepPass[it] == true }
                 if (passed) {
                     passing = rung
-                    report.appendLine("Result: ${rung.name} passed (steps 1, 2 and 5).")
+                    report.appendLine("Result: ${rung.name} passed (steps ${required.joinToString(", ")}).")
                     break
                 }
                 report.appendLine("Result: ${rung.name} failed.")
                 report.appendLine()
-                if (step5Passed && !rung.full && apkVersion.isBlank()) {
-                    report.appendLine("(apk update passed; version still unknown.)")
-                }
+                if (rung.shim) runCatching { shimFile.delete() }
             }
         } catch (ce: CancellationException) {
+            if (hadShim) restoreShim(shimBackup, shimFile)
             throw ce
         } catch (t: Throwable) {
             report.appendLine()
             report.appendLine("Self-test stopped early: ${t.message ?: t.javaClass.simpleName}")
         } finally {
-            if (passing == null || !passing.rewriteHttp) restoreRepositories(originalRepositories)
+            if (passing?.rewriteHttp != true) restoreRepositories(originalRepositories)
             runCatching { workspace.deleteRecursively() }
         }
+
+        if (passing?.shim == true) {
+            if (!shimFile.isFile) restoreShim(shimBackup, shimFile)
+        } else {
+            runCatching { shimFile.delete() }
+        }
+        runCatching { shimBackup.delete() }
 
         if (passing != null) {
             runCatching { settingsRepository.setAlpineProotConfig(passing.config.name) }
             report.appendLine()
             report.appendLine("Saved proot config: ${passing.config.name}")
+            if (passing.shim) {
+                report.appendLine("apk mode: apk (v2 compatibility shim)")
+            }
         } else {
             report.appendLine()
             report.appendLine("No rung passed. Saved proot config kept; repositories restored.")
@@ -327,35 +413,27 @@ class AlpineManager(
             } else {
                 ApkPackageManagerStatus.NOT_WORKING
             },
-            rung = passing?.name,
+            rung = passing?.let { if (it.shim) "R3 apk2-shim" else it.name },
             timestampMs = System.currentTimeMillis(),
             report = report.toString().take(MAX_REPORT),
             versionCode = appVersionCode(),
             apkVersion = apkVersion,
+            shim = passing?.shim == true,
         )
         _selfTest.value = result
         runCatching { settingsRepository.setAlpineSelfTest(result) }
     }
 
-    private fun buildRungs(saved: ProotConfig): List<Rung> {
-        val seccomp = saved.withSeccomp()
-        val noLink = seccomp.withoutLink()
-        return listOf(
-            Rung("R1", saved, rewriteHttp = false, full = true),
-            Rung("R2", saved, rewriteHttp = true, full = false),
-            Rung("R3", seccomp, rewriteHttp = true, full = false),
-            Rung("R4", noLink, rewriteHttp = true, full = false),
-        ).distinctBy { "${it.config.name}:${it.rewriteHttp}" }
-    }
-
-    private fun ProotConfig.withSeccomp(): ProotConfig = when (this) {
-        ProotConfig.NORMAL -> ProotConfig.NO_SECCOMP
-        else -> this
-    }
-
-    private fun ProotConfig.withoutLink(): ProotConfig = when (this) {
-        ProotConfig.NORMAL, ProotConfig.NO_SECCOMP -> ProotConfig.NO_LINK
-        ProotConfig.NO_LINK -> ProotConfig.NO_LINK
+    private fun buildRungs(saved: ProotConfig, release: String, apkVersion: String): List<Rung> {
+        val major = Regex("""apk-tools\s+(\d+)""").find(apkVersion)?.groupValues?.get(1)?.toIntOrNull()
+        val shimNeeded = release != ALPINE_RECOMMENDED_RELEASE || (major ?: 0) >= 3
+        return buildList {
+            add(Rung("R1", saved, rewriteHttp = false, shim = false, steps = listOf(1, 2, 3, 4, 5, 6)))
+            add(Rung("R2", saved, rewriteHttp = true, shim = false, steps = listOf(1, 2, 5)))
+            if (shimNeeded) {
+                add(Rung("R3 (apk-2 shim)", saved, rewriteHttp = false, shim = true, steps = listOf(1, 2, 5, 6)))
+            }
+        }
     }
 
     private suspend fun runStep(
@@ -369,13 +447,13 @@ class AlpineManager(
             val each = (timeoutSeconds / 2).coerceAtLeast(1)
             val httpResult = launcher.runSelfTestCommand(
                 workspace,
-                "wget -q -O /dev/null http://dl-cdn.alpinelinux.org/alpine/ ; echo http=${'$'}?",
+                "wget -q -T 20 -O /dev/null http://dl-cdn.alpinelinux.org/alpine/ ; echo http=${'$'}?",
                 each,
                 config,
             )
             val httpsResult = launcher.runSelfTestCommand(
                 workspace,
-                "wget -q -O /dev/null https://dl-cdn.alpinelinux.org/alpine/ ; echo https=${'$'}?",
+                "wget -q -T 20 -O /dev/null https://dl-cdn.alpinelinux.org/alpine/ ; echo https=${'$'}?",
                 each,
                 config,
             )
@@ -402,14 +480,15 @@ class AlpineManager(
     }
 
     private fun stepCommand(number: Int): String = when (number) {
-        1 -> "echo knox-ok; id; uname -a; cat /etc/alpine-release; apk --version"
-        2 -> "cd /tmp; touch p; echo touch=${'$'}?; chmod 600 p; echo chmod=${'$'}?; " +
-            "chown 0:0 p; echo chown=${'$'}?; ln p q; echo link=${'$'}?; " +
-            "mv q r; echo mv=${'$'}?; rm -f p r; echo rm=${'$'}?"
+        1 -> "echo knox-ok; echo shell=ok; id; uname -a; echo alpine=$(cat /etc/alpine-release); " +
+            "apk --version; echo step1_apk=${'$'}?"
+        2 -> "cd /tmp || { echo cd=FAILED; exit 97; }; rm -f p q r; touch p; echo touch=${'$'}?; " +
+            "chmod 600 p; echo chmod=${'$'}?; chown 0:0 p; echo chown=${'$'}?; " +
+            "ln p q; echo link=${'$'}?; mv q r; echo mv=${'$'}?; rm -f p r; echo rm=${'$'}?"
         3 -> "cat /etc/resolv.conf; echo ---repositories---; cat /etc/apk/repositories; " +
             "echo ---dirs---; ls -ld /var/cache/apk /etc/apk /etc/apk/keys /lib/apk/db"
-        5 -> "apk update -v; echo apk=${'$'}?"
-        6 -> "apk add --no-cache tree && tree --version; echo add=${'$'}?; apk del tree"
+        5 -> "apk update -vv; echo apk=${'$'}?"
+        6 -> "apk add --no-cache tree && tree --version; echo add=${'$'}?; apk del tree; echo del=${'$'}?"
         else -> "echo step $number"
     }
 
@@ -423,12 +502,119 @@ class AlpineManager(
         else -> "step $number"
     }
 
-    private fun probePassed(result: ProotResult): Boolean {
-        if (result.exitCode != 0) return false
-        val found = PROBE_PATTERN.findAll(result.output)
-            .map { it.groupValues[1] }
-            .toSet()
-        return found.containsAll(PROBE_OPERATIONS)
+    private fun judgeStep(number: Int, result: ProotResult): StepVerdict = when (number) {
+        1 -> {
+            val problems = mutableListOf<String>()
+            if (!result.output.contains("knox-ok")) problems += "knox-ok missing"
+            if (!result.output.contains("shell=ok")) problems += "shell not usable"
+            val alpine = Regex("""(?m)^alpine=(.+)$""").find(result.output)
+                ?.groupValues?.get(1)?.trim()
+            if (alpine.isNullOrBlank()) problems += "Alpine release missing"
+            if (!result.output.contains("step1_apk=0")) problems += "apk --version failed"
+            if (result.timedOut) problems += "timeout"
+            StepVerdict(problems.isEmpty(), problems.takeIf { it.isNotEmpty() }?.joinToString(", "))
+        }
+
+        2 -> {
+            if (result.output.contains("cd=FAILED")) {
+                StepVerdict(false, "cd /tmp failed")
+            } else {
+                val values = PROBE_PATTERN.findAll(result.output)
+                    .associate { it.groupValues[1] to it.groupValues[2].toInt() }
+                val problems = mutableListOf<String>()
+                for (operation in PROBE_OPERATIONS) {
+                    val value = values[operation]
+                    if (value == null) {
+                        problems += "$operation missing"
+                    } else if (value != 0) {
+                        problems += "$operation=$value"
+                    }
+                }
+                if (result.timedOut) problems += "timeout"
+                StepVerdict(problems.isEmpty(), problems.takeIf { it.isNotEmpty() }?.joinToString(", "))
+            }
+        }
+
+        4 -> {
+            val problems = mutableListOf<String>()
+            if (!result.output.contains("http=0")) problems += "http failed"
+            if (!result.output.contains("https=0")) problems += "https failed"
+            if (result.timedOut) problems += "timeout"
+            StepVerdict(problems.isEmpty(), problems.takeIf { it.isNotEmpty() }?.joinToString(", "))
+        }
+
+        5 -> {
+            val code = Regex("""\bapk=(\d+)\b""").find(result.output)?.groupValues?.get(1)
+            when {
+                result.timedOut -> StepVerdict(false, "timeout")
+                code == null -> StepVerdict(false, "no apk result")
+                code == "0" -> StepVerdict(true)
+                else -> StepVerdict(false, "apk=$code")
+            }
+        }
+
+        6 -> {
+            val code = Regex("""\badd=(\d+)\b""").find(result.output)?.groupValues?.get(1)
+            when {
+                result.timedOut -> StepVerdict(false, "timeout")
+                code == null -> StepVerdict(false, "no add result")
+                code == "0" -> StepVerdict(true)
+                else -> StepVerdict(false, "add=$code")
+            }
+        }
+
+        else -> StepVerdict(true)
+    }
+
+    private suspend fun runStep5Diagnostics(
+        report: StringBuilder,
+        workspace: File,
+        config: ProotConfig,
+        release: String,
+        arch: String?,
+        deadline: Long,
+    ) {
+        val remainingMs = deadline - System.currentTimeMillis()
+        if (remainingMs <= 0) {
+            report.appendLine("step 5 diagnostics skipped: total self-test timeout reached.")
+            report.appendLine()
+            return
+        }
+        val timeout = minOf(30_000L, remainingMs).div(1000).toInt().coerceAtLeast(1)
+
+        report.appendLine("step 5 diagnostics (cache folders):")
+        val folders = launcher.runSelfTestCommand(
+            workspace,
+            "ls -la /var/cache/apk /etc/apk/cache 2>&1; " +
+                "touch /var/cache/apk/x && echo cache_write=ok; rm -f /var/cache/apk/x",
+            timeout,
+            config,
+        )
+        report.appendLine(folders.output.take(STEP_OUTPUT_CAP).ifBlank { "(no output)" })
+        report.appendLine()
+
+        if (arch == null) {
+            report.appendLine("step 5 diagnostics (busybox index download): unsupported ABI")
+            report.appendLine()
+            return
+        }
+        val remainingAfterFolders = deadline - System.currentTimeMillis()
+        if (remainingAfterFolders <= 0) {
+            report.appendLine("step 5 diagnostics (busybox index download): skipped, total self-test timeout reached.")
+            report.appendLine()
+            return
+        }
+        val downloadTimeout = minOf(20_000L, remainingAfterFolders).div(1000).toInt().coerceAtLeast(1)
+        val url = "http://dl-cdn.alpinelinux.org/alpine/$release/main/$arch/APKINDEX.tar.gz"
+        report.appendLine("step 5 diagnostics (busybox index download):")
+        val wget = launcher.runSelfTestCommand(
+            workspace,
+            "wget -q -T 20 -O /tmp/idx.tar.gz $url; echo wget_index=${'$'}?; ls -l /tmp/idx.tar.gz",
+            downloadTimeout,
+            config,
+        )
+        report.appendLine(wget.output.take(STEP_OUTPUT_CAP).ifBlank { "(no output)" })
+        report.appendLine()
     }
 
     private fun extractApkVersion(output: String): String? {
@@ -460,6 +646,109 @@ class AlpineManager(
         file.parentFile?.mkdirs()
         runCatching { file.writeText(original) }
     }
+
+    private fun restoreShim(backup: File, destination: File) {
+        if (!backup.isFile) return
+        destination.parentFile?.mkdirs()
+        runCatching {
+            backup.copyTo(destination, overwrite = true)
+            Os.chmod(destination.absolutePath, 0x1ED) // 0755
+        }
+    }
+
+    private suspend fun installApkShim(arch: String?, backup: File): String? {
+        if (arch == null) return "unsupported ABI"
+        val destination = File(rootfs, "usr/local/bin/apk")
+        if (backup.isFile) {
+            return try {
+                destination.parentFile?.mkdirs()
+                backup.copyTo(destination, overwrite = true)
+                Os.chmod(destination.absolutePath, 0x1ED) // 0755
+                null
+            } catch (t: Throwable) {
+                "could not restore the saved shim: ${t.message}"
+            }
+        }
+        return try {
+            val version = fetchApkToolsStaticVersion(arch)
+            val url = "https://dl-cdn.alpinelinux.org/alpine/$ALPINE_RECOMMENDED_RELEASE/main/$arch/" +
+                "apk-tools-static-$version.apk"
+            extractApkStatic(downloadBytes(url), destination)
+            null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            t.message ?: t.javaClass.simpleName
+        }
+    }
+
+    private suspend fun fetchApkToolsStaticVersion(arch: String): String {
+        val url = "https://dl-cdn.alpinelinux.org/alpine/$ALPINE_RECOMMENDED_RELEASE/main/$arch/APKINDEX.tar.gz"
+        val text = readGzipTarEntry(downloadBytes(url), "APKINDEX")
+            ?: throw IOException("APKINDEX is missing from $url")
+        var inPackage = false
+        for (line in text.lineSequence()) {
+            val value = line.trim()
+            when {
+                value.startsWith("P:") -> inPackage = value == "P:apk-tools-static"
+                inPackage && value.startsWith("V:") -> return value.substringAfter("V:").trim()
+            }
+        }
+        throw IOException("apk-tools-static is not in the v3.22 index")
+    }
+
+    private fun extractApkStatic(apk: ByteArray, destination: File) {
+        var found = false
+        GzipCompressorInputStream(apk.inputStream().buffered()).use { gzip ->
+            TarArchiveInputStream(gzip).use { tar ->
+                while (true) {
+                    val entry = tar.nextEntry ?: break
+                    if (entry.name == "sbin/apk.static" && entry.isFile) {
+                        destination.parentFile?.mkdirs()
+                        destination.outputStream().use { output -> tar.copyTo(output) }
+                        found = true
+                        break
+                    }
+                }
+            }
+        }
+        if (!found) throw IOException("sbin/apk.static is missing from apk-tools-static")
+        Os.chmod(destination.absolutePath, 0x1ED) // 0755
+    }
+
+    private fun readGzipTarEntry(archive: ByteArray, name: String): String? {
+        GzipCompressorInputStream(archive.inputStream().buffered()).use { gzip ->
+            TarArchiveInputStream(gzip).use { tar ->
+                while (true) {
+                    val entry = tar.nextEntry ?: break
+                    if (entry.name == name) return tar.readBytes().toString(Charsets.UTF_8)
+                }
+            }
+        }
+        return null
+    }
+
+    private suspend fun downloadBytes(url: String): ByteArray {
+        val call = http.newCall(Request.Builder().url(url).build())
+        val cancellation = currentCoroutineContext()[Job]?.invokeOnCompletion { runCatching { call.cancel() } }
+        try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code} for $url")
+                return response.body?.bytes() ?: throw IOException("Empty response for $url")
+            }
+        } finally {
+            cancellation?.dispose()
+        }
+    }
+
+    private fun releaseFromRootfs(): String? = runCatching {
+        File(rootfs, "etc/alpine-release").readText().trim()
+    }.getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?.split('.')
+        ?.take(2)
+        ?.joinToString(".")
+        ?.let { "v$it" }
 
     private fun buildDiagnostics(prootVersion: String): String {
         val sb = StringBuilder()
@@ -692,18 +981,17 @@ class AlpineManager(
     }
 
     private companion object {
-        const val DEFAULT_RELEASE = "latest-stable"
         const val MAX_REPORT = 20_000
         const val STEP_OUTPUT_CAP = 3_000
         const val STEP_TIMEOUT_MS = 60_000L
         const val TOTAL_TIMEOUT_MS = 4 * 60_000L
 
         val PROBE_OPERATIONS = setOf("touch", "chmod", "chown", "link", "mv", "rm")
-        val PROBE_PATTERN = Regex("""\b(touch|chmod|chown|link|mv|rm)=0\b""")
+        val PROBE_PATTERN = Regex("""\b(touch|chmod|chown|link|mv|rm)=(\d+)\b""")
 
-        const val DEFAULT_REPOSITORIES =
-            "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main\n" +
-                "https://dl-cdn.alpinelinux.org/alpine/latest-stable/community\n"
+        val DEFAULT_REPOSITORIES =
+            "https://dl-cdn.alpinelinux.org/alpine/$ALPINE_RECOMMENDED_RELEASE/main\n" +
+                "https://dl-cdn.alpinelinux.org/alpine/$ALPINE_RECOMMENDED_RELEASE/community\n"
 
         val GUARD_SCRIPT = """
 cd() {

@@ -52,7 +52,7 @@ internal object AlpineLayout {
                 ?.joinToString(".")
                 ?.takeIf { it.isNotBlank() }
                 ?.let { "v$it" }
-                ?: "latest-stable"
+                ?: ALPINE_RECOMMENDED_RELEASE
             repositories.writeText(
                 "https://dl-cdn.alpinelinux.org/alpine/$branch/main\n" +
                     "https://dl-cdn.alpinelinux.org/alpine/$branch/community\n",

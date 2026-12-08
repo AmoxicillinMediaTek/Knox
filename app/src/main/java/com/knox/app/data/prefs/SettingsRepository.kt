@@ -3,6 +3,7 @@ package com.knox.app.data.prefs
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -126,6 +127,7 @@ class SettingsRepository(private val context: Context) {
         val activeModel = stringPreferencesKey("active_model")
         val needsPromptReasoning = stringSetPreferencesKey("needs_prompt_reasoning")
         val alpineProotConfig = stringPreferencesKey("alpine_proot_config")
+        val alpineRelease = stringPreferencesKey("alpine_release")
         val modelSettings = stringPreferencesKey("model_settings")
         val selfTestStatus = stringPreferencesKey("alpine_selftest_status")
         val selfTestRung = stringPreferencesKey("alpine_selftest_rung")
@@ -133,6 +135,7 @@ class SettingsRepository(private val context: Context) {
         val selfTestReport = stringPreferencesKey("alpine_selftest_report")
         val selfTestVersion = intPreferencesKey("alpine_selftest_version")
         val selfTestApkVersion = stringPreferencesKey("alpine_selftest_apk_version")
+        val selfTestShim = booleanPreferencesKey("alpine_selftest_shim")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -187,6 +190,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAlpineProotConfig(value: String) =
         context.settingsDataStore.edit { it[Keys.alpineProotConfig] = value }
 
+    suspend fun getAlpineRelease(): String? =
+        context.settingsDataStore.data.first()[Keys.alpineRelease]?.takeIf { it.isNotBlank() }
+
+    suspend fun setAlpineRelease(value: String) =
+        context.settingsDataStore.edit { it[Keys.alpineRelease] = value }
+
     suspend fun getAlpineSelfTest(): ApkSelfTestResult =
         readSelfTest(context.settingsDataStore.data.first())
 
@@ -202,6 +211,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.selfTestReport] = result.report
             prefs[Keys.selfTestVersion] = result.versionCode
             prefs[Keys.selfTestApkVersion] = result.apkVersion
+            prefs[Keys.selfTestShim] = result.shim
         }
 
     suspend fun clearAlpineSelfTest() =
@@ -212,6 +222,7 @@ class SettingsRepository(private val context: Context) {
             prefs.remove(Keys.selfTestReport)
             prefs.remove(Keys.selfTestVersion)
             prefs.remove(Keys.selfTestApkVersion)
+            prefs.remove(Keys.selfTestShim)
         }
 
     suspend fun setModelEffort(key: String, effort: ModelEffort) =
@@ -254,6 +265,7 @@ class SettingsRepository(private val context: Context) {
             report = prefs[Keys.selfTestReport] ?: "",
             versionCode = prefs[Keys.selfTestVersion] ?: 0,
             apkVersion = prefs[Keys.selfTestApkVersion] ?: "",
+            shim = prefs[Keys.selfTestShim] ?: false,
         )
     }
 

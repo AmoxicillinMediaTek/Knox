@@ -34,4 +34,6 @@ data class ApkSelfTestResult(
     val report: String = "",
     val versionCode: Int = 0,
     val apkVersion: String = "",
+    /** True when apk works through the apk-tools 2 compatibility shim. */
+    val shim: Boolean = false,
 )

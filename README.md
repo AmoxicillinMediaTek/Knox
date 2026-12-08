@@ -101,6 +101,30 @@ Alpine (minirootfs) is downloaded on demand from `dl-cdn.alpinelinux.org`,
 verified by SHA-256 and extracted with Apache Commons Compress. Commands run
 through PRoot, which needs no root.
 
+### Linux (Alpine)
+
+Knox installs **Alpine v3.22** by default. It is the newest release that ships
+apk-tools 2 (2.14.13); v3.23 was the first release with apk-tools 3 (3.0.11),
+and v3.24, v3.25 and `latest-stable` (currently 3.25.0) ship apk-tools 3 too.
+
+apk-tools 3 publishes a downloaded index through an unnamed `O_TMPFILE` and
+links it into the cache with `linkat("/proc/self/fd/N", ...)` (`src/io.c`,
+`fdo_close`). PRoot rejects that link with `EPERM`, so `apk update` fails with
+"Operation not permitted" even when busybox `wget` and the file-operation probe
+(touch, chmod, chown, ln, mv, rm) work. apk-tools 2 writes a temporary file and
+renames it, which PRoot supports.
+
+Settings > Linux (Alpine) therefore defaults to v3.22 and has an **Alpine
+release** row with a v3.22 / latest-stable picker. For a release that ships
+apk-tools 3, the self-test can install `apk-tools-static` 2.14.13 as
+`/usr/local/bin/apk` (the "apk-2 shim"); it is removed again if the test fails.
+
+Verified with curl: the v3.22 `latest-releases.yaml` for aarch64, armv7 and
+x86_64 lists an `alpine-minirootfs` file with a `sha256`, and
+`apk-tools-static-2.14.13-r0.apk` exists in `v3.22/main` for all three arches.
+Alpine v3.22, v3.23 and v3.25 still serve a v2 `APKINDEX.tar.gz` and v2 `.apk`
+packages, so the shim can use either release's repositories.
+
 ## Third-party binaries
 
 Prebuilt PRoot binaries and the PRoot loader are bundled as Android native

@@ -2,6 +2,7 @@ package com.knox.app.ui.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -23,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,10 +43,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
+import com.knox.app.linux.ALPINE_RECOMMENDED_RELEASE
 import com.knox.app.linux.ApkPackageManagerStatus
-import com.knox.app.linux.ApkSelfTestResult
 import com.knox.app.linux.AlpineState
 import com.knox.app.ui.components.CardContainer
 import com.knox.app.ui.components.DiagnosticsCard
@@ -51,11 +53,12 @@ import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxBottomSheet
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
+import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
+import com.knox.app.ui.components.KnoxRadio
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.copyToClipboard
 import com.knox.app.util.toast
-import com.knox.app.vm.SettingsViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -73,10 +76,12 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
     val manager = container.alpineManager
     val state by manager.state.collectAsStateWithLifecycle()
     val selfTest by manager.selfTest.collectAsStateWithLifecycle()
-    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
     var showDelete by remember { mutableStateOf(false) }
     var showReport by remember { mutableStateOf(false) }
+    var showRelease by remember { mutableStateOf(false) }
+    var pendingRelease by remember { mutableStateOf<String?>(null) }
     var installedSize by remember { mutableStateOf(0L) }
+    val installedRelease = (state as? AlpineState.Ready)?.let { manager.installedRelease() }
 
     LaunchedEffect(state) {
         installedSize = withContext(Dispatchers.IO) { manager.installedSizeBytes() }
@@ -101,9 +106,16 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
                     StatusLine("Status", alpineSettingsValue(state), accent = true)
                     StatusLine("Version", (state as? AlpineState.Ready)?.version ?: "-")
                     StatusLine("Architecture", (state as? AlpineState.Ready)?.arch ?: "-")
+                    if (installedRelease != null) {
+                        StatusLine(
+                            "Alpine release",
+                            releaseLabel(installedRelease),
+                            onClick = { showRelease = true },
+                        )
+                    }
                     StatusLine(
                         "Package manager (apk)",
-                        selfTest.status.label,
+                        if (selfTest.shim) "apk (v2 compatibility shim)" else selfTest.status.label,
                         accent = selfTest.status == ApkPackageManagerStatus.WORKING,
                         danger = selfTest.status == ApkPackageManagerStatus.NOT_WORKING,
                     )
@@ -225,18 +237,20 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
                         if (selfTest.status == ApkPackageManagerStatus.NOT_WORKING) {
                             Spacer(Modifier.height(12.dp))
                             KText(
-                                "apk-tools 3 cannot publish its cache files inside proot. " +
-                                    "Alpine v3.22 uses apk-tools 2 and works on most devices.",
+                                "This Alpine release ships apk-tools 3, which cannot publish its " +
+                                    "cache files inside proot on some devices. v3.22 uses apk-tools 2.",
                                 color = colors.textSecondary,
                                 style = KnoxTheme.typography.small,
                             )
-                            Spacer(Modifier.height(10.dp))
-                            KnoxButton(
-                                text = "Try an older Alpine (v3.22, apk-tools 2)",
-                                onClick = { manager.reinstall("v3.22") },
-                                filled = false,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                            if (installedRelease != null && installedRelease != ALPINE_RECOMMENDED_RELEASE) {
+                                Spacer(Modifier.height(10.dp))
+                                KnoxButton(
+                                    text = "Switch to v3.22 (recommended)",
+                                    onClick = { pendingRelease = ALPINE_RECOMMENDED_RELEASE },
+                                    filled = false,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }
@@ -257,6 +271,92 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
     if (showReport) {
         SelfTestReportSheet(report = selfTest.report, onDismiss = { showReport = false })
     }
+
+    if (showRelease) {
+        ReleaseSheet(
+            installed = installedRelease ?: ALPINE_RECOMMENDED_RELEASE,
+            onDismiss = { showRelease = false },
+            onSelect = { release ->
+                showRelease = false
+                if (release != installedRelease) pendingRelease = release
+            },
+        )
+    }
+
+    pendingRelease?.let { target ->
+        KnoxConfirmDialog(
+            title = "Reinstall Alpine?",
+            message = "This reinstalls Alpine. Packages you installed with apk are removed. " +
+                "Workspace files are kept.",
+            confirmText = "Reinstall",
+            onConfirm = { manager.reinstall(target) },
+            onDismiss = { pendingRelease = null },
+        )
+    }
+}
+
+@Composable
+private fun ReleaseSheet(
+    installed: String,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    KnoxBottomSheet(
+        onDismiss = onDismiss,
+        surfaceColor = colors.surface,
+        borderColor = colors.border,
+        cornerRadius = 28.dp,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            KText("Alpine release", style = KnoxTheme.typography.title)
+            Spacer(Modifier.height(8.dp))
+            ReleaseOptionRow(
+                selected = installed == ALPINE_RECOMMENDED_RELEASE,
+                title = "v3.22 (recommended)",
+                subtitle = "apk-tools 2",
+                onClick = { onSelect(ALPINE_RECOMMENDED_RELEASE) },
+            )
+            ReleaseOptionRow(
+                selected = installed != ALPINE_RECOMMENDED_RELEASE,
+                title = "Latest stable",
+                subtitle = "apk-tools 3. The package manager fails on some devices.",
+                onClick = { onSelect("latest-stable") },
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun ReleaseOptionRow(
+    selected: Boolean,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onClick() }
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KnoxRadio(selected = selected, onClick = onClick)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            KText(title, style = KnoxTheme.typography.row, color = colors.textPrimary)
+            Spacer(Modifier.height(2.dp))
+            KText(subtitle, style = KnoxTheme.typography.small, color = colors.textSecondary)
+        }
+    }
+}
+
+private fun releaseLabel(release: String): String = when (release) {
+    ALPINE_RECOMMENDED_RELEASE -> "$release (recommended)"
+    "latest-stable" -> "Latest stable"
+    else -> release
 }
 
 @Composable
@@ -319,9 +419,16 @@ private fun StatusLine(
     value: String,
     accent: Boolean = false,
     danger: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
     val colors = KnoxTheme.colors
-    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+            .then(onClick?.let { action -> Modifier.clickable { action() } } ?: Modifier),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         KText(label, color = colors.textSecondary, style = KnoxTheme.typography.secondary, modifier = Modifier.weight(1f))
         KText(
             value,
@@ -333,6 +440,10 @@ private fun StatusLine(
             style = KnoxTheme.typography.secondary,
             maxLines = 2,
         )
+        if (onClick != null) {
+            Spacer(Modifier.width(6.dp))
+            KnoxIcon(Icons.Outlined.ChevronRight, null, Modifier.size(20.dp), colors.textSecondary)
+        }
     }
 }
 

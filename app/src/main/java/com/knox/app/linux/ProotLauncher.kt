@@ -11,25 +11,22 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/** Which proot flags/behaviour worked during the self-test. */
+/** Which proot flags worked during the install-time smoke test. */
 enum class ProotConfig {
-    /** `-0` (fake root) and `--link2symlink`. */
+    /** `--link2symlink` plus `-0` (fake root). */
     NORMAL,
 
-    /** Same as [NORMAL] but with `PROOT_NO_SECCOMP=1`. */
-    NO_SECCOMP,
-
-    /** `-0` with `PROOT_NO_SECCOMP=1` and no `--link2symlink`. */
+    /** `-0` without `--link2symlink`; the fallback when hardlink emulation fails. */
     NO_LINK;
 
     companion object {
         /**
-         * Maps a stored value to a config that always keeps fake root. The old
-         * `NO_SECCOMP_NO_OPTS` value dropped `-0`, which broke chown/chmod and
-         * apk inside the rootfs, so it is deliberately upgraded to [NORMAL].
+         * Maps a stored value to a supported config. Older builds could save
+         * `NO_SECCOMP` or `NO_SECCOMP_NO_OPTS`; `PROOT_NO_SECCOMP=1` makes the
+         * dynamic loader fail on some devices, and `NO_SECCOMP_NO_OPTS` dropped
+         * `-0`, so both are upgraded to [NORMAL].
          */
         fun fromSaved(raw: String?): ProotConfig = when (raw) {
-            NO_SECCOMP.name -> NO_SECCOMP
             NO_LINK.name -> NO_LINK
             else -> NORMAL
         }
@@ -168,7 +165,7 @@ class ProotLauncher(private val context: Context) {
         }
 
         val argv = baseCommand(workspace, config) + argvTail
-        val env = baseEnv(prootTmp, config)
+        val env = baseEnv(prootTmp)
         val process = try {
             buildProcess(workspace, argv, env)
         } catch (t: Throwable) {
@@ -238,7 +235,7 @@ class ProotLauncher(private val context: Context) {
         return command
     }
 
-    private fun baseEnv(prootTmp: File, config: ProotConfig): Map<String, String> {
+    private fun baseEnv(prootTmp: File): Map<String, String> {
         val loader = File(nativeDir, "libproot-loader.so")
         val env = mutableMapOf(
             "PROOT_TMP_DIR" to prootTmp.absolutePath,
@@ -250,7 +247,6 @@ class ProotLauncher(private val context: Context) {
             "LANG" to "C.UTF-8",
             "TMPDIR" to "/tmp",
         )
-        if (config != ProotConfig.NORMAL) env["PROOT_NO_SECCOMP"] = "1"
         return env
     }
 

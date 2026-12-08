@@ -305,6 +305,7 @@ class AgentTools(
 
         const val APK_PERMISSION_HINT =
             "[Hint for the assistant: apk cannot reach the package repositories on this device. " +
-                "Do not retry. Tell the user to open Settings > Linux (Alpine) and run the self-test.]"
+                "Do not retry. Tell the user to open Settings > Linux (Alpine) > Alpine release " +
+                "and choose v3.22, or run the self-test.]"
     }
 }
