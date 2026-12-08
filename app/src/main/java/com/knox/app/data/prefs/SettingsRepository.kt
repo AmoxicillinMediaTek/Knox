@@ -3,7 +3,6 @@ package com.knox.app.data.prefs
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -11,11 +10,86 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.knox.app.linux.ApkPackageManagerStatus
+import com.knox.app.linux.ApkSelfTestResult
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 enum class Appearance { SYSTEM, LIGHT, DARK }
+
+/** How much reasoning the model should spend on each request. */
+enum class ModelEffort {
+    NONE,
+    DEFAULT,
+    LOW,
+    MEDIUM,
+    HIGH;
+
+    /** The value sent as `reasoning_effort`, or null when it must be omitted. */
+    val apiValue: String?
+        get() = when (this) {
+            NONE -> "none"
+            DEFAULT -> null
+            LOW -> "low"
+            MEDIUM -> "medium"
+            HIGH -> "high"
+        }
+
+    val label: String
+        get() = when (this) {
+            NONE -> "None"
+            DEFAULT -> "Default"
+            LOW -> "Low"
+            MEDIUM -> "Medium"
+            HIGH -> "High"
+        }
+
+    companion object {
+        fun from(raw: String?): ModelEffort = when (raw?.lowercase()) {
+            "none" -> NONE
+            "low" -> LOW
+            "medium" -> MEDIUM
+            "high" -> HIGH
+            else -> DEFAULT
+        }
+    }
+}
+
+/** When earlier assistant reasoning is sent back as `reasoning_content`. */
+enum class ThinkingMode {
+    AUTO,
+    ON,
+    OFF;
+
+    val label: String
+        get() = when (this) {
+            AUTO -> "Auto"
+            ON -> "On"
+            OFF -> "Off"
+        }
+
+    companion object {
+        fun from(raw: String?): ThinkingMode = when (raw?.lowercase()) {
+            "on" -> ON
+            "off" -> OFF
+            else -> AUTO
+        }
+    }
+}
+
+data class ModelSetting(
+    val effort: ModelEffort = ModelEffort.DEFAULT,
+    val sendThinking: ThinkingMode = ThinkingMode.AUTO,
+)
 
 data class AppSettings(
     val appearance: Appearance = Appearance.SYSTEM,
@@ -27,10 +101,14 @@ data class AppSettings(
     val maxTokens: Int? = null,
     val activeProviderId: Long = -1L,
     val activeModelId: String = "",
-    val alpineBannerHidden: Boolean = false,
     val alpineProotConfig: String = "NORMAL",
+    /** Per-model options keyed `providerId:modelId`, independent of Room. */
+    val modelSettings: Map<String, ModelSetting> = emptyMap(),
 ) {
     val hasActiveModel: Boolean get() = activeProviderId > 0L && activeModelId.isNotBlank()
+
+    fun settingFor(providerId: Long, modelId: String): ModelSetting =
+        modelSettings["$providerId:$modelId"] ?: ModelSetting()
 }
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "knox_settings")
@@ -47,8 +125,14 @@ class SettingsRepository(private val context: Context) {
         val activeProvider = longPreferencesKey("active_provider")
         val activeModel = stringPreferencesKey("active_model")
         val needsPromptReasoning = stringSetPreferencesKey("needs_prompt_reasoning")
-        val alpineBannerHidden = booleanPreferencesKey("alpine_banner_hidden")
         val alpineProotConfig = stringPreferencesKey("alpine_proot_config")
+        val modelSettings = stringPreferencesKey("model_settings")
+        val selfTestStatus = stringPreferencesKey("alpine_selftest_status")
+        val selfTestRung = stringPreferencesKey("alpine_selftest_rung")
+        val selfTestAt = longPreferencesKey("alpine_selftest_at")
+        val selfTestReport = stringPreferencesKey("alpine_selftest_report")
+        val selfTestVersion = intPreferencesKey("alpine_selftest_version")
+        val selfTestApkVersion = stringPreferencesKey("alpine_selftest_apk_version")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -62,9 +146,13 @@ class SettingsRepository(private val context: Context) {
             maxTokens = prefs[Keys.maxTokens]?.takeIf { it > 0 },
             activeProviderId = prefs[Keys.activeProvider] ?: -1L,
             activeModelId = prefs[Keys.activeModel] ?: "",
-            alpineBannerHidden = prefs[Keys.alpineBannerHidden] ?: false,
             alpineProotConfig = prefs[Keys.alpineProotConfig] ?: "NORMAL",
+            modelSettings = parseModelSettings(prefs[Keys.modelSettings]),
         )
+    }
+
+    val alpineSelfTest: Flow<ApkSelfTestResult> = context.settingsDataStore.data.map { prefs ->
+        readSelfTest(prefs)
     }
 
     suspend fun setAppearance(value: Appearance) =
@@ -93,14 +181,53 @@ class SettingsRepository(private val context: Context) {
             it[Keys.activeModel] = modelId
         }
 
-    suspend fun setAlpineBannerHidden(value: Boolean) =
-        context.settingsDataStore.edit { it[Keys.alpineBannerHidden] = value }
-
     suspend fun getAlpineProotConfig(): String =
         context.settingsDataStore.data.first()[Keys.alpineProotConfig] ?: "NORMAL"
 
     suspend fun setAlpineProotConfig(value: String) =
         context.settingsDataStore.edit { it[Keys.alpineProotConfig] = value }
+
+    suspend fun getAlpineSelfTest(): ApkSelfTestResult =
+        readSelfTest(context.settingsDataStore.data.first())
+
+    suspend fun setAlpineSelfTest(result: ApkSelfTestResult) =
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.selfTestStatus] = result.status.name
+            if (result.rung != null) {
+                prefs[Keys.selfTestRung] = result.rung
+            } else {
+                prefs.remove(Keys.selfTestRung)
+            }
+            prefs[Keys.selfTestAt] = result.timestampMs
+            prefs[Keys.selfTestReport] = result.report
+            prefs[Keys.selfTestVersion] = result.versionCode
+            prefs[Keys.selfTestApkVersion] = result.apkVersion
+        }
+
+    suspend fun clearAlpineSelfTest() =
+        context.settingsDataStore.edit { prefs ->
+            prefs.remove(Keys.selfTestStatus)
+            prefs.remove(Keys.selfTestRung)
+            prefs.remove(Keys.selfTestAt)
+            prefs.remove(Keys.selfTestReport)
+            prefs.remove(Keys.selfTestVersion)
+            prefs.remove(Keys.selfTestApkVersion)
+        }
+
+    suspend fun setModelEffort(key: String, effort: ModelEffort) =
+        updateModelSetting(key) { it.copy(effort = effort) }
+
+    suspend fun setModelSendThinking(key: String, mode: ThinkingMode) =
+        updateModelSetting(key) { it.copy(sendThinking = mode) }
+
+    private suspend fun updateModelSetting(
+        key: String,
+        transform: (ModelSetting) -> ModelSetting,
+    ) = context.settingsDataStore.edit { prefs ->
+        val current = parseModelSettings(prefs[Keys.modelSettings]).toMutableMap()
+        current[key] = transform(current[key] ?: ModelSetting())
+        prefs[Keys.modelSettings] = encodeModelSettings(current)
+    }
 
     /**
      * Whether the hidden thinking instruction should be sent for a model keyed
@@ -114,5 +241,46 @@ class SettingsRepository(private val context: Context) {
             val current = prefs[Keys.needsPromptReasoning].orEmpty()
             prefs[Keys.needsPromptReasoning] = if (needed) current + key else current - key
         }
+    }
+
+    private fun readSelfTest(prefs: Preferences): ApkSelfTestResult {
+        val status = runCatching {
+            ApkPackageManagerStatus.valueOf(prefs[Keys.selfTestStatus] ?: "NOT_TESTED")
+        }.getOrDefault(ApkPackageManagerStatus.NOT_TESTED)
+        return ApkSelfTestResult(
+            status = status,
+            rung = prefs[Keys.selfTestRung],
+            timestampMs = prefs[Keys.selfTestAt] ?: 0L,
+            report = prefs[Keys.selfTestReport] ?: "",
+            versionCode = prefs[Keys.selfTestVersion] ?: 0,
+            apkVersion = prefs[Keys.selfTestApkVersion] ?: "",
+        )
+    }
+
+    private fun parseModelSettings(raw: String?): Map<String, ModelSetting> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val root = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return emptyMap()
+        return root.mapNotNull { (key, value) ->
+            val obj = value as? JsonObject ?: return@mapNotNull null
+            key to ModelSetting(
+                effort = ModelEffort.from(obj["effort"].stringValue()),
+                sendThinking = ThinkingMode.from(obj["sendThinking"].stringValue()),
+            )
+        }.toMap()
+    }
+
+    private fun encodeModelSettings(map: Map<String, ModelSetting>): String = buildJsonObject {
+        map.forEach { (key, setting) ->
+            putJsonObject(key) {
+                put("effort", setting.effort.name.lowercase())
+                put("sendThinking", setting.sendThinking.name.lowercase())
+            }
+        }
+    }.toString()
+
+    private fun JsonElement?.stringValue(): String? {
+        val primitive = this as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return primitive.content
     }
 }

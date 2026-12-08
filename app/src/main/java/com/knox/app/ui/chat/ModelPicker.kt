@@ -3,6 +3,7 @@ package com.knox.app.ui.chat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,12 +16,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,21 +31,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.ui.components.KText
-import com.knox.app.ui.components.KnoxBottomSheet
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxDivider
-import com.knox.app.ui.components.KnoxDropdown
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.theme.KnoxTheme
 
+/**
+ * Searchable model list. Reused inside the Model Settings sheet; it never opens
+ * a Popup, so the provider choice for "Use model id" is inline.
+ */
 @Composable
-fun ModelPickerSheet(
+fun ModelPickerContent(
     models: List<ModelEntity>,
     providers: List<ProviderEntity>,
     activeProviderId: Long,
@@ -52,22 +56,18 @@ fun ModelPickerSheet(
     onSelect: (Long, String) -> Unit,
     onRemoveCustom: (Long) -> Unit,
     onUseModelId: (Long, String) -> Unit,
-    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = KnoxTheme.colors
-    KnoxBottomSheet(onDismiss = onDismiss) {
-        var query by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
 
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            KText("Select model", style = KnoxTheme.typography.title)
-            Spacer(Modifier.height(12.dp))
-            KnoxInputField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = "Search models",
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+    Column(modifier.fillMaxWidth()) {
+        KnoxInputField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = "Search models",
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        )
         Spacer(Modifier.height(6.dp))
 
         if (models.isEmpty()) {
@@ -81,10 +81,11 @@ fun ModelPickerSheet(
                     style = KnoxTheme.typography.body,
                 )
             }
+            Spacer(Modifier.weight(1f))
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
-                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 16.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
             ) {
                 var firstGroup = true
                 providers.forEach { provider ->
@@ -110,10 +111,7 @@ fun ModelPickerSheet(
                             ModelRow(
                                 model = model,
                                 selected = provider.id == activeProviderId && model.modelId == activeModelId,
-                                onSelect = {
-                                    onSelect(provider.id, model.modelId)
-                                    onDismiss()
-                                },
+                                onSelect = { onSelect(provider.id, model.modelId) },
                                 onRemoveCustom = { onRemoveCustom(model.id) },
                             )
                         }
@@ -122,7 +120,7 @@ fun ModelPickerSheet(
             }
         }
 
-        KnoxDivider(modifier = Modifier.padding(top = 8.dp))
+        KnoxDivider(modifier = Modifier.padding(top = 4.dp))
         UseModelIdBlock(
             providers = providers,
             defaultProviderId = if (activeProviderId > 0L) {
@@ -130,10 +128,7 @@ fun ModelPickerSheet(
             } else {
                 providers.firstOrNull()?.id ?: -1L
             },
-            onUse = { providerId, modelId ->
-                onUseModelId(providerId, modelId)
-                onDismiss()
-            },
+            onUse = onUseModelId,
         )
     }
 }
@@ -197,16 +192,15 @@ private fun UseModelIdBlock(
     onUse: (Long, String) -> Unit,
 ) {
     val colors = KnoxTheme.colors
+    val selectedShape = RoundedCornerShape(50)
     var modelId by remember { mutableStateOf("") }
     var selectedProviderId by remember { mutableStateOf(defaultProviderId) }
-    var showProviderPopup by remember { mutableStateOf(false) }
 
     LaunchedEffect(providers, defaultProviderId) {
         if (providers.none { it.id == selectedProviderId }) {
             selectedProviderId = providers.firstOrNull()?.id ?: -1L
         }
     }
-    val selectedProvider = providers.firstOrNull { it.id == selectedProviderId }
 
     Column(
         Modifier
@@ -232,53 +226,32 @@ private fun UseModelIdBlock(
                 style = KnoxTheme.typography.secondary,
             )
         } else {
-            KnoxDropdown(
-                expanded = showProviderPopup,
-                onDismiss = { showProviderPopup = false },
-                anchor = {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.background)
-                            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-                            .clickable { showProviderPopup = true }
-                            .padding(horizontal = 14.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        KText(
-                            selectedProvider?.name ?: "Select provider",
-                            style = KnoxTheme.typography.body,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        KnoxIcon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(20.dp), colors.textSecondary)
-                    }
-                },
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
             ) {
                 providers.forEach { provider ->
+                    val selected = provider.id == selectedProviderId
                     Row(
                         Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                selectedProviderId = provider.id
-                                showProviderPopup = false
-                            }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            .clip(selectedShape)
+                            .background(if (selected) colors.modelSelected else colors.surface)
+                            .border(1.dp, if (selected) colors.modelSelected else colors.border, selectedShape)
+                            .clickable { selectedProviderId = provider.id }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         KText(
                             provider.name,
-                            style = KnoxTheme.typography.body,
+                            color = if (selected) colors.textPrimary else colors.textSecondary,
+                            style = KnoxTheme.typography.secondary.copy(fontWeight = FontWeight.Bold),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.width(110.dp),
                         )
-                        if (provider.id == selectedProviderId) {
-                            Spacer(Modifier.width(10.dp))
-                            KnoxIcon(Icons.Outlined.Check, null, Modifier.size(18.dp), colors.accent)
+                        if (selected) {
+                            Spacer(Modifier.width(6.dp))
+                            KnoxIcon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.textPrimary)
                         }
                     }
                 }

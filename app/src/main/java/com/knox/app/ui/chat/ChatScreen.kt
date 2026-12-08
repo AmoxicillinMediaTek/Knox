@@ -67,7 +67,6 @@ import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.export.StoredAttachment
-import com.knox.app.linux.AlpineState
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
@@ -106,7 +105,6 @@ fun ChatScreen(
     val models by viewModel.enabledModels.collectAsStateWithLifecycle()
     val streaming by viewModel.streaming.collectAsStateWithLifecycle()
     val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
-    val alpineState by container.alpineManager.state.collectAsStateWithLifecycle()
     val workspace by viewModel.workspace.collectAsStateWithLifecycle()
     val toolsNote by viewModel.toolsNote.collectAsStateWithLifecycle()
     val turnNotice by viewModel.turnNotice.collectAsStateWithLifecycle()
@@ -115,7 +113,7 @@ fun ChatScreen(
 
     var input by rememberSaveable { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
-    var showModelPicker by remember { mutableStateOf(false) }
+    var showModelSettings by remember { mutableStateOf(false) }
     var selectText by remember { mutableStateOf<String?>(null) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var selecting by remember { mutableStateOf(false) }
@@ -153,7 +151,7 @@ fun ChatScreen(
     val activeProvider = providers.firstOrNull { it.id == settings.activeProviderId }
     val activeModelValid = activeProvider != null && settings.activeModelId.isNotBlank() &&
         models.any { it.providerId == activeProvider.id && it.modelId == settings.activeModelId }
-    val modelLabel = if (activeModelValid) settings.activeModelId else "Select model"
+    val modelSetting = settings.settingFor(settings.activeProviderId, settings.activeModelId)
     val sendEnabled = !streaming.active && (input.isNotBlank() || attachments.isNotEmpty()) && activeModelValid
 
     val doSend: () -> Unit = {
@@ -188,12 +186,11 @@ fun ChatScreen(
     val drawerClose: () -> Unit = { scope.launch { drawer.animateTo(0f, tween(200)) } }
 
     BackHandler(
-        enabled = drawer.value > 0.5f || selectText != null || showModelPicker || editingMessage != null || selecting,
+        enabled = drawer.value > 0.5f || selectText != null || editingMessage != null || selecting,
     ) {
         when {
             drawer.value > 0.5f -> drawerClose()
             selectText != null -> selectText = null
-            showModelPicker -> showModelPicker = false
             editingMessage != null -> editingMessage = null
             else -> {
                 selecting = false
@@ -223,15 +220,6 @@ fun ChatScreen(
                         viewModel.newChat()
                     },
                 )
-                if (!settings.alpineBannerHidden && alpineState !is AlpineState.Ready) {
-                    AlpineBanner(
-                        state = alpineState,
-                        onDownload = { container.alpineManager.install() },
-                        onCancel = { container.alpineManager.cancel() },
-                        onHide = { viewModel.setAlpineBannerHidden(true) },
-                        onReinstall = { container.alpineManager.reinstall() },
-                    )
-                }
                 Box(Modifier.weight(1f)) {
                     MessageList(
                         messages = messages,
@@ -263,8 +251,7 @@ fun ChatScreen(
                     attachments = attachments,
                     onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
                     onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-                    modelLabel = modelLabel,
-                    onOpenModelPicker = { showModelPicker = true },
+                    onOpenModelSettings = { showModelSettings = true },
                     streaming = streaming.active,
                     sendEnabled = sendEnabled,
                     onSend = doSend,
@@ -348,16 +335,20 @@ fun ChatScreen(
             )
         }
 
-        if (showModelPicker) {
-            ModelPickerSheet(
+        if (showModelSettings) {
+            ModelSettingsSheet(
                 models = models,
                 providers = providers,
                 activeProviderId = settings.activeProviderId,
                 activeModelId = settings.activeModelId,
-                onSelect = { providerId, modelId -> viewModel.selectModel(providerId, modelId) },
+                effort = modelSetting.effort,
+                thinking = modelSetting.sendThinking,
+                onSelectModel = { providerId, modelId -> viewModel.selectModel(providerId, modelId) },
                 onRemoveCustom = { modelDatabaseId -> viewModel.removeCustomModel(modelDatabaseId) },
                 onUseModelId = { providerId, modelId -> viewModel.useCustomModel(providerId, modelId) },
-                onDismiss = { showModelPicker = false },
+                onEffortChange = viewModel::setModelEffort,
+                onThinkingChange = viewModel::setModelSendThinking,
+                onDismiss = { showModelSettings = false },
             )
         }
 

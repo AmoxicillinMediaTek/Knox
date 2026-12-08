@@ -47,9 +47,6 @@ class SettingsViewModel(
 
     fun setMaxTokens(value: Int?) = viewModelScope.launch { settingsRepository.setMaxTokens(value) }
 
-    fun setAlpineBannerHidden(hidden: Boolean) =
-        viewModelScope.launch { settingsRepository.setAlpineBannerHidden(hidden) }
-
     fun deleteAllWorkspaces() {
         viewModelScope.launch {
             workspaceManager.deleteAll()

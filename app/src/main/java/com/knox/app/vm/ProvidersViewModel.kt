@@ -21,6 +21,10 @@ data class EditorModel(
     val modelId: String,
     val enabled: Boolean,
     val isCustom: Boolean = false,
+    val contextLength: Long? = null,
+    val supportsVision: Boolean? = null,
+    val supportsReasoning: Boolean? = null,
+    val supportsTools: Boolean? = null,
 )
 
 data class ProviderEditorState(
@@ -59,7 +63,17 @@ class ProvidersViewModel(
             apiKey = repository.apiKeyOf(provider),
         )
         viewModelScope.launch {
-            val models = repository.getModels(provider.id).map { EditorModel(it.modelId, it.enabled, it.isCustom) }
+            val models = repository.getModels(provider.id).map {
+                EditorModel(
+                    modelId = it.modelId,
+                    enabled = it.enabled,
+                    isCustom = it.isCustom,
+                    contextLength = it.contextLength,
+                    supportsVision = it.supportsVision,
+                    supportsReasoning = it.supportsReasoning,
+                    supportsTools = it.supportsTools,
+                )
+            }
             _editor.update { it?.copy(models = models) }
         }
     }
@@ -96,8 +110,19 @@ class ProvidersViewModel(
                 val customIds = custom.map { it.modelId }.toSet()
                 val existing = state.models.associateBy { it.modelId }
                 val loaded = ids
-                    .filter { it !in customIds }
-                    .map { EditorModel(it, existing[it]?.enabled ?: true, isCustom = false) }
+                    .filter { it.id !in customIds }
+                    .map {
+                        val previous = existing[it.id]
+                        EditorModel(
+                            modelId = it.id,
+                            enabled = previous?.enabled ?: true,
+                            isCustom = false,
+                            contextLength = it.contextLength,
+                            supportsVision = it.supportsVision,
+                            supportsReasoning = it.supportsReasoning,
+                            supportsTools = it.supportsTools,
+                        )
+                    }
                 _editor.update {
                     it?.copy(
                         loading = false,
@@ -131,6 +156,10 @@ class ProvidersViewModel(
                         modelId = it.modelId,
                         enabled = it.enabled,
                         isCustom = it.isCustom,
+                        contextLength = it.contextLength,
+                        supportsVision = it.supportsVision,
+                        supportsReasoning = it.supportsReasoning,
+                        supportsTools = it.supportsTools,
                     )
                 },
             )

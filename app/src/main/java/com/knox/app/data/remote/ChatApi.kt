@@ -37,6 +37,15 @@ sealed interface StreamEvent {
 
 class ApiException(message: String, val code: Int? = null) : IOException(message)
 
+/** A model returned by `/models`, with whatever capabilities the server discloses. */
+data class RemoteModel(
+    val id: String,
+    val contextLength: Long? = null,
+    val supportsVision: Boolean? = null,
+    val supportsReasoning: Boolean? = null,
+    val supportsTools: Boolean? = null,
+)
+
 class ChatApi(
     private val client: OkHttpClient,
     private val json: Json,
@@ -44,7 +53,7 @@ class ChatApi(
 
     // ---------------------------------------------------------------- models
 
-    suspend fun listModels(baseUrl: String, apiKey: String): List<String> = withContext(Dispatchers.IO) {
+    suspend fun listModels(baseUrl: String, apiKey: String): List<RemoteModel> = withContext(Dispatchers.IO) {
         val primary = modelsUrl(baseUrl)
         try {
             var result = get(primary, apiKey)
@@ -55,7 +64,7 @@ class ChatApi(
             if (result.code !in 200..299) {
                 throw ApiException(readableError(result.code, result.message))
             }
-            parseModelIds(result.body.orEmpty())
+            parseModels(result.body.orEmpty())
         } catch (e: ApiException) {
             throw e
         } catch (e: IllegalArgumentException) {
@@ -67,7 +76,12 @@ class ChatApi(
 
     // --------------------------------------------------------------- stream
 
-    fun streamChat(baseUrl: String, apiKey: String, requestJson: String): Flow<StreamEvent> = callbackFlow {
+    fun streamChat(
+        baseUrl: String,
+        apiKey: String,
+        requestJson: String,
+        meta: RequestLog.RequestMeta = RequestLog.RequestMeta(),
+    ): Flow<StreamEvent> = callbackFlow {
         val request = Request.Builder()
             .url(chatCompletionsUrl(baseUrl))
             .apply {
@@ -77,7 +91,7 @@ class ChatApi(
             .post(requestJson.toRequestBody(JSON_MEDIA))
             .build()
 
-        RequestLog.beginRequest(request.url.toString(), requestJson)
+        RequestLog.beginRequest(request.url.toString(), requestJson, meta)
         val call = client.newCall(request)
         val job = launch(Dispatchers.IO) {
             try {
@@ -280,7 +294,7 @@ class ChatApi(
         }
     }
 
-    private fun parseModelIds(body: String): List<String> {
+    private fun parseModels(body: String): List<RemoteModel> {
         val root = runCatching { json.parseToJsonElement(body) }.getOrNull() ?: return emptyList()
         val array: JsonArray = when (root) {
             is JsonArray -> root
@@ -297,11 +311,86 @@ class ChatApi(
         }
         return array.mapNotNull { element ->
             when (element) {
-                is JsonPrimitive -> element.takeIf { it.isString }?.content
-                is JsonObject -> element["id"].stringOrNull() ?: element["name"].stringOrNull()
+                is JsonPrimitive -> element.takeIf { it.isString }?.content?.let { RemoteModel(it) }
+                is JsonObject -> {
+                    val id = element["id"].stringOrNull() ?: element["name"].stringOrNull()
+                    if (id.isNullOrBlank()) null else element.toRemoteModel(id)
+                }
+
                 else -> null
             }
-        }.distinct().sorted()
+        }.distinctBy { it.id }.sortedBy { it.id }
+    }
+
+    private fun JsonObject.toRemoteModel(id: String): RemoteModel {
+        val architecture = this["architecture"] as? JsonObject
+        val topProvider = this["top_provider"] as? JsonObject
+
+        val contextLength = sequenceOf(
+            this["context_length"],
+            this["context_window"],
+            this["max_context_length"],
+            this["max_model_len"],
+            topProvider?.get("context_length"),
+            this["inputTokenLimit"],
+        ).firstNotNullOfOrNull { it.longOrNull() }
+
+        val modalityList = (architecture?.get("input_modalities")
+            ?: this["input_modalities"]
+            ?: this["modalities"]) as? JsonArray
+        val modalities = modalityList?.mapNotNull { it.stringOrNull() }
+        val architectureModality = architecture?.get("modality").stringOrNull()
+        val visionFromModality = architectureModality
+            ?.substringBefore("->")
+            ?.split(',', '+', '/', '|')
+            ?.any { it.trim().equals("image", ignoreCase = true) } == true
+        val supportsVision = this["supports_vision"].booleanOrNull()
+            ?: when {
+                modalities != null -> modalities.any { it.equals("image", ignoreCase = true) }
+                architectureModality != null -> visionFromModality
+                else -> null
+            }
+
+        val supportedParameters = (this["supported_parameters"] as? JsonArray)
+            ?.mapNotNull { it.stringOrNull()?.lowercase() }
+        val supportFlags = this["supported_parameters"] as? JsonObject
+
+        val reasoningFromParams = supportedParameters?.any {
+            it == "reasoning" || it == "include_reasoning" || it == "reasoning_effort"
+        } ?: supportFlags?.get("reasoning").booleanOrNull()
+        val supportsReasoning = this["supports_reasoning"].booleanOrNull()
+            ?: this["supports_reasoning_effort"].booleanOrNull()
+            ?: reasoningFromParams
+
+        val toolsFromParams = supportedParameters?.any { it == "tools" || it == "tool_choice" }
+            ?: supportFlags?.get("tools").booleanOrNull()
+        val supportsTools = this["supports_tools"].booleanOrNull()
+            ?: this["supports_function_calling"].booleanOrNull()
+            ?: toolsFromParams
+
+        return RemoteModel(
+            id = id,
+            contextLength = contextLength,
+            supportsVision = supportsVision,
+            supportsReasoning = supportsReasoning,
+            supportsTools = supportsTools,
+        )
+    }
+
+    private fun JsonElement?.longOrNull(): Long? {
+        val primitive = this as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return primitive.content.toLongOrNull() ?: primitive.content.toDoubleOrNull()?.toLong()
+    }
+
+    private fun JsonElement?.booleanOrNull(): Boolean? {
+        val primitive = this as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return when (primitive.content.lowercase()) {
+            "true", "1" -> true
+            "false", "0" -> false
+            else -> null
+        }
     }
 
     private fun modelsUrl(raw: String): String {

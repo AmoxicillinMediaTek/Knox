@@ -11,8 +11,30 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/** Which proot flags/behaviour worked during the smoke test. */
-enum class ProotConfig { NORMAL, NO_SECCOMP, NO_SECCOMP_NO_OPTS }
+/** Which proot flags/behaviour worked during the self-test. */
+enum class ProotConfig {
+    /** `-0` (fake root) and `--link2symlink`. */
+    NORMAL,
+
+    /** Same as [NORMAL] but with `PROOT_NO_SECCOMP=1`. */
+    NO_SECCOMP,
+
+    /** `-0` with `PROOT_NO_SECCOMP=1` and no `--link2symlink`. */
+    NO_LINK;
+
+    companion object {
+        /**
+         * Maps a stored value to a config that always keeps fake root. The old
+         * `NO_SECCOMP_NO_OPTS` value dropped `-0`, which broke chown/chmod and
+         * apk inside the rootfs, so it is deliberately upgraded to [NORMAL].
+         */
+        fun fromSaved(raw: String?): ProotConfig = when (raw) {
+            NO_SECCOMP.name -> NO_SECCOMP
+            NO_LINK.name -> NO_LINK
+            else -> NORMAL
+        }
+    }
+}
 
 data class ProotResult(
     val exitCode: Int,
@@ -57,13 +79,31 @@ class ProotLauncher(private val context: Context) {
         }
     }
 
-    /** Smoke test as arguments (no script file): /bin/sh -c "..." */
+    /** Old smoke test as arguments (no script file): /bin/sh -c "..." */
     suspend fun smokeTest(config: ProotConfig): ProotResult = withContext(Dispatchers.IO) {
         val workspace = File(rootfs, "workspace").apply { mkdirs() }
         execute(
             workspace = workspace,
             argvTail = listOf("/bin/sh", "-c", SMOKE_COMMAND),
             timeoutSeconds = 60,
+            config = config,
+        )
+    }
+
+    /**
+     * Runs a raw diagnostic command without sourcing the workspace guard, so the
+     * self-test can use `/tmp`, `chown`, `apk` and friends.
+     */
+    suspend fun runSelfTestCommand(
+        workspace: File,
+        command: String,
+        timeoutSeconds: Int,
+        config: ProotConfig,
+    ): ProotResult = withContext(Dispatchers.IO) {
+        execute(
+            workspace = workspace,
+            argvTail = listOf("/bin/sh", "-c", command),
+            timeoutSeconds = timeoutSeconds,
             config = config,
         )
     }
@@ -114,6 +154,8 @@ class ProotLauncher(private val context: Context) {
         config: ProotConfig,
         onOutput: (String) -> Unit = {},
     ): ProotResult = withContext(Dispatchers.IO) {
+        // Every launch repairs the folders apk/proot need, not just the first one.
+        AlpineLayout.ensure(rootfs)
         val tmpDir = File(rootfs, "tmp").apply { mkdirs() }
         val prootTmp = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
         if (!tmpDir.isDirectory || !tmpDir.canWrite() || !prootTmp.isDirectory || !prootTmp.canWrite()) {
@@ -180,10 +222,9 @@ class ProotLauncher(private val context: Context) {
     private fun baseCommand(workspace: File, config: ProotConfig): List<String> {
         val proot = File(nativeDir, "libproot.so")
         val command = mutableListOf(proot.absolutePath, "--kill-on-exit")
-        if (config != ProotConfig.NO_SECCOMP_NO_OPTS) {
-            command.add("--link2symlink")
-            command.add("-0")
-        }
+        if (config != ProotConfig.NO_LINK) command.add("--link2symlink")
+        // Fake root must never be dropped: apk and the file-ops probe need it.
+        command.add("-0")
         command.addAll(
             listOf(
                 "-r", rootfs.absolutePath,

@@ -14,6 +14,8 @@ import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
 import com.knox.app.data.export.encodeAttachments
+import com.knox.app.data.prefs.ModelEffort
+import com.knox.app.data.prefs.ThinkingMode
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.remote.ChatApi
@@ -45,6 +47,8 @@ data class ChatRequestParams(
     val systemPrompt: String,
     val temperature: Float,
     val maxTokens: Int?,
+    val effort: ModelEffort = ModelEffort.DEFAULT,
+    val sendThinking: ThinkingMode = ThinkingMode.AUTO,
     val enableTools: Boolean = true,
     val allowToolsFallback: Boolean = true,
 )
@@ -196,17 +200,28 @@ class ChatRepository(
     /** Provider+model keys that rejected `parallel_tool_calls`, remembered for the session. */
     private val parallelUnsupportedModels = mutableSetOf<String>()
 
+    /** Provider+model keys that rejected `reasoning_content`, remembered for the session. */
+    private val reasoningContentUnsupportedModels = mutableSetOf<String>()
+
     fun modelKey(params: ChatRequestParams): String = "${params.provider.id}:${params.modelId}"
 
     fun streamReply(chatId: Long, params: ChatRequestParams): Flow<StreamEvent> = flow {
         val history = messageDao.getByChat(chatId)
         val apiKey = providerRepository.apiKeyOf(params.provider)
-        var includeReasoningEffort = params.provider.id !in reasoningUnsupportedProviders
-        var includeTools = params.enableTools && modelKey(params) !in toolsUnsupportedModels
-        var includeParallel = params.enableTools && modelKey(params) !in parallelUnsupportedModels
+        val key = modelKey(params)
+        var includeReasoningEffort = params.effort != ModelEffort.DEFAULT &&
+            params.provider.id !in reasoningUnsupportedProviders
+        var includeTools = params.enableTools && key !in toolsUnsupportedModels
+        var includeParallel = params.enableTools && key !in parallelUnsupportedModels
+        var includeReasoningHistory = when (params.sendThinking) {
+            ThinkingMode.ON -> true
+            ThinkingMode.OFF -> false
+            ThinkingMode.AUTO -> history.any { it.roleEnum == Role.TOOL || (it.roleEnum == Role.ASSISTANT && !it.toolCallsJson.isNullOrBlank()) }
+        } && key !in reasoningContentUnsupportedModels
+        var thinkingRetried = false
         var attempts = 0
 
-        if (params.enableTools && modelKey(params) in toolsUnsupportedModels) {
+        if (params.enableTools && key in toolsUnsupportedModels) {
             emit(StreamEvent.ToolsUnsupported)
         }
 
@@ -217,13 +232,25 @@ class ChatRepository(
                 systemPrompt = params.systemPrompt,
                 temperature = params.temperature,
                 maxTokens = params.maxTokens,
-                includeReasoningEffort = includeReasoningEffort,
+                reasoningEffort = if (includeReasoningEffort) params.effort.apiValue else null,
+                includeReasoningHistory = includeReasoningHistory,
                 includeTools = includeTools,
                 includeParallel = includeParallel,
-                injectThinkingInstruction = settingsRepository.needsPromptReasoning(modelKey(params)),
+                injectThinkingInstruction = params.effort != ModelEffort.NONE &&
+                    settingsRepository.needsPromptReasoning(key),
             )
             try {
-                emitAll(api.streamChat(params.provider.baseUrl, apiKey, body))
+                emitAll(
+                    api.streamChat(
+                        baseUrl = params.provider.baseUrl,
+                        apiKey = apiKey,
+                        requestJson = body,
+                        meta = RequestLog.RequestMeta(
+                            effort = params.effort.name.lowercase(),
+                            sendThinking = params.sendThinking.name.lowercase(),
+                        ),
+                    ),
+                )
                 return@flow
             } catch (error: ApiException) {
                 attempts++
@@ -232,14 +259,14 @@ class ChatRepository(
                 val parameterError = code == 400 || code == 422
                 if (attempts <= 4 && parameterError && params.allowToolsFallback && includeTools && mentionsToolsError(message)) {
                     includeTools = false
-                    toolsUnsupportedModels.add(modelKey(params))
+                    toolsUnsupportedModels.add(key)
                     RequestLog.noteToolsRetry()
                     emit(StreamEvent.ToolsUnsupported)
                     continue
                 }
                 if (parameterError && includeParallel && mentionsParallelError(message)) {
                     includeParallel = false
-                    parallelUnsupportedModels.add(modelKey(params))
+                    parallelUnsupportedModels.add(key)
                     RequestLog.noteParallelRetry()
                     continue
                 }
@@ -247,6 +274,13 @@ class ChatRepository(
                     includeReasoningEffort = false
                     reasoningUnsupportedProviders.add(params.provider.id)
                     RequestLog.noteReasoningRetry()
+                    continue
+                }
+                if (parameterError && includeReasoningHistory && !thinkingRetried && mentionsReasoningContentError(message)) {
+                    includeReasoningHistory = false
+                    thinkingRetried = true
+                    reasoningContentUnsupportedModels.add(key)
+                    RequestLog.noteThinkingRetry()
                     continue
                 }
                 throw error
@@ -289,6 +323,15 @@ class ChatRepository(
             text.contains("not supported") ||
             (text.contains("unknown") && text.contains("param")) ||
             (text.contains("unsupported") && text.contains("param"))
+    }
+
+    private fun mentionsReasoningContentError(message: String): Boolean {
+        val text = message.lowercase()
+        return text.contains("reasoning_content") ||
+            text.contains("unknown field") ||
+            text.contains("extra inputs") ||
+            text.contains("extra_forbidden") ||
+            (text.contains("unknown") && text.contains("reasoning"))
     }
 
     /**
@@ -390,7 +433,8 @@ class ChatRepository(
         systemPrompt: String,
         temperature: Float,
         maxTokens: Int?,
-        includeReasoningEffort: Boolean,
+        reasoningEffort: String?,
+        includeReasoningHistory: Boolean,
         includeTools: Boolean,
         includeParallel: Boolean,
         injectThinkingInstruction: Boolean,
@@ -437,7 +481,7 @@ class ChatRepository(
                 Role.ASSISTANT -> {
                     flushPending()
                     val calls = parseToolCalls(message.toolCallsJson)
-                    messages.add(assistantMessageJson(message, calls))
+                    messages.add(assistantMessageJson(message, calls, includeReasoningHistory))
                     calls.forEach { pendingToolCalls.add(it.id) }
                 }
 
@@ -454,7 +498,7 @@ class ChatRepository(
             put("stream", true)
             put("temperature", temperature)
             if (maxTokens != null) put("max_tokens", maxTokens)
-            if (includeReasoningEffort) put("reasoning_effort", "high")
+            reasoningEffort?.let { put("reasoning_effort", it) }
             if (includeTools) {
                 put("tools", toolDefinitions())
                 put("tool_choice", "auto")
@@ -485,8 +529,15 @@ class ChatRepository(
         }
     }
 
-    private fun assistantMessageJson(message: MessageEntity, calls: List<ToolCall>): JsonObject = buildJsonObject {
+    private fun assistantMessageJson(
+        message: MessageEntity,
+        calls: List<ToolCall>,
+        includeReasoningHistory: Boolean,
+    ): JsonObject = buildJsonObject {
         put("role", "assistant")
+        if (includeReasoningHistory && !message.reasoning.isNullOrBlank()) {
+            put("reasoning_content", message.reasoning)
+        }
         if (calls.isEmpty()) {
             put("content", message.content)
         } else {

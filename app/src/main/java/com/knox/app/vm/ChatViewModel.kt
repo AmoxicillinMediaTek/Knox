@@ -218,12 +218,15 @@ class ChatViewModel(
             _streaming.value = StreamingState()
             return
         }
+        val modelSetting = current.settingFor(provider.id, current.activeModelId)
         val params = ChatRequestParams(
             provider = provider,
             modelId = current.activeModelId,
             systemPrompt = current.systemPrompt,
             temperature = current.temperature,
             maxTokens = current.maxTokens,
+            effort = modelSetting.effort,
+            sendThinking = modelSetting.sendThinking,
         )
         val workspace = chatRepository.workspaceFor(chatId)
         if (workspace == null) {
@@ -604,8 +607,18 @@ class ChatViewModel(
         _searchQuery.value = value
     }
 
-    fun setAlpineBannerHidden(hidden: Boolean) {
-        viewModelScope.launch { settingsRepository.setAlpineBannerHidden(hidden) }
+    fun setModelEffort(effort: com.knox.app.data.prefs.ModelEffort) {
+        val current = settings.value
+        if (current.activeProviderId <= 0L || current.activeModelId.isBlank()) return
+        val key = "${current.activeProviderId}:${current.activeModelId}"
+        viewModelScope.launch { settingsRepository.setModelEffort(key, effort) }
+    }
+
+    fun setModelSendThinking(mode: com.knox.app.data.prefs.ThinkingMode) {
+        val current = settings.value
+        if (current.activeProviderId <= 0L || current.activeModelId.isBlank()) return
+        val key = "${current.activeProviderId}:${current.activeModelId}"
+        viewModelScope.launch { settingsRepository.setModelSendThinking(key, mode) }
     }
 
     private companion object {

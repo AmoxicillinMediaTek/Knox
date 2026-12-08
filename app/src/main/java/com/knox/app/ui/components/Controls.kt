@@ -362,34 +362,3 @@ fun AccentPill(
         KText(text, color = fg, style = KnoxTheme.typography.secondary, maxLines = 1)
     }
 }
-
-@Composable
-fun ChevronPill(
-    text: String,
-    onClick: () -> Unit,
-    chevron: VectorIcon,
-    modifier: Modifier = Modifier,
-) {
-    val colors = KnoxTheme.colors
-    val shape = RoundedCornerShape(50)
-    Row(
-        modifier = modifier
-            .clip(shape)
-            .background(colors.surface)
-            .border(1.dp, colors.border, shape)
-            .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        KText(
-            text,
-            color = colors.textPrimary,
-            style = KnoxTheme.typography.secondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        Spacer(Modifier.width(6.dp))
-        KnoxIcon(chevron, null, Modifier.size(16.dp), colors.textSecondary)
-    }
-}

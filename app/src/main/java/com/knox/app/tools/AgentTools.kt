@@ -100,8 +100,8 @@ class AgentTools(
         if (!shell.ready) {
             return ToolResult(
                 "error",
-                "Alpine Linux is not installed. Ask the user to download it (the banner on the chat screen or " +
-                    "Settings > Linux (Alpine)). read, write and edit still work.",
+                "Alpine Linux is not installed. Ask the user to download it in Settings > Linux (Alpine). " +
+                    "read, write and edit still work.",
             )
         }
         val timeout = (timeoutSeconds ?: 60).coerceIn(1, 300)
@@ -115,6 +115,11 @@ class AgentTools(
             if (isNotEmpty()) append('\n')
             append("exit code ").append(result.exitCode)
             if (result.timedOut) append(" (timed out)")
+            val combined = (result.output + "\n" + (result.error ?: "")).lowercase()
+            if (command.lowercase().contains("apk") && combined.contains("operation not permitted")) {
+                append('\n')
+                append(APK_PERMISSION_HINT)
+            }
         }
         return ToolResult(if (result.exitCode == 0 && !result.timedOut) "ok" else "error", capOutput(text))
     }
@@ -297,5 +302,9 @@ class AgentTools(
         const val MAX_READ_HARD_LIMIT = 8 * 1024 * 1024L
         const val MAX_WRITE = 2 * 1024 * 1024
         const val MAX_OUTPUT = 20 * 1024
+
+        const val APK_PERMISSION_HINT =
+            "[Hint for the assistant: apk cannot reach the package repositories on this device. " +
+                "Do not retry. Tell the user to open Settings > Linux (Alpine) and run the self-test.]"
     }
 }

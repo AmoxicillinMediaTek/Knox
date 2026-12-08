@@ -2,6 +2,7 @@ package com.knox.app.ui.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
@@ -20,6 +22,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,18 +33,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
+import com.knox.app.linux.ApkPackageManagerStatus
+import com.knox.app.linux.ApkSelfTestResult
 import com.knox.app.linux.AlpineState
 import com.knox.app.ui.components.CardContainer
 import com.knox.app.ui.components.DiagnosticsCard
 import com.knox.app.ui.components.KText
+import com.knox.app.ui.components.KnoxBottomSheet
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
-import com.knox.app.ui.components.KnoxSwitch
+import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.util.copyToClipboard
+import com.knox.app.util.toast
 import com.knox.app.vm.SettingsViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -58,9 +72,10 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
     val colors = KnoxTheme.colors
     val manager = container.alpineManager
     val state by manager.state.collectAsStateWithLifecycle()
+    val selfTest by manager.selfTest.collectAsStateWithLifecycle()
     val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
     var showDelete by remember { mutableStateOf(false) }
+    var showReport by remember { mutableStateOf(false) }
     var installedSize by remember { mutableStateOf(0L) }
 
     LaunchedEffect(state) {
@@ -86,6 +101,13 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
                     StatusLine("Status", alpineSettingsValue(state), accent = true)
                     StatusLine("Version", (state as? AlpineState.Ready)?.version ?: "-")
                     StatusLine("Architecture", (state as? AlpineState.Ready)?.arch ?: "-")
+                    StatusLine(
+                        "Package manager (apk)",
+                        selfTest.status.label,
+                        accent = selfTest.status == ApkPackageManagerStatus.WORKING,
+                        danger = selfTest.status == ApkPackageManagerStatus.NOT_WORKING,
+                    )
+                    StatusLine("apk version", selfTest.apkVersion.ifBlank { "-" })
                     StatusLine("Installed size", humanSize(installedSize))
                 }
             }
@@ -163,21 +185,60 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
                 }
             }
 
-            CardContainer {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    KText(
-                        "Show download prompt on chat screen",
-                        style = KnoxTheme.typography.row,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    KnoxSwitch(
-                        checked = !settings.alpineBannerHidden,
-                        onCheckedChange = { viewModel.setAlpineBannerHidden(!it) },
-                    )
+            if (state is AlpineState.Ready) {
+                CardContainer {
+                    Column(Modifier.padding(18.dp)) {
+                        KText("Package manager test", style = KnoxTheme.typography.row)
+                        Spacer(Modifier.height(6.dp))
+                        KText(
+                            "Checks whether apk can download package indexes on this device.",
+                            color = colors.textSecondary,
+                            style = KnoxTheme.typography.secondary,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            KnoxButton(
+                                text = if (selfTest.status == ApkPackageManagerStatus.TESTING) {
+                                    "Testing…"
+                                } else {
+                                    "Run self-test"
+                                },
+                                onClick = { manager.runSelfTest() },
+                                enabled = selfTest.status != ApkPackageManagerStatus.TESTING,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            KnoxButton(
+                                "View report",
+                                { showReport = true },
+                                filled = false,
+                                enabled = selfTest.report.isNotBlank(),
+                            )
+                        }
+                        if (selfTest.status == ApkPackageManagerStatus.TESTING) {
+                            Spacer(Modifier.height(10.dp))
+                            KText(
+                                "This can take a few minutes. You can leave this page.",
+                                color = colors.textSecondary,
+                                style = KnoxTheme.typography.small,
+                            )
+                        }
+                        if (selfTest.status == ApkPackageManagerStatus.NOT_WORKING) {
+                            Spacer(Modifier.height(12.dp))
+                            KText(
+                                "apk-tools 3 cannot publish its cache files inside proot. " +
+                                    "Alpine v3.22 uses apk-tools 2 and works on most devices.",
+                                color = colors.textSecondary,
+                                style = KnoxTheme.typography.small,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            KnoxButton(
+                                text = "Try an older Alpine (v3.22, apk-tools 2)",
+                                onClick = { manager.reinstall("v3.22") },
+                                filled = false,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -192,17 +253,85 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
             onDismiss = { showDelete = false },
         )
     }
+
+    if (showReport) {
+        SelfTestReportSheet(report = selfTest.report, onDismiss = { showReport = false })
+    }
 }
 
 @Composable
-private fun StatusLine(label: String, value: String, accent: Boolean = false) {
+private fun SelfTestReportSheet(report: String, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val colors = KnoxTheme.colors
+    val shown = report.take(20_000)
+    KnoxBottomSheet(
+        onDismiss = onDismiss,
+        surfaceColor = colors.surface,
+        borderColor = colors.border,
+        cornerRadius = 28.dp,
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                KText("Self-test report", style = KnoxTheme.typography.title, modifier = Modifier.weight(1f))
+                KnoxIconButton(
+                    imageVector = Icons.Outlined.ContentCopy,
+                    contentDescription = "Copy report",
+                    onClick = {
+                        context.copyToClipboard(shown)
+                        context.toast("Copied")
+                    },
+                    tint = colors.textPrimary,
+                    size = 40.dp,
+                    iconSize = 20.dp,
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0xFF1C1C1C))
+                    .horizontalScroll(rememberScrollState())
+                    .padding(14.dp),
+            ) {
+                Box(Modifier.verticalScroll(rememberScrollState())) {
+                    SelectionContainer {
+                        KText(
+                            shown.ifBlank { "No report yet." },
+                            color = Color(0xFFEDEDED),
+                            style = TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                            ),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+
+@Composable
+private fun StatusLine(
+    label: String,
+    value: String,
+    accent: Boolean = false,
+    danger: Boolean = false,
+) {
     val colors = KnoxTheme.colors
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         KText(label, color = colors.textSecondary, style = KnoxTheme.typography.secondary, modifier = Modifier.weight(1f))
         KText(
             value,
-            color = if (accent) colors.accent else colors.textPrimary,
+            color = when {
+                danger -> colors.danger
+                accent -> colors.accent
+                else -> colors.textPrimary
+            },
             style = KnoxTheme.typography.secondary,
+            maxLines = 2,
         )
     }
 }

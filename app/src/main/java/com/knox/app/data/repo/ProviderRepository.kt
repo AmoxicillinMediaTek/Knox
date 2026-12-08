@@ -6,6 +6,7 @@ import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderDao
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.remote.ChatApi
+import com.knox.app.data.remote.RemoteModel
 import kotlinx.coroutines.flow.Flow
 
 class ProviderRepository(
@@ -94,7 +95,16 @@ class ProviderRepository(
         if (nonCustom.isNotEmpty()) {
             modelDao.insertAll(
                 nonCustom.map {
-                    ModelEntity(providerId = providerId, modelId = it.modelId, enabled = it.enabled, isCustom = false)
+                    ModelEntity(
+                        providerId = providerId,
+                        modelId = it.modelId,
+                        enabled = it.enabled,
+                        isCustom = false,
+                        contextLength = it.contextLength,
+                        supportsVision = it.supportsVision,
+                        supportsReasoning = it.supportsReasoning,
+                        supportsTools = it.supportsTools,
+                    )
                 },
             )
         }
@@ -106,7 +116,7 @@ class ProviderRepository(
         providerDao.delete(id)
     }
 
-    suspend fun loadModels(baseUrl: String, apiKey: String): List<String> = api.listModels(baseUrl, apiKey)
+    suspend fun loadModels(baseUrl: String, apiKey: String): List<RemoteModel> = api.listModels(baseUrl, apiKey)
 
     /** Persist a model typed by hand. Returns false when provider + id already exist. */
     suspend fun addCustomModel(providerId: Long, modelId: String): Boolean {

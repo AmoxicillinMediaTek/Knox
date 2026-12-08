@@ -30,6 +30,17 @@ data class KnoxColors(
     val codeBackground: Color,
     val userBubble: Color,
     val onAccent: Color,
+    val modelSheetSurface: Color,
+    val modelSheetBorder: Color,
+    val modelSheetHandle: Color,
+    val modelCardBorder: Color,
+    val modelChipBg: Color,
+    val modelChipText: Color,
+    val modelSliderActive: Color,
+    val modelSliderInactive: Color,
+    val modelSliderDot: Color,
+    val modelSliderThumb: Color,
+    val modelSelected: Color,
 )
 
 val KnoxDarkColors = KnoxColors(
@@ -47,6 +58,17 @@ val KnoxDarkColors = KnoxColors(
     codeBackground = Color(0xFF1A1A1A),
     userBubble = Color(0xFF262626),
     onAccent = Color(0xFFFFFFFF),
+    modelSheetSurface = Color(0xFF000000),
+    modelSheetBorder = Color(0xFF2E2E2E),
+    modelSheetHandle = Color(0xFFC7C7CC),
+    modelCardBorder = Color(0xFF3A3A3A),
+    modelChipBg = Color(0xFF004A64),
+    modelChipText = Color(0xFFBFE8FF),
+    modelSliderActive = Color(0xFF7DD3FC),
+    modelSliderInactive = Color(0xFF004A64),
+    modelSliderDot = Color(0xFF6FB5D3),
+    modelSliderThumb = Color(0xFFA8DEFF),
+    modelSelected = Color(0xFF374A57),
 )
 
 val KnoxLightColors = KnoxColors(
@@ -64,6 +86,17 @@ val KnoxLightColors = KnoxColors(
     codeBackground = Color(0xFFEDEDF0),
     userBubble = Color(0xFFE9E9EE),
     onAccent = Color(0xFFFFFFFF),
+    modelSheetSurface = Color(0xFFFFFFFF),
+    modelSheetBorder = Color(0xFFD0D0D0),
+    modelSheetHandle = Color(0xFFB0B0B8),
+    modelCardBorder = Color(0xFFD0D0D0),
+    modelChipBg = Color(0xFFD6F0FF),
+    modelChipText = Color(0xFF00536F),
+    modelSliderActive = Color(0xFF0288D1),
+    modelSliderInactive = Color(0xFFCDE9F5),
+    modelSliderDot = Color(0xFF7FB6CE),
+    modelSliderThumb = Color(0xFF81D4FA),
+    modelSelected = Color(0xFFCFD8DC),
 )
 
 @Immutable

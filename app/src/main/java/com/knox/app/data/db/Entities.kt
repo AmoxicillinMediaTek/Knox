@@ -73,4 +73,8 @@ data class ModelEntity(
     val modelId: String,
     val enabled: Boolean = true,
     @ColumnInfo(defaultValue = "0") val isCustom: Boolean = false,
+    val contextLength: Long? = null,
+    val supportsVision: Boolean? = null,
+    val supportsReasoning: Boolean? = null,
+    val supportsTools: Boolean? = null,
 )

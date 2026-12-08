@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ProviderEntity::class,
         ModelEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -43,10 +43,20 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds nullable model-capability columns without touching existing rows. */
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE models ADD COLUMN contextLength INTEGER")
+                db.execSQL("ALTER TABLE models ADD COLUMN supportsVision INTEGER")
+                db.execSQL("ALTER TABLE models ADD COLUMN supportsReasoning INTEGER")
+                db.execSQL("ALTER TABLE models ADD COLUMN supportsTools INTEGER")
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
             "knox.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
     }
 }

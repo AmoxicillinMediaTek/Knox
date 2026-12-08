@@ -3,6 +3,7 @@ package com.knox.app.ui.components
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -48,6 +49,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
@@ -198,12 +200,19 @@ fun KnoxConfirmDialog(
 @Composable
 fun KnoxBottomSheet(
     onDismiss: () -> Unit,
+    surfaceColor: Color = KnoxTheme.colors.surface,
+    borderColor: Color? = null,
+    cornerRadius: Dp = 28.dp,
+    handleColor: Color = KnoxTheme.colors.textSecondary.copy(alpha = 0.5f),
+    handleWidth: Dp = 40.dp,
+    handleHeight: Dp = 4.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val drag = remember { Animatable(0f) }
+    val shape = RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
 
     Box(Modifier.fillMaxSize()) {
         Box(
@@ -223,8 +232,15 @@ fun KnoxBottomSheet(
                     .fillMaxWidth()
                     .heightIn(max = maxSheetHeight)
                     .offset { IntOffset(0, drag.value.roundToInt()) }
-                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                    .background(colors.surface)
+                    .clip(shape)
+                    .background(surfaceColor)
+                    .then(
+                        if (borderColor != null) {
+                            Modifier.border(1.dp, borderColor, shape)
+                        } else {
+                            Modifier
+                        },
+                    )
                     .pointerInput(Unit) { detectTapGestures { } }
                     .windowInsetsPadding(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
@@ -251,10 +267,10 @@ fun KnoxBottomSheet(
                     Box(
                         Modifier
                             .padding(vertical = 10.dp)
-                            .width(40.dp)
-                            .height(4.dp)
+                            .width(handleWidth)
+                            .height(handleHeight)
                             .clip(CircleShape)
-                            .background(colors.textSecondary.copy(alpha = 0.5f)),
+                            .background(handleColor),
                     )
                 }
                 content()

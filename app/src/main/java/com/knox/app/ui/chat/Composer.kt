@@ -23,7 +23,7 @@ import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,7 +33,6 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.knox.app.ui.components.ChevronPill
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
@@ -48,8 +47,7 @@ fun Composer(
     attachments: List<PendingAttachment>,
     onRemoveAttachment: (Long) -> Unit,
     onPickFiles: () -> Unit,
-    modelLabel: String,
-    onOpenModelPicker: () -> Unit,
+    onOpenModelSettings: () -> Unit,
     streaming: Boolean,
     sendEnabled: Boolean,
     onSend: () -> Unit,
@@ -105,11 +103,14 @@ fun Composer(
             Modifier.fillMaxWidth().padding(top = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ChevronPill(
-                text = modelLabel,
-                onClick = onOpenModelPicker,
-                chevron = Icons.Outlined.KeyboardArrowDown,
-                modifier = Modifier.widthIn(max = 220.dp),
+            KnoxIconButton(
+                imageVector = Icons.Outlined.Settings,
+                contentDescription = "Model settings",
+                onClick = onOpenModelSettings,
+                tint = colors.textPrimary,
+                borderColor = colors.border,
+                size = 44.dp,
+                iconSize = 22.dp,
             )
             Spacer(Modifier.weight(1f))
             KnoxIconButton(

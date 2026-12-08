@@ -35,10 +35,18 @@ object RequestLog {
         val state: ToolArgsState,
     )
 
+    /** Extra request options that are not visible in the JSON body. */
+    data class RequestMeta(
+        val effort: String = "default",
+        val sendThinking: String = "auto",
+    )
+
     private class Round(val number: Int) {
         var url: String? = null
         var model: String? = null
         var params: String = ""
+        var effort: String = "default"
+        var sendThinking: String = "auto"
         val addedMessages = StringBuilder()
         var httpStatus: Int? = null
         var attempts = 0
@@ -49,6 +57,7 @@ object RequestLog {
         var retryTools = false
         var retryReasoning = false
         var retryParallel = false
+        var retryThinking = false
     }
 
     private val lock = Any()
@@ -79,7 +88,7 @@ object RequestLog {
         state = TurnState.STREAMING
     }
 
-    fun beginRequest(url: String, requestJson: String) = synchronized(lock) {
+    fun beginRequest(url: String, requestJson: String, meta: RequestMeta = RequestMeta()) = synchronized(lock) {
         if (state == TurnState.IDLE) {
             startedAt = System.currentTimeMillis()
             state = TurnState.STREAMING
@@ -90,9 +99,11 @@ object RequestLog {
         }
         round.attempts++
         round.url = url.substringBefore('?')
+        round.effort = meta.effort
+        round.sendThinking = meta.sendThinking
         val root = runCatching { KnoxJson.parseToJsonElement(requestJson) as? JsonObject }.getOrNull()
         round.model = root?.get("model").asStringOrNull()
-        round.params = describeParams(root)
+        round.params = describeParams(root, meta)
         val messages = root?.get("messages") as? JsonArray
         if (messages != null) {
             val start = loggedMessageCount.coerceAtMost(messages.size)
@@ -140,6 +151,8 @@ object RequestLog {
 
     fun noteParallelRetry() = synchronized(lock) { current?.retryParallel = true }
 
+    fun noteThinkingRetry() = synchronized(lock) { current?.retryThinking = true }
+
     fun setParsedCalls(calls: List<CallSnapshot>) = synchronized(lock) {
         current?.calls?.clear()
         current?.calls?.addAll(calls)
@@ -174,7 +187,8 @@ object RequestLog {
             builder.appendLine(
                 "Retries: tools=${yesNo(rounds.any { it.retryTools })}, " +
                     "reasoning_effort=${yesNo(rounds.any { it.retryReasoning })}, " +
-                    "parallel_tool_calls=${yesNo(rounds.any { it.retryParallel })}",
+                    "parallel_tool_calls=${yesNo(rounds.any { it.retryParallel })}, " +
+                    "reasoning_content=${yesNo(rounds.any { it.retryThinking })}",
             )
             builder.appendLine(
                 "Started: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(startedAt))}",
@@ -194,6 +208,7 @@ object RequestLog {
                 builder.appendLine("Model: ${round.model ?: "(unknown)"}")
                 builder.appendLine("Attempts: ${round.attempts}")
                 builder.appendLine("Params: ${round.params}")
+                builder.appendLine("Reasoning: effort=${round.effort}, send_thinking=${round.sendThinking}")
                 builder.appendLine("Messages added since previous round:")
                 if (round.addedMessages.isEmpty()) {
                     builder.appendLine("  (none)")
@@ -241,13 +256,15 @@ object RequestLog {
         }
     }
 
-    private fun describeParams(root: JsonObject?): String {
+    private fun describeParams(root: JsonObject?, meta: RequestMeta): String {
         if (root == null) return "(unreadable)"
         val parts = mutableListOf<String>()
         parts.add("stream=${root["stream"].asStringOrNull() ?: "?"}")
         parts.add("temperature=${root["temperature"].asStringOrNull() ?: "omitted"}")
         parts.add("max_tokens=${root["max_tokens"].asStringOrNull() ?: "omitted"}")
         parts.add("reasoning_effort=${root["reasoning_effort"].asStringOrNull() ?: "omitted"}")
+        parts.add("effort=${meta.effort}")
+        parts.add("send_thinking=${meta.sendThinking}")
         parts.add("tools=${if (root["tools"] is JsonArray) "yes" else "omitted"}")
         parts.add("tool_choice=${root["tool_choice"].asStringOrNull() ?: "omitted"}")
         parts.add("parallel_tool_calls=${root["parallel_tool_calls"].asStringOrNull() ?: "omitted"}")
