@@ -13,8 +13,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MessageEntity::class,
         ProviderEntity::class,
         ModelEntity::class,
+        LocalModelEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -22,6 +23,7 @@ abstract class KnoxDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun providerDao(): ProviderDao
     abstract fun modelDao(): ModelDao
+    abstract fun localModelDao(): LocalModelDao
 
     companion object {
         /** Adds the isCustom flag to models without touching existing rows. */
@@ -67,10 +69,43 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS local_models (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        displayName TEXT NOT NULL,
+                        fileName TEXT NOT NULL,
+                        sizeBytes INTEGER NOT NULL,
+                        sourceType TEXT NOT NULL,
+                        sourceUrl TEXT,
+                        architecture TEXT NOT NULL DEFAULT '',
+                        quantization TEXT NOT NULL DEFAULT 'GGUF',
+                        sizeLabel TEXT NOT NULL DEFAULT '',
+                        trainCtx INTEGER NOT NULL DEFAULT 0,
+                        nCtx INTEGER NOT NULL DEFAULT 4096,
+                        hasChatTemplate INTEGER NOT NULL DEFAULT 0,
+                        isInstruct INTEGER NOT NULL DEFAULT 1,
+                        status TEXT NOT NULL DEFAULT 'importing',
+                        addedAt INTEGER NOT NULL,
+                        generalName TEXT NOT NULL DEFAULT '',
+                        blockCount INTEGER NOT NULL DEFAULT 0,
+                        embeddingLength INTEGER NOT NULL DEFAULT 0,
+                        headCount INTEGER NOT NULL DEFAULT 0,
+                        headCountKv INTEGER NOT NULL DEFAULT 0,
+                        chatTemplate TEXT NOT NULL DEFAULT '',
+                        etag TEXT,
+                        errorMessage TEXT
+                    )""".trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_local_models_addedAt ON local_models(addedAt)")
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
             "knox.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
     }
 }

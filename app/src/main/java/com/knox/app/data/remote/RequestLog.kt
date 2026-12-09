@@ -39,6 +39,10 @@ object RequestLog {
     data class RequestMeta(
         val effort: String = "default",
         val sendThinking: String = "auto",
+        val local: Boolean = false,
+        val localEngine: String? = null,
+        val toolsNote: String? = null,
+        val toolsEnabled: Boolean? = null,
     )
 
     private class Round(val number: Int) {
@@ -48,6 +52,9 @@ object RequestLog {
         var params: String = ""
         var effort: String = "default"
         var sendThinking: String = "auto"
+        var localEngine: String? = null
+        var toolsNote: String? = null
+        var toolsEnabled: Boolean? = null
         val addedMessages = StringBuilder()
         var httpStatus: Int? = null
         var attempts = 0
@@ -111,6 +118,9 @@ object RequestLog {
         round.url = url.substringBefore('?')
         round.effort = meta.effort
         round.sendThinking = meta.sendThinking
+        round.localEngine = meta.localEngine ?: round.localEngine
+        round.toolsNote = meta.toolsNote ?: round.toolsNote
+        round.toolsEnabled = meta.toolsEnabled ?: round.toolsEnabled
         val root = runCatching { KnoxJson.parseToJsonElement(requestJson) as? JsonObject }.getOrNull()
         round.model = root?.get("model").asStringOrNull()
         round.params = describeParams(root, meta)
@@ -206,6 +216,15 @@ object RequestLog {
                     "reasoning_content=${yesNo(rounds.any { it.retryThinking })}, " +
                     "stream_options=${yesNo(rounds.any { it.retryStreamOptions })}",
             )
+            val toolsNote = rounds.mapNotNull { round ->
+                round.toolsEnabled?.let { enabled ->
+                    (if (enabled) "enabled" else "disabled") +
+                        round.toolsNote?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                }
+            }.distinct().joinToString("; ")
+            if (toolsNote.isNotBlank()) builder.appendLine("Tools: $toolsNote")
+            val localEngine = rounds.mapNotNull { it.localEngine }.distinct().joinToString(", ")
+            if (localEngine.isNotBlank()) builder.appendLine("Local engine: llama.cpp $localEngine")
             val usage = rounds.lastOrNull { it.usage != null }?.usage
             builder.appendLine(
                 "Usage: prompt=${usage?.promptTokens ?: "(none)"}, " +
@@ -231,6 +250,15 @@ object RequestLog {
                 builder.appendLine("Attempts: ${round.attempts}")
                 builder.appendLine("Params: ${round.params}")
                 builder.appendLine("Reasoning: effort=${round.effort}, send_thinking=${round.sendThinking}")
+                if (round.localEngine != null) builder.appendLine("Local engine: llama.cpp ${round.localEngine}")
+                if (round.toolsNote != null || round.toolsEnabled != null) {
+                    val status = round.toolsEnabled?.let { if (it) "enabled" else "disabled" }
+                        ?: if (round.params.contains("tools=enabled")) "enabled" else "disabled"
+                    builder.appendLine(
+                        "Tools: $status" +
+                            round.toolsNote?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty(),
+                    )
+                }
                 builder.appendLine("Messages added since previous round:")
                 if (round.addedMessages.isEmpty()) {
                     builder.appendLine("  (none)")
@@ -292,7 +320,11 @@ object RequestLog {
         parts.add("reasoning_effort=${root["reasoning_effort"].asStringOrNull() ?: "omitted"}")
         parts.add("effort=${meta.effort}")
         parts.add("send_thinking=${meta.sendThinking}")
-        parts.add("tools=${if (root["tools"] is JsonArray) "yes" else "omitted"}")
+        val toolsEnabled = meta.toolsEnabled ?: (root["tools"] is JsonArray)
+        parts.add(
+            "tools=" + (if (toolsEnabled) "enabled" else "disabled") +
+                (meta.toolsNote?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""),
+        )
         parts.add("tool_choice=${root["tool_choice"].asStringOrNull() ?: "omitted"}")
         parts.add("parallel_tool_calls=${root["parallel_tool_calls"].asStringOrNull() ?: "omitted"}")
         parts.add("stream_options=${if (root["stream_options"] is JsonObject) "yes" else "omitted"}")

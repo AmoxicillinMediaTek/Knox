@@ -87,11 +87,23 @@ enum class ThinkingMode {
     }
 }
 
+enum class ToolsMode {
+    AUTO, ON, OFF;
+    companion object {
+        fun from(raw: String?): ToolsMode = when (raw?.lowercase()) {
+            "on" -> ON
+            "off" -> OFF
+            else -> AUTO
+        }
+    }
+}
+
 data class ModelSetting(
     val effort: ModelEffort = ModelEffort.DEFAULT,
     val sendThinking: ThinkingMode = ThinkingMode.AUTO,
     /** Manual context-window size, overriding the provider's value. */
     val contextOverride: Int? = null,
+    val tools: ToolsMode = ToolsMode.AUTO,
 )
 
 data class AppSettings(
@@ -107,11 +119,18 @@ data class AppSettings(
     val alpineProotConfig: String = "NORMAL",
     /** Per-model options keyed `providerId:modelId`, independent of Room. */
     val modelSettings: Map<String, ModelSetting> = emptyMap(),
+    val thirdPartyEnabled: Boolean = true,
+    val localModelsEnabled: Boolean = true,
+    val llamaThreads: Int = 0,
+    val llamaIdleMinutes: Int = 10,
+    val dotprodFailed: Boolean = false,
 ) {
-    val hasActiveModel: Boolean get() = activeProviderId > 0L && activeModelId.isNotBlank()
+    val hasActiveModel: Boolean get() = (activeProviderId > 0L || activeProviderId == LOCAL_PROVIDER_ID) && activeModelId.isNotBlank()
 
     fun settingFor(providerId: Long, modelId: String): ModelSetting =
         modelSettings["$providerId:$modelId"] ?: ModelSetting()
+
+    companion object { const val LOCAL_PROVIDER_ID = -2L }
 }
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "knox_settings")
@@ -138,6 +157,11 @@ class SettingsRepository(private val context: Context) {
         val selfTestVersion = intPreferencesKey("alpine_selftest_version")
         val selfTestApkVersion = stringPreferencesKey("alpine_selftest_apk_version")
         val selfTestShim = booleanPreferencesKey("alpine_selftest_shim")
+        val thirdPartyEnabled = booleanPreferencesKey("third_party_enabled")
+        val localModelsEnabled = booleanPreferencesKey("local_models_enabled")
+        val llamaThreads = intPreferencesKey("llama_threads")
+        val llamaIdleMinutes = intPreferencesKey("llama_idle_minutes")
+        val dotprodFailed = booleanPreferencesKey("llama_dotprod_failed")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -153,6 +177,11 @@ class SettingsRepository(private val context: Context) {
             activeModelId = prefs[Keys.activeModel] ?: "",
             alpineProotConfig = prefs[Keys.alpineProotConfig] ?: "NORMAL",
             modelSettings = parseModelSettings(prefs[Keys.modelSettings]),
+            thirdPartyEnabled = prefs[Keys.thirdPartyEnabled] ?: true,
+            localModelsEnabled = prefs[Keys.localModelsEnabled] ?: true,
+            llamaThreads = prefs[Keys.llamaThreads] ?: 0,
+            llamaIdleMinutes = prefs[Keys.llamaIdleMinutes] ?: 10,
+            dotprodFailed = prefs[Keys.dotprodFailed] ?: false,
         )
     }
 
@@ -185,6 +214,26 @@ class SettingsRepository(private val context: Context) {
             it[Keys.activeProvider] = providerId
             it[Keys.activeModel] = modelId
         }
+
+    suspend fun setThirdPartyEnabled(enabled: Boolean) = context.settingsDataStore.edit { prefs ->
+        prefs[Keys.thirdPartyEnabled] = enabled
+        if (!enabled && prefs[Keys.activeProvider] != AppSettings.LOCAL_PROVIDER_ID) {
+            prefs[Keys.activeProvider] = -1L
+            prefs[Keys.activeModel] = ""
+        }
+    }
+
+    suspend fun setLocalModelsEnabled(enabled: Boolean) = context.settingsDataStore.edit { prefs ->
+        prefs[Keys.localModelsEnabled] = enabled
+        if (!enabled && prefs[Keys.activeProvider] == AppSettings.LOCAL_PROVIDER_ID) {
+            prefs[Keys.activeProvider] = -1L
+            prefs[Keys.activeModel] = ""
+        }
+    }
+
+    suspend fun setLlamaThreads(value: Int) = context.settingsDataStore.edit { it[Keys.llamaThreads] = value.coerceAtLeast(0) }
+    suspend fun setLlamaIdleMinutes(value: Int) = context.settingsDataStore.edit { it[Keys.llamaIdleMinutes] = value.coerceAtLeast(0) }
+    suspend fun setDotprodFailed(value: Boolean) = context.settingsDataStore.edit { it[Keys.dotprodFailed] = value }
 
     suspend fun getAlpineProotConfig(): String =
         context.settingsDataStore.data.first()[Keys.alpineProotConfig] ?: "NORMAL"
@@ -237,6 +286,8 @@ class SettingsRepository(private val context: Context) {
     suspend fun setModelContextOverride(key: String, tokens: Int?) =
         updateModelSetting(key) { it.copy(contextOverride = tokens?.takeIf { value -> value > 0 }) }
 
+    suspend fun setModelTools(key: String, value: ToolsMode) = updateModelSetting(key) { it.copy(tools = value) }
+
     private suspend fun updateModelSetting(
         key: String,
         transform: (ModelSetting) -> ModelSetting,
@@ -284,6 +335,7 @@ class SettingsRepository(private val context: Context) {
                 effort = ModelEffort.from(obj["effort"].stringValue()),
                 sendThinking = ThinkingMode.from(obj["sendThinking"].stringValue()),
                 contextOverride = obj["contextOverride"].intValue(),
+                tools = ToolsMode.from(obj["tools"].stringValue()),
             )
         }.toMap()
     }
@@ -294,6 +346,7 @@ class SettingsRepository(private val context: Context) {
                 put("effort", setting.effort.name.lowercase())
                 put("sendThinking", setting.sendThinking.name.lowercase())
                 setting.contextOverride?.let { put("contextOverride", it) }
+                put("tools", setting.tools.name.lowercase())
             }
         }
     }.toString()

@@ -10,11 +10,19 @@ import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.db.LocalModelEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
+import com.knox.app.data.local.EngineState
+import com.knox.app.data.local.LlamaServerManager
+import com.knox.app.data.local.LocalModelRepository
+import com.knox.app.data.local.MemoryWarning
+import com.knox.app.data.local.ToolsPolicy
 import com.knox.app.data.prefs.AppSettings
+import com.knox.app.data.prefs.ModelSetting
+import com.knox.app.data.prefs.ToolsMode
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
@@ -66,6 +74,7 @@ data class StreamingState(
     val startedAt: Long = 0L,
     val answerStarted: Boolean = false,
     val thinkingMs: Long? = null,
+    val loadingModel: String? = null,
 )
 
 /** Live summary text while a compaction is streaming. */
@@ -83,6 +92,8 @@ class ChatViewModel(
     private val appScope: kotlinx.coroutines.CoroutineScope,
     private val webSearchClient: WebSearchClient,
     private val webFetchClient: WebFetchClient,
+    private val localModelRepository: LocalModelRepository,
+    private val llama: LlamaServerManager,
 ) : ViewModel() {
 
     val chats: StateFlow<List<ChatEntity>> = chatRepository.observeChats()
@@ -96,6 +107,32 @@ class ChatViewModel(
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
+
+    val localModels: StateFlow<List<LocalModelEntity>> = localModelRepository.observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    init {
+        // A source that is turned off must not stay active.
+        viewModelScope.launch {
+            combine(
+                settingsRepository.settings,
+                providers,
+                localModels,
+            ) { current, providerList, localList ->
+                Triple(current, providerList, localList)
+            }.collect { (current, providerList, localList) ->
+                if (current.activeModelId.isBlank()) return@collect
+                val belongsToThirdParty = current.activeProviderId > 0L
+                val belongsToLocal = current.activeProviderId == AppSettings.LOCAL_PROVIDER_ID &&
+                    localList.any { it.id == current.activeModelId }
+                if ((!current.thirdPartyEnabled && belongsToThirdParty) ||
+                    (!current.localModelsEnabled && belongsToLocal)
+                ) {
+                    settingsRepository.setActiveModel(-1L, "")
+                }
+            }
+        }
+    }
 
     private val _activeChatId = MutableStateFlow<Long?>(null)
     val activeChatId: StateFlow<Long?> = _activeChatId.asStateFlow()
@@ -119,32 +156,46 @@ class ChatViewModel(
     private val _activeCompactionId = MutableStateFlow<Long?>(null)
     val activeCompactionId: StateFlow<Long?> = _activeCompactionId.asStateFlow()
 
+    private val _memoryWarning = MutableStateFlow<MemoryWarning?>(null)
+    val memoryWarning: StateFlow<MemoryWarning?> = _memoryWarning.asStateFlow()
+    private var pendingSend: Pair<String, List<StoredAttachment>>? = null
+
     /** Current context-window use, computed off the main thread. */
-    val contextUsage: StateFlow<ContextUsage?> = combine(messages, settings, enabledModels) { list, current, modelList ->
-        Triple(list, current, modelList)
-    }.mapLatest { (list, current, modelList) ->
+    val contextUsage: StateFlow<ContextUsage?> = combine(
+        messages,
+        settings,
+        enabledModels,
+        localModels,
+    ) { list, current, modelList, localList ->
+        ContextInputs(list, current, modelList, localList)
+    }.mapLatest { inputs ->
+        val (list, current, modelList, localList) = inputs
         if (list.isEmpty() || !current.hasActiveModel) return@mapLatest null
         // Throttle recomputation to about every 300 ms.
         delay(300)
-        val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
-            ?: return@mapLatest null
+        val activeLocal = localList.firstOrNull {
+            current.activeProviderId == AppSettings.LOCAL_PROVIDER_ID && it.id == current.activeModelId
+        }
+        val provider = if (activeLocal != null) {
+            localProvider(activeLocal)
+        } else {
+            providers.value.firstOrNull { it.id == current.activeProviderId } ?: return@mapLatest null
+        }
         val model = modelList.firstOrNull {
             it.providerId == provider.id && it.modelId == current.activeModelId
         }
         val setting = current.settingFor(provider.id, current.activeModelId)
-        val params = ChatRequestParams(
-            provider = provider,
-            modelId = current.activeModelId,
-            systemPrompt = current.systemPrompt,
-            temperature = current.temperature,
-            maxTokens = current.maxTokens,
-            effort = setting.effort,
-            sendThinking = setting.sendThinking,
-        )
+        val params = buildParams(provider, model, activeLocal, setting, enableTools = true) ?: return@mapLatest null
         withContext(Dispatchers.Default) {
             val body = runCatching { chatRepository.buildDryRunBody(list, params) }.getOrNull()
                 ?: return@withContext null
-            buildContextUsage(list, body, model, setting.contextOverride)
+            buildContextUsage(
+                list,
+                body,
+                model,
+                setting.contextOverride,
+                activeLocal?.nCtx?.toLong(),
+            )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
@@ -154,6 +205,13 @@ class ChatViewModel(
     val searchResults: StateFlow<List<ChatEntity>> = _searchQuery
         .flatMapLatest { query -> chatRepository.observeChatsFiltered(query.trim()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private data class ContextInputs(
+        val messages: List<MessageEntity>,
+        val settings: AppSettings,
+        val models: List<ModelEntity>,
+        val localModels: List<LocalModelEntity>,
+    )
 
     private var streamJob: Job? = null
     private var compactionJob: Job? = null
@@ -186,7 +244,28 @@ class ChatViewModel(
             }
             return
         }
+        val local = activeLocalModel()
+        if (local != null) {
+            val warning = llama.memoryWarning(local)
+            if (warning != null && !llama.isRunningModel(local.id)) {
+                pendingSend = trimmed to attachments
+                _memoryWarning.value = warning
+                return
+            }
+        }
         startConversation(trimmed, attachments, editFromIndex = null)
+    }
+
+    fun loadAnyway() {
+        val pending = pendingSend ?: return
+        pendingSend = null
+        _memoryWarning.value = null
+        startConversation(pending.first, pending.second, editFromIndex = null)
+    }
+
+    fun dismissMemoryWarning() {
+        pendingSend = null
+        _memoryWarning.value = null
     }
 
     fun editAndRegenerate(message: MessageEntity, newText: String) {
@@ -264,22 +343,27 @@ class ChatViewModel(
 
     private suspend fun runAssistant(chatId: Long) {
         val current = settings.value
-        val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
+        val local = activeLocalModel()
+        val provider = if (local != null) {
+            localProvider(local)
+        } else {
+            providers.value.firstOrNull { it.id == current.activeProviderId }
+        }
         if (provider == null || current.activeModelId.isBlank()) {
             chatRepository.addErrorMessage(chatId, TurnFailure("unknown", "Select a model before sending.", ""))
             _streaming.value = StreamingState()
             return
         }
+        val model = enabledModels.value.firstOrNull {
+            it.providerId == provider.id && it.modelId == current.activeModelId
+        }
         val modelSetting = current.settingFor(provider.id, current.activeModelId)
-        val params = ChatRequestParams(
-            provider = provider,
-            modelId = current.activeModelId,
-            systemPrompt = current.systemPrompt,
-            temperature = current.temperature,
-            maxTokens = current.maxTokens,
-            effort = modelSetting.effort,
-            sendThinking = modelSetting.sendThinking,
-        )
+        val params = buildParams(provider, model, local, modelSetting, enableTools = true)
+            ?: run {
+                chatRepository.addErrorMessage(chatId, TurnFailure("unknown", "Select a model before sending.", ""))
+                _streaming.value = StreamingState()
+                return
+            }
         val workspace = chatRepository.workspaceFor(chatId)
         if (workspace == null) {
             chatRepository.addErrorMessage(
@@ -343,6 +427,11 @@ class ChatViewModel(
                 if (round.toolCalls.isEmpty()) {
                     if (round.finishReason == "length") {
                         chatRepository.setMessageError(messageId, TurnFailure("max_tokens", "", ""))
+                    } else if (rounds == 1 && !params.toolsDisabledReason.isNullOrBlank()) {
+                        chatRepository.setMessageError(
+                            messageId,
+                            TurnFailure("tools_disabled", "", ""),
+                        )
                     }
                     completed = true
                     break
@@ -394,7 +483,13 @@ class ChatViewModel(
     ): RoundData {
         val startedAt = System.currentTimeMillis()
         RequestLog.beginRound(roundNumber)
-        _streaming.value = StreamingState(active = true, startedAt = startedAt)
+        _streaming.value = StreamingState(
+            active = true,
+            startedAt = startedAt,
+            loadingModel = params.localModel
+                ?.takeIf { !llama.isRunningModel(it.id) }
+                ?.displayName,
+        )
         val parser = ThinkingParser()
         val accumulator = ToolCallAccumulator()
         var answerStarted = false
@@ -704,23 +799,77 @@ class ChatViewModel(
 
     fun setModelEffort(effort: com.knox.app.data.prefs.ModelEffort) {
         val current = settings.value
-        if (current.activeProviderId <= 0L || current.activeModelId.isBlank()) return
+        if (!current.hasActiveModel) return
         val key = "${current.activeProviderId}:${current.activeModelId}"
         viewModelScope.launch { settingsRepository.setModelEffort(key, effort) }
     }
 
     fun setModelSendThinking(mode: com.knox.app.data.prefs.ThinkingMode) {
         val current = settings.value
-        if (current.activeProviderId <= 0L || current.activeModelId.isBlank()) return
+        if (!current.hasActiveModel) return
         val key = "${current.activeProviderId}:${current.activeModelId}"
         viewModelScope.launch { settingsRepository.setModelSendThinking(key, mode) }
     }
 
+    fun setModelTools(mode: ToolsMode) {
+        val current = settings.value
+        if (!current.hasActiveModel) return
+        val key = "${current.activeProviderId}:${current.activeModelId}"
+        viewModelScope.launch { settingsRepository.setModelTools(key, mode) }
+    }
+
     fun setModelContextOverride(tokens: Int?) {
         val current = settings.value
-        if (current.activeProviderId <= 0L || current.activeModelId.isBlank()) return
+        if (!current.hasActiveModel) return
+        val local = activeLocalModel()
+        if (local != null) {
+            if (tokens != null) {
+                viewModelScope.launch { localModelRepository.setContext(local, tokens) }
+            }
+            return
+        }
         val key = "${current.activeProviderId}:${current.activeModelId}"
         viewModelScope.launch { settingsRepository.setModelContextOverride(key, tokens) }
+    }
+
+    private fun activeLocalModel(): LocalModelEntity? {
+        val current = settings.value
+        if (!current.localModelsEnabled) return null
+        if (current.activeProviderId != AppSettings.LOCAL_PROVIDER_ID) return null
+        return localModels.value.firstOrNull { it.id == current.activeModelId }
+    }
+
+    private fun localProvider(local: LocalModelEntity): ProviderEntity = ProviderEntity(
+        id = AppSettings.LOCAL_PROVIDER_ID,
+        name = "Local models",
+        baseUrl = "http://127.0.0.1",
+        createdAt = 0L,
+    )
+
+    private fun buildParams(
+        provider: ProviderEntity,
+        model: ModelEntity?,
+        local: LocalModelEntity?,
+        setting: ModelSetting,
+        enableTools: Boolean,
+    ): ChatRequestParams? {
+        if (provider.id == AppSettings.LOCAL_PROVIDER_ID && local == null) return null
+        val templateCaps = (llama.state.value as? EngineState.Running)?.supportsTools
+        val decision = ToolsPolicy.resolve(model, local, setting, templateCaps)
+        val toolsAllowed = enableTools && decision.enabled
+        return ChatRequestParams(
+            provider = provider,
+            modelId = if (local != null) local.id else settings.value.activeModelId,
+            systemPrompt = settings.value.systemPrompt,
+            temperature = settings.value.temperature,
+            maxTokens = settings.value.maxTokens,
+            effort = setting.effort,
+            sendThinking = setting.sendThinking,
+            enableTools = toolsAllowed,
+            localModel = local,
+            toolsNote = decision.reason,
+            toolsDisabledReason = if (enableTools && !decision.enabled) decision.reason else null,
+        )
     }
 
     // ---------------------------------------------------------- regenerate
@@ -770,23 +919,24 @@ class ChatViewModel(
         val chatId = _activeChatId.value?.takeIf { it > 0L } ?: return
         if (starting || streamJob?.isActive == true || compactionJob?.isActive == true) return
         val current = settings.value
-        val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
+        val local = activeLocalModel()
+        val provider = if (local != null) {
+            localProvider(local)
+        } else {
+            providers.value.firstOrNull { it.id == current.activeProviderId }
+        }
         if (provider == null || current.activeModelId.isBlank()) return
+        val model = enabledModels.value.firstOrNull {
+            it.providerId == provider.id && it.modelId == current.activeModelId
+        }
         val modelSetting = current.settingFor(provider.id, current.activeModelId)
-        val params = ChatRequestParams(
-            provider = provider,
-            modelId = current.activeModelId,
-            systemPrompt = current.systemPrompt,
-            temperature = current.temperature,
-            maxTokens = current.maxTokens,
-            effort = modelSetting.effort,
-            sendThinking = modelSetting.sendThinking,
-            enableTools = false,
-        )
-        val contextLimit = modelSetting.contextOverride?.takeIf { it > 0 }?.toLong()
-            ?: enabledModels.value.firstOrNull {
-                it.providerId == provider.id && it.modelId == current.activeModelId
-            }?.contextLength?.takeIf { it > 0L }
+        val params = buildParams(provider, model, local, modelSetting, enableTools = false) ?: return
+        val contextLimit = if (local != null) {
+            local.nCtx.toLong()
+        } else {
+            modelSetting.contextOverride?.takeIf { it > 0 }?.toLong()
+                ?: model?.contextLength?.takeIf { it > 0L }
+        }
 
         starting = true
         _streaming.value = StreamingState(active = true)
@@ -927,10 +1077,13 @@ class ChatViewModel(
         bodyJson: String,
         model: ModelEntity?,
         override: Int?,
+        localContext: Long? = null,
     ): ContextUsage {
-        val limit = override?.takeIf { it > 0 }?.toLong()
+        val limit = localContext?.takeIf { it > 0L }
+            ?: override?.takeIf { it > 0 }?.toLong()
             ?: model?.contextLength?.takeIf { it > 0L }
         val source = when {
+            localContext != null && localContext > 0L -> "model"
             override != null && override > 0 -> "manual"
             model?.contextLength?.let { it > 0L } == true -> "provider"
             else -> "unknown"

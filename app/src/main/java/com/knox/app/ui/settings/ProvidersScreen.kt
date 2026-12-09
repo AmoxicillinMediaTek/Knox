@@ -1,9 +1,7 @@
 package com.knox.app.ui.settings
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,55 +15,44 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
-import com.knox.app.ui.components.CardContainer
 import com.knox.app.ui.components.KText
-import com.knox.app.ui.components.KnoxButton
-import com.knox.app.ui.components.KnoxConfirmDialog
-import com.knox.app.ui.components.KnoxIconButton
-import com.knox.app.ui.components.KnoxInputField
+import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxSwitch
 import com.knox.app.ui.theme.KnoxTheme
-import com.knox.app.util.toast
-import com.knox.app.vm.EditorModel
-import com.knox.app.vm.ProviderEditorState
 import com.knox.app.vm.ProvidersViewModel
 
 @Composable
-fun ProvidersScreen(container: AppContainer, onBack: () -> Unit) {
+fun ProvidersScreen(
+    container: AppContainer,
+    onBack: () -> Unit,
+    onOpenThirdParty: () -> Unit,
+    onOpenLocal: () -> Unit,
+) {
     val colors = KnoxTheme.colors
-    val context = LocalContext.current
     val viewModel: ProvidersViewModel = viewModel(factory = container.providersViewModelFactory)
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val localModels by viewModel.localModels.collectAsStateWithLifecycle()
     val providers by viewModel.providers.collectAsStateWithLifecycle()
-    val editor by viewModel.editor.collectAsStateWithLifecycle()
+    val supported = viewModel.localSupported
 
-    LaunchedEffect(Unit) {
-        viewModel.events.collect { context.toast(it) }
-    }
-
-    BackHandler(enabled = editor != null) { viewModel.closeEditor() }
+    val localReady = localModels.count { it.status == "ready" }
 
     Box(
         Modifier
@@ -78,217 +65,133 @@ fun ProvidersScreen(container: AppContainer, onBack: () -> Unit) {
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
             SettingsTopBar("Providers", onBack)
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (providers.isEmpty()) {
-                    KText(
-                        "No providers yet. Add one to choose a model and start chatting.",
-                        color = colors.textSecondary,
-                        style = KnoxTheme.typography.secondary,
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(colors.settingsCard),
+                ) {
+                    ProviderSourceRow(
+                        title = "Third-party providers",
+                        subtitle = if (providers.isEmpty()) {
+                            "No providers"
+                        } else {
+                            "${providers.size} " + if (providers.size == 1) "provider" else "providers"
+                        },
+                        icon = {
+                            KnoxIcon(
+                                Icons.Outlined.CloudQueue,
+                                null,
+                                Modifier.size(22.dp),
+                                colors.textPrimary,
+                            )
+                        },
+                        checked = settings.thirdPartyEnabled,
+                        onCheckedChange = viewModel::setThirdPartyEnabled,
+                        enabled = true,
+                        onOpen = onOpenThirdParty,
+                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .padding(start = 18.dp, end = 18.dp)
+                            .background(colors.border),
+                    )
+                    ProviderSourceRow(
+                        title = "Local models",
+                        subtitle = when {
+                            !supported -> "Not supported on this device"
+                            localReady == 0 -> "No models"
+                            localReady == 1 -> "1 model · llama.cpp"
+                            else -> "$localReady models · llama.cpp"
+                        },
+                        icon = {
+                            KnoxIcon(
+                                Icons.Outlined.Memory,
+                                null,
+                                Modifier.size(22.dp),
+                                if (supported) colors.textPrimary else colors.textSecondary,
+                            )
+                        },
+                        checked = settings.localModelsEnabled && supported,
+                        onCheckedChange = viewModel::setLocalModelsEnabled,
+                        enabled = supported,
+                        onOpen = onOpenLocal,
                     )
                 }
-                providers.forEach { provider ->
-                    CardContainer {
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { viewModel.startEditProvider(provider) }
-                                .padding(18.dp),
-                        ) {
-                            KText(provider.name, style = KnoxTheme.typography.row)
-                            Spacer(Modifier.height(6.dp))
-                            KText(
-                                provider.baseUrl,
-                                color = colors.textSecondary,
-                                style = KnoxTheme.typography.secondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-                KnoxButton(
-                    text = "Add provider",
-                    onClick = { viewModel.startNewProvider() },
-                    leading = Icons.Outlined.Add,
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
-        }
-
-        editor?.let { state ->
-            ProviderEditor(
-                state = state,
-                viewModel = viewModel,
-                onClose = { viewModel.closeEditor() },
-            )
         }
     }
 }
 
 @Composable
-private fun ProviderEditor(
-    state: ProviderEditorState,
-    viewModel: ProvidersViewModel,
-    onClose: () -> Unit,
+private fun ProviderSourceRow(
+    title: String,
+    subtitle: String,
+    icon: @Composable () -> Unit,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean,
+    onOpen: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
-    var reveal by remember { mutableStateOf(false) }
-    var modelQuery by remember { mutableStateOf("") }
-    var showDelete by remember { mutableStateOf(false) }
-
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(colors.settingsBackground),
-    ) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing),
-        ) {
-        SettingsTopBar(
-            title = if (state.providerId == null) "Add provider" else "Edit provider",
-            onBack = onClose,
-        )
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            KnoxInputField(
-                value = state.name,
-                onValueChange = viewModel::setName,
-                label = "Provider name",
-                placeholder = "OpenAI",
-                modifier = Modifier.fillMaxWidth(),
-            )
-            KnoxInputField(
-                value = state.baseUrl,
-                onValueChange = viewModel::setBaseUrl,
-                label = "Base URL",
-                placeholder = "https://api.openai.com/v1",
-                modifier = Modifier.fillMaxWidth(),
-            )
-            KnoxInputField(
-                value = state.apiKey,
-                onValueChange = viewModel::setApiKey,
-                label = "API key",
-                placeholder = "sk-...",
-                masked = !reveal,
-                modifier = Modifier.fillMaxWidth(),
-                trailing = {
-                    KnoxIconButton(
-                        imageVector = if (reveal) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                        contentDescription = "Toggle key visibility",
-                        onClick = { reveal = !reveal },
-                        tint = colors.textSecondary,
-                        size = 36.dp,
-                        iconSize = 20.dp,
-                    )
-                },
-            )
-
-            KnoxButton(
-                text = if (state.loading) "Loading..." else "Load models",
-                onClick = { viewModel.loadModels() },
-                enabled = !state.loading,
-                leading = Icons.Outlined.Refresh,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            state.status?.let {
-                KText(it, color = colors.accent, style = KnoxTheme.typography.secondary)
-            }
-            state.error?.let {
-                KText(it, color = colors.danger, style = KnoxTheme.typography.secondary)
-            }
-
-            if (state.models.isNotEmpty()) {
-                KText("Models", style = KnoxTheme.typography.row)
-                KnoxInputField(
-                    value = modelQuery,
-                    onValueChange = { modelQuery = it },
-                    placeholder = "Search models",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                val filtered = state.models.filter { it.modelId.contains(modelQuery.trim(), ignoreCase = true) }
-                CardContainer {
-                    filtered.forEachIndexed { index, model ->
-                        ModelRow(model = model, onToggle = { viewModel.toggleModel(model.modelId) })
-                        if (index != filtered.lastIndex) {
-                            Box(Modifier.height(1.dp).fillMaxWidth().background(colors.border))
-                        }
-                    }
-                }
-            }
-
-            KnoxButton(
-                text = "Save",
-                onClick = { viewModel.save() },
-                enabled = !state.loading,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            if (state.providerId != null) {
-                KnoxButton(
-                    text = "Delete provider",
-                    onClick = { showDelete = true },
-                    filled = false,
-                    danger = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-    }
-
-    if (showDelete) {
-        KnoxConfirmDialog(
-            title = "Delete provider?",
-            message = "This removes the provider and its cached models. Chats are kept.",
-            confirmText = "Delete",
-            onConfirm = { viewModel.delete() },
-            onDismiss = { showDelete = false },
-        )
-    }
-    }
-}
-
-@Composable
-private fun ModelRow(model: EditorModel, onToggle: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+            .height(68.dp)
+            .clickable { onOpen() }
+            .padding(start = 18.dp, end = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        KText(
-            model.modelId,
-            style = KnoxTheme.typography.body,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
+        Box(
+            Modifier.size(28.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            icon()
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            KText(
+                title,
+                color = if (enabled) colors.textPrimary else colors.textSecondary,
+                style = KnoxTheme.typography.body.copy(fontSize = 18.sp, fontWeight = FontWeight.Normal),
+            )
+            Spacer(Modifier.height(2.dp))
+            KText(
+                subtitle,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+            )
+        }
+        KnoxSwitch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
         )
-        if (model.isCustom) {
-            Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(8.dp))
+        Box(
+            Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable { onOpen() },
+            contentAlignment = Alignment.Center,
+        ) {
             Box(
                 Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(KnoxTheme.colors.border)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(colors.border),
+                contentAlignment = Alignment.Center,
             ) {
-                KText("custom", color = KnoxTheme.colors.textSecondary, style = KnoxTheme.typography.small)
+                KnoxIcon(
+                    Icons.Outlined.Settings,
+                    "Open $title",
+                    Modifier.size(22.dp),
+                    if (enabled) colors.textPrimary else colors.textSecondary,
+                )
             }
         }
-        Spacer(Modifier.width(12.dp))
-        KnoxSwitch(checked = model.enabled, onCheckedChange = { onToggle() })
     }
 }

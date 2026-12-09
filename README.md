@@ -158,3 +158,35 @@ libraries so commands can run inside Alpine without root:
   - `proot-android-aarch64.tar.gz`: `9629eb30cdf86e95c6ba681f8ab89c6fdaa9eca093d5577163513c99af5ca281`
   - `proot-android-armv7a.tar.gz`: `3b91c7200adf60c5a61707cf1c7540f3fd16cc97357bb17fea3f4b38819142cb`
   - `proot-android-x86_64.tar.gz`: `f7ecbd4ee1041eefc2d843aa9c080a583fd6c3bb010b3bb7b7522ba05e06bf95`
+
+### llama.cpp
+
+On-device models run on **llama.cpp** (`ggml-org/llama.cpp`, MIT). The
+`llama-server` binary is built from source in GitHub Actions for `arm64-v8a`,
+pinned to tag `v1.1.1`, and shipped as `libllama-server.so` in the APK. A second
+build with ARM dot-product instructions is used when the phone reports them,
+with a fallback to the baseline build. The generated binaries and the version
+asset are git-ignored and produced only by CI.
+
+At runtime Knox starts `llama-server` as a child process on `127.0.0.1` with a
+random per-session API key and talks to it over its OpenAI-compatible API. The
+model file stays in the app's private storage and no prompt or response leaves
+the phone.
+
+## Local models
+
+Settings > Providers > Local models holds GGUF models that run on the device:
+
+- GGUF only, single-file models. Split shards and `mmproj` vision projectors are
+  not supported.
+- `arm64-v8a` only, with the bundled llama.cpp engine.
+- Files are copied into private app storage; nothing is sent to a server.
+- Loading a model needs enough free RAM for the weights plus the KV cache, and
+  the phone needs enough free storage to download or copy the file.
+
+The third-party and local sources can be turned off independently on the
+Providers page. Turning a source off hides its models from the model picker and
+the model settings sheet, and stops the local server.
+
+Models detected as not instruction-tuned get tools turned off automatically;
+this can be overridden per model in Model Settings > Model Options.

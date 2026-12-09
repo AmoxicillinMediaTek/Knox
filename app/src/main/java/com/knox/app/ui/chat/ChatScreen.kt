@@ -95,6 +95,8 @@ fun ChatScreen(
     drawerWidth: Dp,
     onOpenSettings: () -> Unit,
     onOpenProviders: () -> Unit,
+    onOpenThirdPartyProviders: () -> Unit,
+    onOpenLocalModels: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
@@ -107,11 +109,14 @@ fun ChatScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val providers by viewModel.providers.collectAsStateWithLifecycle()
     val models by viewModel.enabledModels.collectAsStateWithLifecycle()
+    val allLocalModels by viewModel.localModels.collectAsStateWithLifecycle()
+    val localModels = if (settings.localModelsEnabled) allLocalModels else emptyList()
     val streaming by viewModel.streaming.collectAsStateWithLifecycle()
     val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
     val workspace by viewModel.workspace.collectAsStateWithLifecycle()
     val compactionStream by viewModel.compactionStream.collectAsStateWithLifecycle()
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
+    val memoryWarning by viewModel.memoryWarning.collectAsStateWithLifecycle()
 
     var input by rememberSaveable { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
@@ -155,8 +160,16 @@ fun ChatScreen(
     }
 
     val activeProvider = providers.firstOrNull { it.id == settings.activeProviderId }
-    val activeModelValid = activeProvider != null && settings.activeModelId.isNotBlank() &&
-        models.any { it.providerId == activeProvider.id && it.modelId == settings.activeModelId }
+    val activeLocal = localModels.firstOrNull {
+        settings.activeProviderId == com.knox.app.data.prefs.AppSettings.LOCAL_PROVIDER_ID &&
+            it.id == settings.activeModelId
+    }
+    val activeModelValid = if (activeLocal != null) {
+        activeLocal.status == "ready" && settings.activeModelId.isNotBlank()
+    } else {
+        activeProvider != null && settings.activeModelId.isNotBlank() &&
+            models.any { it.providerId == activeProvider.id && it.modelId == settings.activeModelId }
+    }
     val modelSetting = settings.settingFor(settings.activeProviderId, settings.activeModelId)
     val sendEnabled = !streaming.active && (input.isNotBlank() || attachments.isNotEmpty()) && activeModelValid
 
@@ -269,7 +282,8 @@ fun ChatScreen(
                         workspace = workspace,
                         compactionStream = compactionStream,
                         showEmpty = messages.isEmpty() && !streaming.active,
-                        noProviders = providers.isEmpty(),
+                        noProviders = (providers.isEmpty() || !settings.thirdPartyEnabled) &&
+                            localModels.none { it.status == "ready" },
                         editingMessageId = editingMessage?.id,
                         onOpenProviders = onOpenProviders,
                         onCopy = copyText,
@@ -287,6 +301,8 @@ fun ChatScreen(
                         onRetryCompaction = viewModel::retryCompaction,
                         onOpenFile = { filePreviewPath = it },
                         onDownloadAlpine = { container.alpineManager.install() },
+                        onOpenThirdPartyProviders = onOpenThirdPartyProviders,
+                        onOpenLocalModels = onOpenLocalModels,
                     )
                 }
                 Composer(
@@ -389,19 +405,27 @@ fun ChatScreen(
         if (showModelSettings) {
             ModelSettingsSheet(
                 models = models,
+                localModels = localModels,
                 providers = providers,
+                thirdPartyEnabled = settings.thirdPartyEnabled,
                 activeProviderId = settings.activeProviderId,
                 activeModelId = settings.activeModelId,
                 effort = modelSetting.effort,
                 thinking = modelSetting.sendThinking,
+                tools = modelSetting.tools,
                 contextUsage = contextUsage,
-                contextOverride = modelSetting.contextOverride,
+                contextOverride = if (activeLocal != null) activeLocal.nCtx else modelSetting.contextOverride,
                 compactHint = compactHint,
                 onSelectModel = { providerId, modelId -> viewModel.selectModel(providerId, modelId) },
+                onSelectLocal = { model -> viewModel.selectModel(
+                    com.knox.app.data.prefs.AppSettings.LOCAL_PROVIDER_ID,
+                    model.id,
+                ) },
                 onRemoveCustom = { modelDatabaseId -> viewModel.removeCustomModel(modelDatabaseId) },
                 onUseModelId = { providerId, modelId -> viewModel.useCustomModel(providerId, modelId) },
                 onEffortChange = viewModel::setModelEffort,
                 onThinkingChange = viewModel::setModelSendThinking,
+                onToolsChange = viewModel::setModelTools,
                 onContextOverride = viewModel::setModelContextOverride,
                 onCompact = { focus ->
                     showModelSettings = false
@@ -412,6 +436,17 @@ fun ChatScreen(
                     }
                 },
                 onDismiss = { showModelSettings = false },
+            )
+        }
+
+        memoryWarning?.let { warning ->
+            KnoxConfirmDialog(
+                title = "This model may not fit in memory",
+                message = "It needs about ${formatMemory(warning.neededBytes)} and about " +
+                    "${formatMemory(warning.availableBytes)} is free. Load anyway?",
+                confirmText = "Load anyway",
+                onConfirm = { viewModel.loadAnyway() },
+                onDismiss = { viewModel.dismissMemoryWarning() },
             )
         }
 
@@ -521,6 +556,7 @@ private fun MessageList(
     noProviders: Boolean,
     editingMessageId: Long?,
     onOpenProviders: () -> Unit,
+    onOpenThirdPartyProviders: () -> Unit,
     onCopy: (String) -> Unit,
     onSelect: (String) -> Unit,
     onShare: (String) -> Unit,
@@ -531,6 +567,7 @@ private fun MessageList(
     onRetryCompaction: (MessageEntity) -> Unit,
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
+    onOpenLocalModels: () -> Unit,
 ) {
     val atBottom by remember {
         derivedStateOf {
@@ -614,7 +651,8 @@ private fun MessageList(
                         onCopyCode = onCopy,
                         onOpenFile = onOpenFile,
                         onDownloadAlpine = onDownloadAlpine,
-                        onOpenProviders = onOpenProviders,
+                        onOpenThirdPartyProviders = onOpenThirdPartyProviders,
+                        onOpenLocalModels = onOpenLocalModels,
                     )
                 }
 
@@ -628,7 +666,12 @@ private fun MessageList(
                 )
             }
         }
-        if (streamingActive && (streaming.content.isNotBlank() || streaming.reasoning.isNotBlank())) {
+        if (streamingActive && (
+                streaming.content.isNotBlank() ||
+                    streaming.reasoning.isNotBlank() ||
+                    streaming.loadingModel != null
+                )
+        ) {
             item(key = "streaming") {
                 StreamingMessageRow(
                     state = streaming,
@@ -651,7 +694,7 @@ private fun EmptyState(noProviders: Boolean, onAddProvider: () -> Unit) {
         KText("Hi. How can I help?", style = KnoxTheme.typography.greeting)
         if (noProviders) {
             Spacer(Modifier.height(24.dp))
-            KnoxButton("Add a provider", onClick = onAddProvider, leading = Icons.Outlined.Add)
+            KnoxButton("Set up a model", onClick = onAddProvider, leading = Icons.Outlined.Add)
         }
     }
 }
@@ -706,4 +749,10 @@ private fun RenameChatDialog(
             )
         }
     }
+}
+
+private fun formatMemory(bytes: Long): String {
+    if (bytes <= 0L) return "0 GB"
+    val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+    return String.format(java.util.Locale.US, "%.1f GB", gb)
 }

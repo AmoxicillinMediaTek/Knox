@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,8 +35,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.knox.app.data.db.LocalModelEntity
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.local.formatBytes
+import com.knox.app.data.prefs.AppSettings
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxDivider
@@ -50,16 +54,25 @@ import com.knox.app.ui.theme.KnoxTheme
 @Composable
 fun ModelPickerContent(
     models: List<ModelEntity>,
+    localModels: List<LocalModelEntity>,
     providers: List<ProviderEntity>,
+    thirdPartyEnabled: Boolean,
     activeProviderId: Long,
     activeModelId: String,
     onSelect: (Long, String) -> Unit,
+    onSelectLocal: (LocalModelEntity) -> Unit,
     onRemoveCustom: (Long) -> Unit,
     onUseModelId: (Long, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = KnoxTheme.colors
     var query by remember { mutableStateOf("") }
+
+    val localReady = localModels.filter { model ->
+        (model.status == "ready" || model.status == "missing") &&
+            matchesQuery(model.displayName, query)
+    }
+    val thirdParty = if (thirdPartyEnabled) models else emptyList()
 
     Column(modifier.fillMaxWidth()) {
         KnoxInputField(
@@ -70,7 +83,7 @@ fun ModelPickerContent(
         )
         Spacer(Modifier.height(6.dp))
 
-        if (models.isEmpty()) {
+        if (localReady.isEmpty() && thirdParty.isEmpty()) {
             Box(
                 Modifier.fillMaxWidth().padding(24.dp),
                 contentAlignment = Alignment.Center,
@@ -88,48 +101,147 @@ fun ModelPickerContent(
                 contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
             ) {
                 var firstGroup = true
-                providers.forEach { provider ->
-                    val providerModels = models.filter {
-                        it.providerId == provider.id && it.modelId.contains(query.trim(), ignoreCase = true)
+                if (localReady.isNotEmpty()) {
+                    firstGroup = false
+                    item(key = "header_local") {
+                        KText(
+                            "On device (llama.cpp)",
+                            color = colors.textSecondary,
+                            style = KnoxTheme.typography.small,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
                     }
-                    if (providerModels.isNotEmpty()) {
-                        if (!firstGroup) {
-                            item(key = "divider_${provider.id}") {
-                                KnoxDivider(modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp))
+                    items(localReady, key = { "local_${it.id}" }) { model ->
+                        LocalModelRow(
+                            model = model,
+                            selected = activeProviderId == AppSettings.LOCAL_PROVIDER_ID &&
+                                model.id == activeModelId,
+                            onSelect = { onSelectLocal(model) },
+                        )
+                    }
+                }
+                if (thirdPartyEnabled) {
+                    providers.forEach { provider ->
+                        val providerModels = models.filter {
+                            it.providerId == provider.id &&
+                                it.modelId.contains(query.trim(), ignoreCase = true)
+                        }
+                        if (providerModels.isNotEmpty()) {
+                            if (!firstGroup) {
+                                item(key = "divider_${provider.id}") {
+                                    KnoxDivider(
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 8.dp),
+                                    )
+                                }
                             }
-                        }
-                        firstGroup = false
-                        item(key = "header_${provider.id}") {
-                            KText(
-                                provider.name,
-                                color = colors.textSecondary,
-                                style = KnoxTheme.typography.small,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            )
-                        }
-                        items(providerModels, key = { "model_${it.id}" }) { model ->
-                            ModelRow(
-                                model = model,
-                                selected = provider.id == activeProviderId && model.modelId == activeModelId,
-                                onSelect = { onSelect(provider.id, model.modelId) },
-                                onRemoveCustom = { onRemoveCustom(model.id) },
-                            )
+                            firstGroup = false
+                            item(key = "header_${provider.id}") {
+                                KText(
+                                    provider.name,
+                                    color = colors.textSecondary,
+                                    style = KnoxTheme.typography.small,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                )
+                            }
+                            items(providerModels, key = { "model_${it.id}" }) { model ->
+                                ModelRow(
+                                    model = model,
+                                    selected = provider.id == activeProviderId &&
+                                        model.modelId == activeModelId,
+                                    onSelect = { onSelect(provider.id, model.modelId) },
+                                    onRemoveCustom = { onRemoveCustom(model.id) },
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        KnoxDivider(modifier = Modifier.padding(top = 4.dp))
-        UseModelIdBlock(
-            providers = providers,
-            defaultProviderId = if (activeProviderId > 0L) {
-                activeProviderId
-            } else {
-                providers.firstOrNull()?.id ?: -1L
-            },
-            onUse = onUseModelId,
-        )
+        if (thirdPartyEnabled) {
+            KnoxDivider(modifier = Modifier.padding(top = 4.dp))
+            UseModelIdBlock(
+                providers = providers,
+                defaultProviderId = if (activeProviderId > 0L) {
+                    activeProviderId
+                } else {
+                    providers.firstOrNull()?.id ?: -1L
+                },
+                onUse = onUseModelId,
+            )
+        }
+    }
+}
+
+private fun matchesQuery(name: String, query: String): Boolean {
+    val needle = query.trim()
+    return needle.isEmpty() || name.contains(needle, ignoreCase = true)
+}
+
+@Composable
+private fun LocalModelRow(
+    model: LocalModelEntity,
+    selected: Boolean,
+    onSelect: () -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    val missing = model.status == "missing"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = !missing) { onSelect() }
+            .padding(start = 10.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            KText(
+                model.displayName,
+                color = if (missing) colors.textSecondary else colors.textPrimary,
+                style = KnoxTheme.typography.body,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                PickerChip(model.quantization.ifBlank { "GGUF" })
+                Spacer(Modifier.width(6.dp))
+                KText(
+                    formatBytes(model.sizeBytes),
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.small,
+                )
+                if (!model.isInstruct) {
+                    Spacer(Modifier.width(6.dp))
+                    PickerChip("Base")
+                }
+            }
+        }
+        if (missing) {
+            Spacer(Modifier.width(6.dp))
+            KText(
+                "File missing",
+                color = colors.textSecondary.copy(alpha = 0.6f),
+                style = KnoxTheme.typography.small,
+            )
+        }
+        if (selected) {
+            Spacer(Modifier.width(8.dp))
+            KnoxIcon(Icons.Outlined.Check, null, Modifier.size(20.dp), colors.accent)
+        }
+    }
+}
+
+@Composable
+private fun PickerChip(text: String) {
+    val colors = KnoxTheme.colors
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(colors.accent.copy(alpha = 0.16f))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        KText(text, color = colors.accent, style = KnoxTheme.typography.small)
     }
 }
 
@@ -228,7 +340,7 @@ private fun UseModelIdBlock(
         } else {
             Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 providers.forEach { provider ->
                     val selected = provider.id == selectedProviderId

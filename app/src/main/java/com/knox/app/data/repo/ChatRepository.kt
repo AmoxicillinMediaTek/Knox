@@ -15,6 +15,9 @@ import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
 import com.knox.app.data.export.encodeAttachments
+import com.knox.app.data.db.LocalModelEntity
+import com.knox.app.data.local.LlamaException
+import com.knox.app.data.local.LlamaServerManager
 import com.knox.app.data.prefs.ModelEffort
 import com.knox.app.data.prefs.ThinkingMode
 import com.knox.app.data.prefs.SettingsRepository
@@ -54,6 +57,12 @@ data class ChatRequestParams(
     val sendThinking: ThinkingMode = ThinkingMode.AUTO,
     val enableTools: Boolean = true,
     val allowToolsFallback: Boolean = true,
+    /** Set for an on-device model; the engine is started on first use. */
+    val localModel: LocalModelEntity? = null,
+    /** Why tools are on or off, for the request log. */
+    val toolsNote: String? = null,
+    /** Non-null when tools were turned off automatically for this model. */
+    val toolsDisabledReason: String? = null,
 )
 
 /** A failure that is shown inline inside the AI turn and persisted on a message. */
@@ -70,6 +79,7 @@ class ChatRepository(
     private val settingsRepository: SettingsRepository,
     private val workspaceManager: WorkspaceManager,
     private val api: ChatApi,
+    private val llama: LlamaServerManager,
 ) {
 
     fun observeChats(): Flow<List<ChatEntity>> = chatDao.observeAll()
@@ -305,7 +315,9 @@ class ChatRepository(
         } else {
             allMessages
         }
-        val apiKey = providerRepository.apiKeyOf(params.provider)
+        val endpoint = params.localModel?.let { llama.ensureRunning(it) }
+        val apiKey = endpoint?.apiKey ?: providerRepository.apiKeyOf(params.provider)
+        val baseUrl = endpoint?.baseUrl ?: params.provider.baseUrl
         val key = modelKey(params)
         var includeReasoningEffort = params.effort != ModelEffort.DEFAULT &&
             params.provider.id !in reasoningUnsupportedProviders
@@ -335,20 +347,25 @@ class ChatRepository(
                 includeReasoningHistory = includeReasoningHistory,
                 includeTools = includeTools,
                 includeParallel = includeParallel,
-                injectThinkingInstruction = params.effort != ModelEffort.NONE &&
+                injectThinkingInstruction = includeTools && params.effort != ModelEffort.NONE &&
                     settingsRepository.needsPromptReasoning(key),
                 includeUsage = includeUsage,
                 compactionSummary = compaction?.content,
+                cachePrompt = params.localModel != null,
             )
             try {
                 emitAll(
                     api.streamChat(
-                        baseUrl = params.provider.baseUrl,
+                        baseUrl = baseUrl,
                         apiKey = apiKey,
                         requestJson = body,
                         meta = RequestLog.RequestMeta(
                             effort = params.effort.name.lowercase(),
                             sendThinking = params.sendThinking.name.lowercase(),
+                            local = params.localModel != null,
+                            localEngine = if (params.localModel != null) llama.engineVersion else null,
+                            toolsNote = params.toolsNote,
+                            toolsEnabled = includeTools,
                         ),
                     ),
                 )
@@ -393,6 +410,14 @@ class ChatRepository(
                 throw error
             }
         }
+    }
+
+    private fun isContextOverflow(message: String): Boolean {
+        val text = message.lowercase()
+        return (text.contains("context") &&
+            (text.contains("exceed") || text.contains("too long") || text.contains("too large") ||
+                text.contains("length") || text.contains("window"))) ||
+            text.contains("n_ctx")
     }
 
     private fun mentionsToolsError(message: String): Boolean {
@@ -497,10 +522,11 @@ class ChatRepository(
             includeReasoningHistory = includeReasoningHistory,
             includeTools = includeTools,
             includeParallel = includeParallel,
-            injectThinkingInstruction = params.effort != ModelEffort.NONE &&
+            injectThinkingInstruction = includeTools && params.effort != ModelEffort.NONE &&
                 settingsRepository.needsPromptReasoning(key),
             includeUsage = false,
             compactionSummary = compaction?.content,
+            cachePrompt = params.localModel != null,
         )
     }
 
@@ -510,7 +536,23 @@ class ChatRepository(
         fun scrub(text: String): String =
             if (apiKey.isBlank()) text else text.replace(apiKey, "[redacted]")
 
+        if (error is LlamaException) {
+            return TurnFailure(
+                kind = "local_load",
+                message = error.message.orEmpty(),
+                details = error.report.take(20_000),
+            )
+        }
+
         if (error is ApiException) {
+            if (params.localModel != null && error.code == 400 && isContextOverflow(error.message.orEmpty())) {
+                return TurnFailure(
+                    kind = "context_overflow:${params.localModel.nCtx}",
+                    message = "Compact the context, or raise the context length in " +
+                        "Settings > Providers > Local models.",
+                    details = "HTTP: 400\nResponse body:\n" + error.body.orEmpty().take(2_000),
+                )
+            }
             val code = error.code
             val details = buildString {
                 appendLine("HTTP: ${code ?: "(none)"}")
@@ -569,7 +611,9 @@ class ChatRepository(
         transcript: String,
     ): Flow<StreamEvent> = flow {
         val key = modelKey(params)
-        val apiKey = providerRepository.apiKeyOf(params.provider)
+        val endpoint = params.localModel?.let { llama.ensureRunning(it) }
+        val apiKey = endpoint?.apiKey ?: providerRepository.apiKeyOf(params.provider)
+        val baseUrl = endpoint?.baseUrl ?: params.provider.baseUrl
         val temperature = minOf(params.temperature, COMPACTION_TEMPERATURE)
         var includeUsage = key !in streamUsageUnsupportedModels
         var attempts = 0
@@ -581,14 +625,22 @@ class ChatRepository(
                 temperature = temperature,
                 maxTokens = params.maxTokens,
                 includeUsage = includeUsage,
+                cachePrompt = params.localModel != null,
             )
             try {
                 emitAll(
                     api.streamChat(
-                        baseUrl = params.provider.baseUrl,
+                        baseUrl = baseUrl,
                         apiKey = apiKey,
                         requestJson = body,
-                        meta = RequestLog.RequestMeta(effort = "none", sendThinking = "off"),
+                        meta = RequestLog.RequestMeta(
+                            effort = "none",
+                            sendThinking = "off",
+                            local = params.localModel != null,
+                            localEngine = if (params.localModel != null) llama.engineVersion else null,
+                            toolsNote = "compaction",
+                            toolsEnabled = false,
+                        ),
                     ),
                 )
                 return@flow
@@ -822,6 +874,7 @@ class ChatRepository(
         injectThinkingInstruction: Boolean,
         includeUsage: Boolean,
         compactionSummary: String?,
+        cachePrompt: Boolean = false,
     ): String {
         val messages = mutableListOf<JsonObject>()
         val pendingToolCalls = mutableListOf<String>()
@@ -890,6 +943,7 @@ class ChatRepository(
             put("model", modelId)
             put("stream", true)
             put("temperature", temperature)
+            if (cachePrompt) put("cache_prompt", true)
             if (maxTokens != null) put("max_tokens", maxTokens)
             reasoningEffort?.let { put("reasoning_effort", it) }
             if (includeTools) {
@@ -911,10 +965,12 @@ class ChatRepository(
         temperature: Float,
         maxTokens: Int?,
         includeUsage: Boolean,
+        cachePrompt: Boolean = false,
     ): String = buildJsonObject {
         put("model", modelId)
         put("stream", true)
         put("temperature", temperature)
+        if (cachePrompt) put("cache_prompt", true)
         if (maxTokens != null) put("max_tokens", maxTokens)
         if (includeUsage) {
             putJsonObject("stream_options") { put("include_usage", true) }

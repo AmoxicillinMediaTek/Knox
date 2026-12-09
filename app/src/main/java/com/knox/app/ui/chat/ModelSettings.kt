@@ -76,10 +76,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knox.app.data.context.ContextEstimator
 import com.knox.app.data.context.ContextUsage
+import com.knox.app.data.db.LocalModelEntity
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.local.ToolsPolicy
+import com.knox.app.data.prefs.AppSettings
 import com.knox.app.data.prefs.ModelEffort
+import com.knox.app.data.prefs.ModelSetting
 import com.knox.app.data.prefs.ThinkingMode
+import com.knox.app.data.prefs.ToolsMode
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxBottomSheet
 import com.knox.app.ui.components.KnoxDialog
@@ -100,19 +105,24 @@ private const val PAGE_CONTEXT = 3
 @Composable
 fun ModelSettingsSheet(
     models: List<ModelEntity>,
+    localModels: List<LocalModelEntity>,
     providers: List<ProviderEntity>,
+    thirdPartyEnabled: Boolean,
     activeProviderId: Long,
     activeModelId: String,
     effort: ModelEffort,
     thinking: ThinkingMode,
+    tools: ToolsMode,
     contextUsage: ContextUsage?,
     contextOverride: Int?,
     compactHint: String?,
     onSelectModel: (Long, String) -> Unit,
+    onSelectLocal: (LocalModelEntity) -> Unit,
     onRemoveCustom: (Long) -> Unit,
     onUseModelId: (Long, String) -> Unit,
     onEffortChange: (ModelEffort) -> Unit,
     onThinkingChange: (ThinkingMode) -> Unit,
+    onToolsChange: (ToolsMode) -> Unit,
     onContextOverride: (Int?) -> Unit,
     onCompact: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -120,6 +130,9 @@ fun ModelSettingsSheet(
     val colors = KnoxTheme.colors
     var page by remember { mutableIntStateOf(PAGE_MAIN) }
 
+    val activeLocal = localModels.firstOrNull {
+        activeProviderId == AppSettings.LOCAL_PROVIDER_ID && it.id == activeModelId
+    }
     val activeModel = models.firstOrNull {
         it.providerId == activeProviderId && it.modelId == activeModelId
     }
@@ -152,12 +165,18 @@ fun ModelSettingsSheet(
             when (target) {
                 PAGE_MODELS -> ModelsPage(
                     models = models,
+                    localModels = localModels,
                     providers = providers,
+                    thirdPartyEnabled = thirdPartyEnabled,
                     activeProviderId = activeProviderId,
                     activeModelId = activeModelId,
                     onBack = { page = PAGE_MAIN },
                     onSelect = { providerId, modelId ->
                         onSelectModel(providerId, modelId)
+                        page = PAGE_MAIN
+                    },
+                    onSelectLocal = { model ->
+                        onSelectLocal(model)
                         page = PAGE_MAIN
                     },
                     onRemoveCustom = onRemoveCustom,
@@ -169,17 +188,21 @@ fun ModelSettingsSheet(
 
                 PAGE_OPTIONS -> ModelOptionsPage(
                     model = activeModel,
+                    local = activeLocal,
                     provider = activeProvider,
                     modelId = activeModelId,
                     thinking = thinking,
+                    tools = tools,
                     onBack = { page = PAGE_MAIN },
                     onThinkingChange = onThinkingChange,
+                    onToolsChange = onToolsChange,
                 )
 
                 PAGE_CONTEXT -> ContextPage(
                     usage = contextUsage,
                     contextOverride = contextOverride,
                     compactHint = compactHint,
+                    localLimit = activeLocal?.trainCtx?.takeIf { it >= 512L },
                     onBack = { page = PAGE_MAIN },
                     onContextOverride = onContextOverride,
                     onCompact = onCompact,
@@ -187,9 +210,11 @@ fun ModelSettingsSheet(
 
                 else -> MainPage(
                     model = activeModel,
+                    local = activeLocal,
                     provider = activeProvider,
                     modelId = activeModelId,
                     effort = effort,
+                    tools = tools,
                     contextUsage = contextUsage,
                     onEffortChange = onEffortChange,
                     onOpenModels = { page = PAGE_MODELS },
@@ -204,9 +229,11 @@ fun ModelSettingsSheet(
 @Composable
 private fun MainPage(
     model: ModelEntity?,
+    local: LocalModelEntity?,
     provider: ProviderEntity?,
     modelId: String,
     effort: ModelEffort,
+    tools: ToolsMode,
     contextUsage: ContextUsage?,
     onEffortChange: (ModelEffort) -> Unit,
     onOpenModels: () -> Unit,
@@ -214,11 +241,18 @@ private fun MainPage(
     onOpenContext: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
+    val setting = ModelSetting(tools = tools)
+    val decision = ToolsPolicy.resolve(model, local, setting)
+    val toolsOn = when (tools) {
+        ToolsMode.ON -> true
+        ToolsMode.OFF -> false
+        ToolsMode.AUTO -> decision.enabled
+    }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             ContextGroup(usage = contextUsage, onClick = onOpenContext)
             Spacer(Modifier.weight(1f))
-            ModelsPill(provider = provider, onClick = onOpenModels)
+            ModelsPill(provider = provider, local = local, onClick = onOpenModels)
         }
         Spacer(Modifier.height(20.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -237,16 +271,26 @@ private fun MainPage(
         Spacer(Modifier.height(14.dp))
         ReasoningSlider(value = effort, onValueChange = onEffortChange)
         Spacer(Modifier.height(22.dp))
-        val hasActive = model != null && modelId.isNotBlank()
+        val hasActive = (model != null || local != null) && modelId.isNotBlank()
         ModelSummaryCard(
             model = model,
+            local = local,
             provider = provider,
             modelId = modelId,
+            toolsOn = toolsOn,
             active = hasActive,
             onClick = {
                 if (hasActive) onOpenOptions() else onOpenModels()
             },
         )
+        if (hasActive && !toolsOn) {
+            Spacer(Modifier.height(8.dp))
+            KText(
+                "Tools are off: ${decision.reason.lowercase().replaceFirstChar { it.uppercase() }}.",
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+            )
+        }
         Spacer(Modifier.height(18.dp))
     }
 }
@@ -375,6 +419,7 @@ private fun ContextPage(
     usage: ContextUsage?,
     contextOverride: Int?,
     compactHint: String?,
+    localLimit: Long?,
     onBack: () -> Unit,
     onContextOverride: (Int?) -> Unit,
     onCompact: (String) -> Unit,
@@ -510,6 +555,13 @@ private fun ContextPage(
                         colors.textSecondary,
                     )
                 }
+                if (localLimit != null && localLimit > 0L) {
+                    KText(
+                        "This applies the next time the model loads.",
+                        color = colors.textSecondary,
+                        style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+                    )
+                }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -520,6 +572,8 @@ private fun ContextPage(
     if (showLengthDialog) {
         ContextLengthDialog(
             initial = contextOverride?.toString().orEmpty(),
+            maxValue = localLimit?.takeIf { it > 0L }?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt(),
+            allowReset = localLimit == null,
             onSave = { tokens ->
                 onContextOverride(tokens)
                 showLengthDialog = false
@@ -618,17 +672,26 @@ private fun CompactContextCard(compactHint: String?, onCompact: (String) -> Unit
 @Composable
 private fun ContextLengthDialog(
     initial: String,
+    maxValue: Int?,
+    allowReset: Boolean = true,
     onSave: (Int?) -> Unit,
     onReset: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var text by remember { mutableStateOf(initial) }
-    val parsed = text.trim().toIntOrNull()
+    val raw = text.trim().toIntOrNull()
+    val parsed = raw?.takeIf { value ->
+        if (maxValue == null) value > 0 else value in 512..maxValue
+    }
     KnoxDialog(onDismiss) {
         KText("Context length", style = KnoxTheme.typography.title)
         Spacer(Modifier.height(8.dp))
         KText(
-            "Maximum tokens for this model. Leave it empty to use the provider value.",
+            if (maxValue != null) {
+                "Tokens the model can use at once. Between 512 and ${formatContextLength(maxValue.toLong())}."
+            } else {
+                "Maximum tokens for this model. Leave it empty to use the provider value."
+            },
             color = KnoxTheme.colors.textSecondary,
             style = KnoxTheme.typography.secondary,
         )
@@ -642,7 +705,7 @@ private fun ContextLengthDialog(
         )
         Spacer(Modifier.height(18.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            if (initial.isNotBlank()) {
+            if (allowReset && initial.isNotBlank()) {
                 KText(
                     "Reset to provider value",
                     color = KnoxTheme.colors.accent,
@@ -664,14 +727,14 @@ private fun ContextLengthDialog(
             Spacer(Modifier.width(4.dp))
             KText(
                 "Save",
-                color = if (parsed != null && parsed > 0) {
+                color = if (parsed != null) {
                     KnoxTheme.colors.accent
                 } else {
                     KnoxTheme.colors.textSecondary
                 },
                 style = KnoxTheme.typography.row.copy(fontWeight = FontWeight.Bold),
                 modifier = Modifier
-                    .clickable(enabled = parsed != null && parsed > 0) {
+                    .clickable(enabled = parsed != null) {
                         onSave(parsed)
                     }
                     .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -683,11 +746,14 @@ private fun ContextLengthDialog(
 @Composable
 private fun ModelsPage(
     models: List<ModelEntity>,
+    localModels: List<LocalModelEntity>,
     providers: List<ProviderEntity>,
+    thirdPartyEnabled: Boolean,
     activeProviderId: Long,
     activeModelId: String,
     onBack: () -> Unit,
     onSelect: (Long, String) -> Unit,
+    onSelectLocal: (LocalModelEntity) -> Unit,
     onRemoveCustom: (Long) -> Unit,
     onUseModelId: (Long, String) -> Unit,
 ) {
@@ -696,10 +762,13 @@ private fun ModelsPage(
         Spacer(Modifier.height(8.dp))
         ModelPickerContent(
             models = models,
+            localModels = localModels,
             providers = providers,
+            thirdPartyEnabled = thirdPartyEnabled,
             activeProviderId = activeProviderId,
             activeModelId = activeModelId,
             onSelect = onSelect,
+            onSelectLocal = onSelectLocal,
             onRemoveCustom = onRemoveCustom,
             onUseModelId = onUseModelId,
             modifier = Modifier.weight(1f),
@@ -710,19 +779,24 @@ private fun ModelsPage(
 @Composable
 private fun ModelOptionsPage(
     model: ModelEntity?,
+    local: LocalModelEntity?,
     provider: ProviderEntity?,
     modelId: String,
     thinking: ThinkingMode,
+    tools: ToolsMode,
     onBack: () -> Unit,
     onThinkingChange: (ThinkingMode) -> Unit,
+    onToolsChange: (ToolsMode) -> Unit,
 ) {
     val colors = KnoxTheme.colors
+    val decision = ToolsPolicy.resolve(model, local, ModelSetting(tools = tools))
     Column(Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
         PageHeader(title = "Model Options", onBack = onBack)
         Spacer(Modifier.height(12.dp))
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             ModelSummaryCard(
                 model = model,
+                local = local,
                 provider = provider,
                 modelId = modelId,
                 active = false,
@@ -750,6 +824,89 @@ private fun ModelOptionsPage(
                 )
                 Spacer(Modifier.height(16.dp))
                 ThinkingSegment(value = thinking, onValueChange = onThinkingChange)
+            }
+            Spacer(Modifier.height(14.dp))
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .border(1.5.dp, colors.modelCardBorder, RoundedCornerShape(28.dp))
+                    .padding(16.dp),
+            ) {
+                KText(
+                    "Tools",
+                    color = colors.textPrimary,
+                    style = KnoxTheme.typography.row.copy(fontWeight = FontWeight.Bold),
+                )
+                Spacer(Modifier.height(8.dp))
+                KText(
+                    "Auto turns tools off for models that are not instruction-tuned. " +
+                        "On always sends them. Off never does.",
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.secondary.copy(fontSize = 15.sp),
+                )
+                Spacer(Modifier.height(16.dp))
+                ToolsSegment(value = tools, onValueChange = onToolsChange)
+                Spacer(Modifier.height(10.dp))
+                val stateText = when (tools) {
+                    ToolsMode.ON -> "Tools are always on."
+                    ToolsMode.OFF -> "Tools are always off."
+                    ToolsMode.AUTO -> if (decision.enabled) {
+                        "Tools are on: ${decision.reason.lowercase()}."
+                    } else {
+                        "Tools are off: ${decision.reason.lowercase()}."
+                    }
+                }
+                KText(
+                    stateText,
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolsSegment(value: ToolsMode, onValueChange: (ToolsMode) -> Unit) {
+    val colors = KnoxTheme.colors
+    val modes = listOf(ToolsMode.AUTO, ToolsMode.ON, ToolsMode.OFF)
+    val shape = RoundedCornerShape(14.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .clip(shape)
+            .border(1.dp, colors.modelCardBorder, shape),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        modes.forEachIndexed { index, mode ->
+            if (index > 0) {
+                Box(Modifier.width(1.dp).fillMaxHeight().background(colors.modelCardBorder))
+            }
+            val selected = mode == value
+            Row(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(if (selected) colors.modelSelected else Color.Transparent)
+                    .clickable { onValueChange(mode) },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                if (selected) {
+                    KnoxIcon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.textPrimary)
+                    Spacer(Modifier.width(6.dp))
+                }
+                KText(
+                    when (mode) {
+                        ToolsMode.AUTO -> "Auto"
+                        ToolsMode.ON -> "On"
+                        ToolsMode.OFF -> "Off"
+                    },
+                    color = if (selected) colors.textPrimary else colors.textSecondary,
+                    style = KnoxTheme.typography.secondary.copy(fontWeight = FontWeight.Bold),
+                )
             }
         }
     }
@@ -780,7 +937,7 @@ private fun PageHeader(title: String, onBack: () -> Unit) {
 }
 
 @Composable
-private fun ModelsPill(provider: ProviderEntity?, onClick: () -> Unit) {
+private fun ModelsPill(provider: ProviderEntity?, local: LocalModelEntity?, onClick: () -> Unit) {
     val colors = KnoxTheme.colors
     Row(
         Modifier
@@ -803,7 +960,11 @@ private fun ModelsPill(provider: ProviderEntity?, onClick: () -> Unit) {
                 .border(1.dp, colors.modelSheetBorder, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            val letter = provider?.name?.trim()?.firstOrNull()?.uppercaseChar()?.toString()
+            val letter = if (local != null) {
+                "L"
+            } else {
+                provider?.name?.trim()?.firstOrNull()?.uppercaseChar()?.toString()
+            }
             if (letter != null) {
                 KText(
                     letter,
@@ -820,14 +981,21 @@ private fun ModelsPill(provider: ProviderEntity?, onClick: () -> Unit) {
 @Composable
 private fun ModelSummaryCard(
     model: ModelEntity?,
+    local: LocalModelEntity? = null,
     provider: ProviderEntity?,
     modelId: String,
+    toolsOn: Boolean = true,
     active: Boolean,
     onClick: (() -> Unit)?,
 ) {
     val colors = KnoxTheme.colors
     val shape = RoundedCornerShape(28.dp)
-    val letter = provider?.name?.trim()?.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+    val letter = if (local != null) {
+        "L"
+    } else {
+        provider?.name?.trim()?.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+    }
+    val title = local?.displayName?.takeIf { it.isNotBlank() } ?: modelId.ifBlank { "Select model" }
     Row(
         Modifier
             .fillMaxWidth()
@@ -853,7 +1021,7 @@ private fun ModelSummaryCard(
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
             KText(
-                modelId.ifBlank { "Select model" },
+                title,
                 color = colors.textPrimary,
                 style = KnoxTheme.typography.row.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
@@ -864,7 +1032,7 @@ private fun ModelSummaryCard(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                capabilitiesOf(model).forEach { label ->
+                capabilitiesOf(model, local, toolsOn).forEach { label ->
                     CapabilityChip(label)
                 }
             }
@@ -908,7 +1076,17 @@ private fun CapabilityChip(label: String) {
     }
 }
 
-private fun capabilitiesOf(model: ModelEntity?): List<String> {
+private fun capabilitiesOf(
+    model: ModelEntity?,
+    local: LocalModelEntity? = null,
+    toolsOn: Boolean = true,
+): List<String> {
+    if (local != null) {
+        val labels = mutableListOf("Chat")
+        if (local.nCtx > 0) labels.add(formatContextLength(local.nCtx.toLong()))
+        if (toolsOn) labels.add("Tools")
+        return labels
+    }
     if (model == null) return listOf("Chat")
     val labels = mutableListOf("Chat")
     if (!model.isCustom) {

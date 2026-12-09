@@ -152,7 +152,12 @@ fun StreamingMessageRow(
                 onCopyCode = onCopyCode,
             )
         } else if (state.reasoning.isBlank()) {
-            KText("...", color = colors.textSecondary, style = KnoxTheme.typography.body)
+            val loading = state.loadingModel
+            if (loading != null) {
+                ShimmerText("Loading $loading...", style = KnoxTheme.typography.body)
+            } else {
+                KText("...", color = colors.textSecondary, style = KnoxTheme.typography.body)
+            }
         }
     }
 }

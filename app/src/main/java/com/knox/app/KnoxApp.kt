@@ -14,6 +14,8 @@ import com.knox.app.crash.CrashReport
 import com.knox.app.data.crypto.CryptoManager
 import com.knox.app.data.db.KnoxDatabase
 import com.knox.app.data.export.KnoxJson
+import com.knox.app.data.local.LlamaServerManager
+import com.knox.app.data.local.LocalModelRepository
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ChatApi
 import com.knox.app.data.repo.ChatRepository
@@ -24,12 +26,14 @@ import com.knox.app.linux.ProotLauncher
 import com.knox.app.tools.WebFetchClient
 import com.knox.app.tools.WebSearchClient
 import com.knox.app.vm.ChatViewModel
+import com.knox.app.vm.LocalModelsViewModel
 import com.knox.app.vm.ProvidersViewModel
 import com.knox.app.vm.SettingsViewModel
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
@@ -56,9 +60,34 @@ class AppContainer(context: Context) {
         .callTimeout(0, TimeUnit.SECONDS)
         .build()
 
-    val chatApi: ChatApi = ChatApi(httpClient, KnoxJson)
+    private val localClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.MINUTES)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .build()
+
+    val downloadClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
+        .build()
+
+    val chatApi: ChatApi = ChatApi(httpClient, KnoxJson, localClient)
     val webSearchClient: WebSearchClient = WebSearchClient(httpClient)
     val webFetchClient: WebFetchClient = WebFetchClient(httpClient)
+    val llamaManager: LlamaServerManager =
+        LlamaServerManager(appContext, settingsRepository, appScope, httpClient, KnoxJson)
+    val localModelRepository: LocalModelRepository =
+        LocalModelRepository(
+            appContext,
+            database.localModelDao(),
+            crypto,
+            settingsRepository,
+            llamaManager,
+            downloadClient,
+        )
     val providerRepository: ProviderRepository =
         ProviderRepository(database.providerDao(), database.modelDao(), crypto, chatApi)
     val chatRepository: ChatRepository =
@@ -69,11 +98,20 @@ class AppContainer(context: Context) {
             settingsRepository,
             workspaceManager,
             chatApi,
+            llamaManager,
         )
 
     init {
         // A compaction cannot survive the process; show it as failed on start.
         appScope.launch { database.messageDao().failRunningCompactions() }
+        appScope.launch {
+            runCatching { localModelRepository.recoverInterrupted() }
+        }
+        appScope.launch {
+            settingsRepository.settings.collectLatest { settings ->
+                if (!settings.localModelsEnabled) llamaManager.stopAsync()
+            }
+        }
     }
 
     val chatViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
@@ -87,13 +125,21 @@ class AppContainer(context: Context) {
                 appScope,
                 webSearchClient,
                 webFetchClient,
+                localModelRepository,
+                llamaManager,
             ) as T
+    }
+
+    val localModelsViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            LocalModelsViewModel(localModelRepository, llamaManager, settingsRepository) as T
     }
 
     val providersViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            ProvidersViewModel(providerRepository) as T
+            ProvidersViewModel(providerRepository, settingsRepository, localModelRepository, llamaManager) as T
     }
 
     val settingsViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
@@ -120,6 +166,7 @@ class KnoxApp : Application() {
             return
         }
 
+        LlamaServerManager.killLeftover(this)
         container = AppContainer(this)
         installCrashHandler()
         openPendingCrashIfAny()
@@ -182,5 +229,10 @@ class KnoxApp : Application() {
 
     private companion object {
         const val CRASH_PROCESS_SUFFIX = ":crash"
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::container.isInitialized) container.llamaManager.onTrimMemory(level)
     }
 }

@@ -71,6 +71,7 @@ data class RemoteModel(
 class ChatApi(
     private val client: OkHttpClient,
     private val json: Json,
+    private val localClient: OkHttpClient = client,
 ) {
 
     // ---------------------------------------------------------------- models
@@ -115,7 +116,7 @@ class ChatApi(
 
         RequestLog.beginRequest(request.url.toString(), requestJson, meta)
         val url = request.url
-        val call = client.newCall(request)
+        val call = (if (meta.local) localClient else client).newCall(request)
         val job = launch(Dispatchers.IO) {
             try {
                 val response = call.execute()

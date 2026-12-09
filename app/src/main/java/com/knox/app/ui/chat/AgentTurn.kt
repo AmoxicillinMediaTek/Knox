@@ -171,7 +171,8 @@ fun AiTurnRow(
     onCopyCode: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
-    onOpenProviders: () -> Unit,
+    onOpenThirdPartyProviders: () -> Unit,
+    onOpenLocalModels: () -> Unit,
 ) {
     val joinedAnswer = mutableListOf<String>()
     Column(Modifier.fillMaxWidth()) {
@@ -211,6 +212,7 @@ fun AiTurnRow(
             Spacer(Modifier.height(10.dp))
             val canRetry = isLastTurn && notice.severity == TurnNoticeSeverity.ERROR
             val needsProviders = message.errorKind in setOf("http_401", "http_403", "http_404")
+            val needsLocalModels = message.errorKind?.startsWith("context_overflow") == true
             TurnNotice(
                 severity = notice.severity,
                 title = notice.title,
@@ -219,9 +221,10 @@ fun AiTurnRow(
             ) {
                 if (canRetry) {
                     TurnNoticeAction("Retry", onRegenerate)
-                    if (needsProviders) Spacer(Modifier.width(10.dp))
+                    if (needsProviders || needsLocalModels) Spacer(Modifier.width(10.dp))
                 }
-                if (needsProviders) TurnNoticeAction("Open Providers", onOpenProviders)
+                if (needsProviders) TurnNoticeAction("Open Providers", onOpenThirdPartyProviders)
+                if (needsLocalModels) TurnNoticeAction("Open Local models", onOpenLocalModels)
             }
         }
 

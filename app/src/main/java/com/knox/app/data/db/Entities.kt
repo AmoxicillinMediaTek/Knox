@@ -91,3 +91,30 @@ data class ModelEntity(
     val supportsReasoning: Boolean? = null,
     val supportsTools: Boolean? = null,
 )
+
+@Entity(tableName = "local_models", indices = [Index("addedAt")])
+data class LocalModelEntity(
+    @PrimaryKey val id: String,
+    val displayName: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val sourceType: String,
+    val sourceUrl: String? = null,
+    val architecture: String = "",
+    val quantization: String = "GGUF",
+    val sizeLabel: String = "",
+    val trainCtx: Long = 0L,
+    val nCtx: Int = 4096,
+    val hasChatTemplate: Boolean = false,
+    val isInstruct: Boolean = true,
+    val status: String = "importing",
+    val addedAt: Long,
+    val generalName: String = "",
+    val blockCount: Long = 0L,
+    val embeddingLength: Long = 0L,
+    val headCount: Long = 0L,
+    val headCountKv: Long = 0L,
+    val chatTemplate: String = "",
+    val etag: String? = null,
+    val errorMessage: String? = null,
+)

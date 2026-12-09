@@ -59,7 +59,8 @@ data class TurnNoticeData(
 fun MessageEntity.turnNotice(): TurnNoticeData? {
     val kind = errorKind ?: return null
     val severity = when (kind) {
-        "max_tokens", "round_cap", "tool_args", "tools_unsupported" -> TurnNoticeSeverity.NOTICE
+        "max_tokens", "round_cap", "tool_args", "tools_unsupported", "tools_disabled" ->
+            TurnNoticeSeverity.NOTICE
         else -> TurnNoticeSeverity.ERROR
     }
     val title = when (kind) {
@@ -93,7 +94,16 @@ fun MessageEntity.turnNotice(): TurnNoticeData? {
         "tool_args" ->
             "The model sent tool calls without arguments. See Settings > Data controls > Last request log."
         "tools_unsupported" -> "This model doesn't support tools."
-        else -> "The request failed."
+        "tools_disabled" ->
+            "This model isn't instruction-tuned, so tools are off. Change this in Model Settings > Model Options."
+        "local_load" -> "The model couldn't be loaded"
+        else -> if (kind.startsWith("context_overflow")) {
+            val tokens = kind.substringAfter(':', "").takeIf { it.isNotBlank() }
+            "The conversation is longer than this model's context" +
+                (tokens?.let { " ($it tokens)" } ?: "") + "."
+        } else {
+            "The request failed."
+        }
     }
     return TurnNoticeData(
         severity = severity,

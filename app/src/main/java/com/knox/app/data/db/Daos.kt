@@ -186,3 +186,30 @@ interface ModelDao {
     @Query("DELETE FROM models")
     suspend fun deleteAll()
 }
+
+@Dao
+interface LocalModelDao {
+    @Query("SELECT * FROM local_models ORDER BY addedAt DESC")
+    fun observeAll(): Flow<List<LocalModelEntity>>
+
+    @Query("SELECT * FROM local_models WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): LocalModelEntity?
+
+    @Query("SELECT * FROM local_models")
+    suspend fun getAll(): List<LocalModelEntity>
+
+    @Query("SELECT * FROM local_models WHERE id = :id LIMIT 1")
+    fun observeById(id: String): Flow<LocalModelEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(model: LocalModelEntity)
+
+    @Query("DELETE FROM local_models WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("SELECT * FROM local_models WHERE sourceUrl = :sourceUrl LIMIT 1")
+    suspend fun findBySourceUrl(sourceUrl: String): LocalModelEntity?
+
+    @Query("SELECT * FROM local_models WHERE fileName = :fileName AND sizeBytes = :size LIMIT 1")
+    suspend fun findDuplicate(fileName: String, size: Long): LocalModelEntity?
+}

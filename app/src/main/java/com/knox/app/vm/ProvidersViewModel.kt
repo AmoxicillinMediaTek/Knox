@@ -2,8 +2,13 @@ package com.knox.app.vm
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.knox.app.data.db.LocalModelEntity
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.local.LlamaServerManager
+import com.knox.app.data.local.LocalModelRepository
+import com.knox.app.data.prefs.AppSettings
+import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.repo.ProviderRepository
 import kotlinx.coroutines.CancellationException
@@ -40,10 +45,29 @@ data class ProviderEditorState(
 
 class ProvidersViewModel(
     private val repository: ProviderRepository,
+    private val settingsRepository: SettingsRepository,
+    localModelRepository: LocalModelRepository,
+    private val llama: LlamaServerManager,
 ) : ViewModel() {
 
     val providers: StateFlow<List<ProviderEntity>> = repository.observeProviders()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val localModels: StateFlow<List<LocalModelEntity>> = localModelRepository.observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val settings: StateFlow<AppSettings> = settingsRepository.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
+
+    val localSupported: Boolean get() = llama.supported
+
+    fun setThirdPartyEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setThirdPartyEnabled(enabled) }
+    }
+
+    fun setLocalModelsEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLocalModelsEnabled(enabled) }
+    }
 
     private val _editor = MutableStateFlow<ProviderEditorState?>(null)
     val editor: StateFlow<ProviderEditorState?> = _editor.asStateFlow()

@@ -26,9 +26,11 @@ import com.knox.app.ui.settings.AppearanceScreen
 import com.knox.app.ui.settings.DataControlsScreen
 import com.knox.app.ui.settings.FontSizeScreen
 import com.knox.app.ui.settings.LanguageScreen
+import com.knox.app.ui.settings.LocalModelsScreen
 import com.knox.app.ui.settings.PersonalizationScreen
 import com.knox.app.ui.settings.ProvidersScreen
 import com.knox.app.ui.settings.SettingsScreen
+import com.knox.app.ui.settings.ThirdPartyProvidersScreen
 import com.knox.app.ui.theme.KnoxTheme
 
 private const val FADE_MS = 150
@@ -103,6 +105,16 @@ fun KnoxNavHost(
                 onOpenProviders = {
                     navController.navigate("$ROUTE_SETTINGS/providers") { launchSingleTop = true }
                 },
+                onOpenThirdPartyProviders = {
+                    navController.navigate("$ROUTE_SETTINGS/providers/third-party") {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenLocalModels = {
+                    navController.navigate("$ROUTE_SETTINGS/providers/local") {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
         composable(ROUTE_SETTINGS) {
@@ -115,7 +127,26 @@ fun KnoxNavHost(
             )
         }
         composable("$ROUTE_SETTINGS/providers") {
-            ProvidersScreen(container = container, onBack = { safePop(navController) })
+            ProvidersScreen(
+                container = container,
+                onBack = { safePop(navController) },
+                onOpenThirdParty = {
+                    navController.navigate("$ROUTE_SETTINGS/providers/third-party") {
+                        launchSingleTop = true
+                    }
+                },
+                onOpenLocal = {
+                    navController.navigate("$ROUTE_SETTINGS/providers/local") {
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+        composable("$ROUTE_SETTINGS/providers/third-party") {
+            ThirdPartyProvidersScreen(container = container, onBack = { safePop(navController) })
+        }
+        composable("$ROUTE_SETTINGS/providers/local") {
+            LocalModelsScreen(container = container, onBack = { safePop(navController) })
         }
         composable("$ROUTE_SETTINGS/linux") {
             AlpineScreen(container = container, onBack = { safePop(navController) })
