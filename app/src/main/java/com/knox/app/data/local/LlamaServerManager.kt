@@ -150,7 +150,7 @@ class LlamaServerManager(
     }
 
     fun lastLogTail(maxLines: Int = 200): String = synchronized(log) {
-        log.takeLast(maxLines).joinToString("\n")
+        log.toList().takeLast(maxLines).joinToString("\n")
     }
 
     fun diagnostics(model: LocalModelEntity? = null): String {
@@ -295,7 +295,7 @@ class LlamaServerManager(
             throw fail("Could not start the model engine: ${t.message ?: t.javaClass.simpleName}")
         }
         process = started
-        writePid(started.pid())
+        writePid(pidOf(started))
         monitor(started)
 
             val ready = waitUntilReady(started, port, key)
@@ -473,6 +473,13 @@ class LlamaServerManager(
     private fun freePort(): Int = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use {
         it.localPort
     }
+
+    /** PID of a launched process; [Process.pid] is not available on Android. */
+    private fun pidOf(process: Process): Long = runCatching {
+        val field = process.javaClass.getDeclaredField("pid")
+        field.isAccessible = true
+        (field.get(process) as? Number)?.toLong() ?: -1L
+    }.getOrDefault(-1L)
 
     private fun randomKey(): String {
         val bytes = ByteArray(16)

@@ -280,7 +280,8 @@ class LocalModelRepository(
     fun workName(id: String): String = "model-transfer-$id"
 
     private fun enqueue(model: LocalModelEntity, extra: androidx.work.Data) {
-        val data = extra.toBuilder()
+        val data = androidx.work.Data.Builder()
+            .putAll(extra)
             .putString(KEY_ID, model.id)
             .putString(KEY_SOURCE_TYPE, model.sourceType)
             .putString(KEY_URL, model.sourceUrl ?: "")

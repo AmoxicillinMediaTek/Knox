@@ -17,6 +17,7 @@ import com.knox.app.KnoxApp
 import com.knox.app.data.db.LocalModelEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -93,6 +94,11 @@ class ModelTransferWorker(
             finalize(model)
             Result.success()
         } catch (ce: CancellationException) {
+            withContext(NonCancellable) {
+                runCatching { partial.delete() }
+                runCatching { repository.setStatus(modelId, "failed") }
+            }
+            LocalTransferRegistry.clear(modelId)
             throw ce
         } catch (t: Throwable) {
             Log.e(TAG, "Model transfer failed for $modelId", t)
@@ -259,17 +265,6 @@ class ModelTransferWorker(
         val encrypted = runCatching { file.readText() }.getOrDefault("")
         if (encrypted.isBlank()) return ""
         return container.crypto.decrypt(encrypted)
-    }
-
-    override fun onStopped() {
-        super.onStopped()
-        runCatching { partial.delete() }
-        LocalTransferRegistry.clear(modelId)
-        runCatching {
-            val repository = (applicationContext as KnoxApp).container.localModelRepository
-            repository.tokenFile(modelId).delete()
-            kotlinx.coroutines.runBlocking { repository.setStatus(modelId, "failed") }
-        }
     }
 
     private fun notificationManager(): NotificationManager =
