@@ -465,10 +465,11 @@ private fun ContextPage(
                     "Tool results",
                     "$breakdownTilde${ContextEstimator.formatTokens(breakdown?.toolResults ?: 0L)}",
                 )
-                if ((breakdown?.summary ?: 0L) > 0L) {
+                val summaryTokens = breakdown?.summary ?: 0L
+                if (summaryTokens > 0L) {
                     BreakdownRow(
                         "Summary",
-                        "$breakdownTilde${ContextEstimator.formatTokens(breakdown.summary)}",
+                        "$breakdownTilde${ContextEstimator.formatTokens(summaryTokens)}",
                     )
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(colors.modelCardBorder))
