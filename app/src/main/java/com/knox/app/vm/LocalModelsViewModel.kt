@@ -51,9 +51,24 @@ class LocalModelsViewModel(
     private val _metered = MutableStateFlow<MeteredDownload?>(null)
     val metered: StateFlow<MeteredDownload?> = _metered.asStateFlow()
 
+    private val _downloadReport = MutableStateFlow<String?>(null)
+    val downloadReport: StateFlow<String?> = _downloadReport.asStateFlow()
+
     val supported: Boolean get() = llama.supported
     val engineVersion: String? get() = llama.engineVersion
     val freeStorage: Long get() = repository.freeStorageBytes()
+
+    fun hasDownloadReport(model: LocalModelEntity): Boolean = repository.hasReport(model.id)
+
+    fun showDownloadReport(model: LocalModelEntity) {
+        viewModelScope.launch {
+            _downloadReport.value = repository.readReport(model.id)
+        }
+    }
+
+    fun dismissDownloadReport() {
+        _downloadReport.value = null
+    }
 
     fun clearLinkError() {
         _linkError.value = null

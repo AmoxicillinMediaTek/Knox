@@ -3,7 +3,6 @@ package com.knox.app.data.local
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
-import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
@@ -15,6 +14,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.knox.app.KnoxApp
 import com.knox.app.data.db.LocalModelEntity
+import com.knox.app.data.export.KnoxJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -22,10 +22,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 
@@ -58,10 +59,55 @@ class ModelTransferWorker(
 
     private val modelId: String = inputData.getString(LocalModelRepository.KEY_ID).orEmpty()
     private val partial: File get() = container.localModelRepository.partialFile(modelId)
+    private val metaFile: File get() = container.localModelRepository.partMetaFile(modelId)
     private val target: File get() = container.localModelRepository.modelFile(modelId)
 
     private val container: com.knox.app.AppContainer
         get() = (applicationContext as KnoxApp).container
+
+    /** Everything the download report shows; filled as the transfer goes. */
+    private class TransferReport {
+        var url: String = ""
+        var step: String = "start"
+        var error: String = ""
+        var expectedSize: Long = 0L
+        var partSize: Long = 0L
+        var expectedSha256: String? = null
+        var computedSha256: String? = null
+        var attempts: Int = 0
+        var hops: List<RemoteHop> = emptyList()
+        val resumeStarts = mutableListOf<Long>()
+
+        fun render(): String = buildString {
+            val displayUrl = url.substringBefore('?').removePrefix("https://").removePrefix("http://")
+            appendLine("Model download report")
+            appendLine("URL: $displayUrl")
+            appendLine("Failing step: $step")
+            appendLine("Error: ${error.ifBlank { "(none)" }}")
+            appendLine("Attempts: $attempts")
+            appendLine("Resume start offsets: ${resumeStarts.joinToString(", ").ifBlank { "none" }}")
+            appendLine("Expected size: $expectedSize bytes")
+            appendLine("File size on disk: $partSize bytes")
+            appendLine("Expected SHA-256: ${expectedSha256 ?: "not available (not verified)"}")
+            appendLine("Computed SHA-256: ${computedSha256 ?: "not computed"}")
+            appendLine(
+                "Checksum verification: " + when {
+                    expectedSha256 == null -> "Not verified"
+                    computedSha256 == null -> "not completed"
+                    else -> "completed"
+                },
+            )
+            appendLine("HTTP hops:")
+            if (hops.isEmpty()) {
+                appendLine("  (none)")
+            } else {
+                hops.forEachIndexed { index, hop ->
+                    appendLine("  ${index + 1}. ${hop.url} -> ${hop.status}")
+                    hop.headers.forEach { (name, value) -> appendLine("     $name: $value") }
+                }
+            }
+        }.take(8_000)
+    }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         if (modelId.isBlank()) return@withContext Result.failure()
@@ -74,113 +120,225 @@ class ModelTransferWorker(
         )
         runCatching { setForeground(foreground(0L, model.sizeBytes, model.displayName, false)) }
 
+        val report = TransferReport()
         try {
             if (sourceType == "file") {
                 val uri = inputData.getString(LocalModelRepository.KEY_URI)
                     ?.let(Uri::parse)
                     ?: throw LocalModelException("The picked file is no longer available.")
+                report.url = "picked file: ${uri.lastPathSegment.orEmpty()}"
+                report.step = "copy"
                 import(uri, model.sizeBytes)
             } else {
-                download(
-                    url = inputData.getString(LocalModelRepository.KEY_URL)
-                        ?: model.sourceUrl
-                        ?: throw LocalModelException("The download link is missing."),
-                    token = readToken(),
-                    etag = inputData.getString(LocalModelRepository.KEY_ETAG)?.takeIf { it.isNotBlank() }
-                        ?: model.etag,
-                    expectedSize = model.sizeBytes,
-                )
+                val url = inputData.getString(LocalModelRepository.KEY_URL)
+                    ?: model.sourceUrl
+                    ?: throw LocalModelException("The download link is missing.")
+                val token = readToken()
+                report.url = url
+                report.step = "pre-flight"
+                val plan = repository.resolveForDownload(url, token)
+                report.hops = plan.hops
+                plan.size?.takeIf { it > 0L }?.let { repository.updateSize(modelId, it) }
+                report.expectedSize = plan.size ?: model.sizeBytes
+                report.step = "download"
+                download(url, token, plan, report)
+                report.step = "verify"
+                verify(plan, report)
+                report.step = "gguf header"
+                finalize(model)
             }
-            finalize(model)
+            repository.reportFile(modelId).delete()
+            metaFile.delete()
+            runCatching { repository.tokenFile(modelId).delete() }
+            LocalTransferRegistry.clear(modelId)
             Result.success()
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 runCatching { partial.delete() }
+                runCatching { metaFile.delete() }
                 runCatching { repository.setStatus(modelId, "failed") }
             }
             LocalTransferRegistry.clear(modelId)
             throw ce
         } catch (t: Throwable) {
             Log.e(TAG, "Model transfer failed for $modelId", t)
-            withContext(Dispatchers.IO) {
+            writeReport(t, report)
+            withContext(NonCancellable) {
                 runCatching {
                     repository.setFailure(modelId, t.message ?: "The transfer failed.")
                 }
             }
             LocalTransferRegistry.clear(modelId)
             Result.failure()
-        } finally {
-            runCatching { repository.tokenFile(modelId).delete() }
         }
     }
 
-    private suspend fun download(url: String, token: String, etag: String?, expectedSize: Long) {
-        val start = if (partial.isFile) partial.length() else 0L
+    private sealed interface FetchResult {
+        data object Complete : FetchResult
+        data object AlreadyComplete : FetchResult
+        data object Restart : FetchResult
+    }
+
+    private suspend fun download(
+        url: String,
+        token: String,
+        plan: DownloadPlan,
+        report: TransferReport,
+    ) {
+        val expectedTotal = plan.size?.takeIf { it > 0L } ?: 0L
+        report.expectedSize = expectedTotal
         var attempt = 0
         while (true) {
             attempt++
-            val request = Request.Builder()
-                .url(url)
-                .apply {
-                    if (token.isNotEmpty()) header("Authorization", "Bearer $token")
-                    if (start > 0L && !etag.isNullOrBlank()) {
-                        header("Range", "bytes=$start-")
-                        header("If-Range", etag)
-                    } else if (start > 0L) {
-                        header("Range", "bytes=$start-")
-                    }
-                }
-                .get()
-                .build()
-            val response = container.downloadClient.newCall(request).execute()
-            response.use { resp ->
-                if (resp.code == 416 && attempt == 1) {
-                    partial.delete()
-                    return download(url, token, etag, expectedSize)
-                }
-                if (!resp.isSuccessful) {
-                    throw LocalModelException("Download failed (HTTP ${resp.code}).")
-                }
-                val resume = resp.code == 206 && start > 0L
-                val appendFrom = if (resume) start else 0L
-                if (!resume) partial.delete()
-                val contentLength = resp.body?.contentLength()?.takeIf { it > 0L } ?: -1L
-                val total = if (expectedSize > 0L) {
-                    expectedSize
-                } else {
-                    (resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull())
-                        ?: (appendFrom + contentLength).takeIf { contentLength > 0L }
-                        ?: 0L
-                }
-                val body = resp.body ?: throw LocalModelException("The server returned an empty file.")
-                partial.parentFile?.mkdirs()
-                FileOutputStream(partial, appendFrom > 0L).use { output ->
-                    copyWithProgress(
-                        input = body.byteStream(),
-                        output = output,
-                        modelId = modelId,
-                        already = appendFrom,
-                        total = total,
-                        name = target.nameWithoutExtension,
-                    )
-                }
-                val actual = partial.length()
-                if (expectedSize > 0L && actual < expectedSize) {
-                    throw LocalModelException("The download stopped early.")
-                }
-                val expectedHash = etag?.trim()?.trim('"')
-                if (expectedHash != null && ETAG_SHA256.matches(expectedHash)) {
-                    LocalTransferRegistry.update(
-                        TransferProgress(modelId, actual, actual, 0L, verifying = true),
-                    )
-                    val digest = sha256(partial)
-                    if (!digest.equals(expectedHash, ignoreCase = true)) {
-                        partial.delete()
-                        throw LocalModelException("The download was damaged in transit.")
-                    }
+            report.attempts = attempt
+            if (attempt > 3) throw LocalModelException("The download didn't finish. Try again.")
+            when (fetchOnce(url, token, expectedTotal, report)) {
+                FetchResult.Complete, FetchResult.AlreadyComplete -> return
+                FetchResult.Restart -> Unit
+            }
+        }
+    }
+
+    private suspend fun fetchOnce(
+        url: String,
+        token: String,
+        expectedTotal: Long,
+        report: TransferReport,
+    ): FetchResult {
+        val cleanUrl = url.substringBefore('?')
+        val meta = readMeta()
+        var start = if (partial.isFile) partial.length() else 0L
+        val resumeEtag = meta
+            ?.takeIf { start > 0L && it.url == cleanUrl && (expectedTotal == 0L || it.total == expectedTotal) }
+            ?.etag
+        if (start > 0L && resumeEtag == null) {
+            partial.delete()
+            start = 0L
+        }
+        report.resumeStarts.add(start)
+
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept-Encoding", "identity")
+            .apply {
+                if (token.isNotEmpty()) header("Authorization", "Bearer $token")
+                if (start > 0L) {
+                    header("Range", "bytes=$start-")
+                    if (!resumeEtag.isNullOrBlank()) header("If-Range", resumeEtag)
                 }
             }
+            .get()
+            .build()
+
+        val response = container.downloadClient.newCall(request).execute()
+        response.use { resp ->
+            report.hops = resp.reportHops()
+            if (resp.code == 416) {
+                if (expectedTotal > 0L && start == expectedTotal) return FetchResult.AlreadyComplete
+                partial.delete()
+                metaFile.delete()
+                report.step = "restart (HTTP 416)"
+                return FetchResult.Restart
+            }
+            if (resp.code != 200 && resp.code != 206) {
+                throw LocalModelException("Download failed (HTTP ${resp.code}).")
+            }
+            val encoding = resp.header("Content-Encoding")
+            if (encoding != null && !encoding.equals("identity", ignoreCase = true)) {
+                throw LocalModelException("The server sent compressed data.")
+            }
+
+            val contentRange = resp.header("Content-Range")
+            val rangeStart = contentRange
+                ?.substringAfter("bytes ", "")
+                ?.substringBefore('-')
+                ?.toLongOrNull()
+            val total = expectedTotal.takeIf { it > 0L }
+                ?: contentRange?.substringAfterLast('/', "")?.toLongOrNull()
+                ?: resp.body?.contentLength()?.takeIf { it > 0L }
+                ?: 0L
+
+            val appendFrom: Long
+            if (resp.code == 206) {
+                if (rangeStart != start) {
+                    partial.delete()
+                    metaFile.delete()
+                    report.step = "restart (Content-Range mismatch)"
+                    return FetchResult.Restart
+                }
+                appendFrom = rangeStart ?: 0L
+                if (appendFrom == 0L) partial.delete()
+            } else {
+                // A server that ignores Range or If-Range answers 200 with the
+                // whole file; anything already on disk must be dropped.
+                if (start > 0L) {
+                    partial.delete()
+                    report.step = "restart (Range ignored)"
+                }
+                appendFrom = 0L
+            }
+
+            writeMeta(cleanUrl, resp.header("ETag"), total)
+            val body = resp.body ?: throw LocalModelException("The server returned an empty file.")
+            partial.parentFile?.mkdirs()
+            FileOutputStream(partial, appendFrom > 0L).use { output ->
+                copyWithProgress(
+                    input = body.byteStream(),
+                    output = output,
+                    already = appendFrom,
+                    total = total,
+                    name = target.nameWithoutExtension,
+                )
+            }
+
+            report.partSize = partial.length()
+            if (total > 0L && report.partSize > total) {
+                partial.delete()
+                metaFile.delete()
+                report.step = "restart (file larger than expected)"
+                return FetchResult.Restart
+            }
+            return FetchResult.Complete
+        }
+    }
+
+    /**
+     * Hashes the finished `.part` file from disk, never while downloading, so
+     * the digest always covers every byte, including a resumed prefix.
+     */
+    private suspend fun verify(plan: DownloadPlan, report: TransferReport) {
+        val total = partial.length()
+        report.partSize = total
+        val expectedTotal = plan.size?.takeIf { it > 0L } ?: 0L
+        if (expectedTotal > 0L) {
+            if (total < expectedTotal) {
+                report.step = "size check"
+                throw LocalModelException(
+                    "Incomplete download (${formatBytes(total)} of ${formatBytes(expectedTotal)}).",
+                )
+            }
+            if (total > expectedTotal) {
+                partial.delete()
+                metaFile.delete()
+                report.step = "size check"
+                throw LocalModelException("The downloaded file was larger than expected. Try again.")
+            }
+        }
+        val expected = plan.sha256
+        report.expectedSha256 = expected
+        report.step = "hash"
+        if (expected == null) {
+            report.computedSha256 = null
+            report.step = "not verified"
             return
+        }
+        val computed = sha256(partial)
+        report.computedSha256 = computed
+        if (!computed.equals(expected, ignoreCase = true)) {
+            partial.delete()
+            metaFile.delete()
+            report.step = "hash comparison"
+            throw LocalModelException("Checksum mismatch. The file was not downloaded correctly.")
         }
     }
 
@@ -193,7 +351,6 @@ class ModelTransferWorker(
                 copyWithProgress(
                     input = source,
                     output = output,
-                    modelId = modelId,
                     already = 0L,
                     total = expectedSize,
                     name = target.nameWithoutExtension,
@@ -205,7 +362,6 @@ class ModelTransferWorker(
     private suspend fun copyWithProgress(
         input: InputStream,
         output: FileOutputStream,
-        modelId: String,
         already: Long,
         total: Long,
         name: String,
@@ -251,12 +407,41 @@ class ModelTransferWorker(
             partial.copyTo(target, overwrite = true)
             partial.delete()
         }
+        metaFile.delete()
         val metadata = runCatching { GgufReader.read(target) }.getOrElse {
             target.delete()
-            throw LocalModelException("Not a valid GGUF file")
+            throw LocalModelException("Not a valid GGUF file.")
         }
         repository.applyMetadata(model.id, metadata)
         LocalTransferRegistry.clear(model.id)
+    }
+
+    private fun readMeta(): PartMeta? = runCatching {
+        if (!metaFile.isFile) return@runCatching null
+        KnoxJson.decodeFromString<PartMeta>(metaFile.readText())
+    }.getOrNull()
+
+    private fun writeMeta(url: String, etag: String?, total: Long) {
+        runCatching {
+            metaFile.writeText(KnoxJson.encodeToString(PartMeta(url, etag, total)))
+        }
+    }
+
+    private fun writeReport(cause: Throwable, report: TransferReport) {
+        report.error = cause.message ?: cause.javaClass.simpleName
+        val onDisk = runCatching {
+            when {
+                target.isFile -> target.length()
+                partial.isFile -> partial.length()
+                else -> 0L
+            }
+        }.getOrDefault(0L)
+        if (onDisk > 0L) report.partSize = onDisk
+        runCatching {
+            val file = container.localModelRepository.reportFile(modelId)
+            file.parentFile?.mkdirs()
+            file.writeText(report.render())
+        }
     }
 
     private fun readToken(): String {
@@ -264,7 +449,7 @@ class ModelTransferWorker(
         if (!file.isFile) return ""
         val encrypted = runCatching { file.readText() }.getOrDefault("")
         if (encrypted.isBlank()) return ""
-        return container.crypto.decrypt(encrypted)
+        return runCatching { container.crypto.decrypt(encrypted) }.getOrDefault("")
     }
 
     private fun notificationManager(): NotificationManager =
@@ -297,24 +482,35 @@ class ModelTransferWorker(
         }
     }
 
-    private fun sha256(file: File): String {
+    private suspend fun sha256(file: File): String = withContext(Dispatchers.IO) {
         val digest = MessageDigest.getInstance("SHA-256")
+        val total = file.length()
+        var done = 0L
+        var lastUpdate = 0L
         file.inputStream().use { input ->
-            val buffer = ByteArray(128 * 1024)
+            val buffer = ByteArray(1024 * 1024)
             while (true) {
+                if (isStopped) throw CancellationException("Transfer cancelled")
                 val read = input.read(buffer)
                 if (read < 0) break
                 digest.update(buffer, 0, read)
+                done += read
+                val now = System.currentTimeMillis()
+                if (now - lastUpdate >= 250L || done == total) {
+                    lastUpdate = now
+                    LocalTransferRegistry.update(
+                        TransferProgress(modelId, done, total, 0L, verifying = true),
+                    )
+                }
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     companion object {
         private const val TAG = "ModelTransfer"
         private const val CHANNEL_ID = "model_downloads"
         private const val NOTIFICATION_ID = 4101
-        private val ETAG_SHA256 = Regex("^[0-9a-fA-F]{64}$")
     }
 }
 

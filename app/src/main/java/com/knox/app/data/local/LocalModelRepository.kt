@@ -45,6 +45,16 @@ class LocalModelRepository(
 
     fun partialFile(id: String): File = File(File(context.filesDir, "llama/models"), "$id.gguf.part")
 
+    fun partMetaFile(id: String): File = File(File(context.filesDir, "llama/models"), "$id.gguf.part.meta")
+
+    fun reportFile(id: String): File = File(File(context.filesDir, "llama/models"), "$id.gguf.report.txt")
+
+    fun hasReport(id: String): Boolean = reportFile(id).isFile
+
+    suspend fun readReport(id: String): String = withContext(Dispatchers.IO) {
+        runCatching { reportFile(id).readText().take(8_000) }.getOrDefault("")
+    }
+
     fun tokenFile(id: String): File = File(File(context.filesDir, "llama/tokens"), "$id.token")
 
     fun freeStorageBytes(): Long = runCatching { context.filesDir.usableSpace }.getOrDefault(0L)
@@ -54,6 +64,8 @@ class LocalModelRepository(
         if (llama.isRunningModel(model.id)) llama.stop()
         runCatching { modelFile(model.id).delete() }
         runCatching { partialFile(model.id).delete() }
+        runCatching { partMetaFile(model.id).delete() }
+        runCatching { reportFile(model.id).delete() }
         runCatching { tokenFile(model.id).delete() }
         dao.delete(model.id)
         val current = settingsRepository.settings.first()
@@ -108,12 +120,12 @@ class LocalModelRepository(
         if (dao.findBySourceUrl(url) != null) throw LocalModelException("Already added.")
 
         val token = accessToken.trim().takeIf { it.isNotEmpty() && isHuggingFace(url) }.orEmpty()
-        val head = resolveRemote(url, token)
-        val size = head.size
+        val plan = resolveRemote(url, token)
+        val size = plan.size
         if (size == null || size <= 0L) {
             throw LocalModelException("Couldn't read the file size from that link.")
         }
-        if (dao.findDuplicate(head.fileName, size) != null) throw LocalModelException("Already added.")
+        if (dao.findDuplicate(plan.fileName, size) != null) throw LocalModelException("Already added.")
         val free = freeStorageBytes()
         if (free > 0L && free < size + 256L * 1024 * 1024) {
             throw LocalModelException("Not enough free storage for this model.")
@@ -122,19 +134,18 @@ class LocalModelRepository(
             throw MeteredDownloadException(size)
         }
         val id = UUID.randomUUID().toString()
-        val display = head.fileName.removeSuffix(".gguf").replace('_', ' ').trim()
-            .ifBlank { "Local model" }
+        val display = plan.fileName.removeSuffix(".gguf").trim().ifBlank { "Local model" }
         val model = LocalModelEntity(
             id = id,
             displayName = display,
-            fileName = head.fileName,
+            fileName = plan.fileName,
             sizeBytes = size,
             sourceType = "link",
             sourceUrl = url,
             status = "downloading",
             addedAt = System.currentTimeMillis(),
-            quantization = quantizationFromFileName(head.fileName),
-            etag = head.etag,
+            quantization = quantizationFromFileName(plan.fileName),
+            etag = plan.etag,
         )
         File(context.filesDir, "llama/models").mkdirs()
         if (token.isNotEmpty()) {
@@ -145,7 +156,7 @@ class LocalModelRepository(
             }
         }
         dao.upsert(model)
-        enqueue(model, workDataOf(KEY_ETAG to head.etag))
+        enqueue(model, workDataOf())
         model
     }
 
@@ -188,8 +199,7 @@ class LocalModelRepository(
         val id = UUID.randomUUID().toString()
         val model = LocalModelEntity(
             id = id,
-            displayName = fileName.removeSuffix(".gguf").replace('_', ' ').trim()
-                .ifBlank { "Local model" },
+            displayName = fileName.removeSuffix(".gguf").trim().ifBlank { "Local model" },
             fileName = fileName,
             sizeBytes = size,
             sourceType = "file",
@@ -206,11 +216,20 @@ class LocalModelRepository(
     suspend fun retry(model: LocalModelEntity) {
         if (model.sourceType == "link" && !model.sourceUrl.isNullOrBlank()) {
             dao.upsert(model.copy(status = "downloading", errorMessage = null))
-            enqueue(model, workDataOf(KEY_ETAG to (model.etag ?: "")))
+            enqueue(model, workDataOf())
         } else {
             throw LocalModelException("Pick the file again to retry the import.")
         }
     }
+
+    suspend fun updateSize(id: String, size: Long) {
+        val model = dao.getById(id) ?: return
+        if (size > 0L && model.sizeBytes != size) dao.upsert(model.copy(sizeBytes = size))
+    }
+
+    /** Re-reads the remote headers; the worker does this at the start of every run. */
+    suspend fun resolveForDownload(url: String, token: String): DownloadPlan =
+        withContext(Dispatchers.IO) { resolveRemote(url, token) }
 
     fun cancel(model: LocalModelEntity) {
         WorkManager.getInstance(context).cancelUniqueWork(workName(model.id))
@@ -297,49 +316,63 @@ class LocalModelRepository(
         )
     }
 
-    private data class RemoteInfo(val fileName: String, val size: Long?, val etag: String?)
-
-    private fun resolveRemote(url: String, token: String): RemoteInfo {
-        val headers = mutableMapOf<String, String>()
-        if (token.isNotEmpty() && isHuggingFace(url)) headers["Authorization"] = "Bearer $token"
+    /**
+     * Reads the size, file name and (when present) the SHA-256 of a remote
+     * GGUF. The SHA-256 only comes from the first hop's `X-Linked-Etag`: on
+     * Hugging Face the last hop is a CDN whose ETag is not a hash of the bytes.
+     * Redirects are followed, so the chain is walked through `priorResponse`.
+     */
+    private fun resolveRemote(url: String, token: String): DownloadPlan {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Accept-Encoding", "identity")
+            .apply {
+                if (token.isNotEmpty() && isHuggingFace(url)) {
+                    header("Authorization", "Bearer $token")
+                }
+            }
         val head = runCatching {
-            val request = Request.Builder()
-                .url(url)
-                .head()
-                .apply { headers.forEach { (key, value) -> header(key, value) } }
-                .build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@use null
-                RemoteInfo(
-                    fileName = fileNameOf(response.header("Content-Disposition"), url),
-                    size = response.header("Content-Length")?.toLongOrNull()
-                        ?: response.header("X-Linked-Size")?.toLongOrNull(),
-                    etag = response.header("X-Linked-Etag") ?: response.header("ETag"),
-                )
+            client.newCall(builder.head().build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw LocalModelException("Download failed (HTTP ${response.code}).")
+                }
+                response.toPlan(url)
             }
         }.getOrNull()
-        if (head != null && head.size != null && head.size > 0L &&
-            head.fileName.endsWith(".gguf", ignoreCase = true)
-        ) {
-            return head
+        if (head != null && (head.size ?: 0L) > 0L) return head
+
+        val ranged = builder.get().header("Range", "bytes=0-0").build()
+        return client.newCall(ranged).execute().use { response ->
+            if (!response.isSuccessful && response.code != 416) {
+                throw LocalModelException("Download failed (HTTP ${response.code}).")
+            }
+            response.toPlan(url)
         }
-        val request = Request.Builder()
-            .url(url)
-            .header("Range", "bytes=0-0")
-            .apply { headers.forEach { (key, value) -> header(key, value) } }
-            .get()
-            .build()
-        return client.newCall(request).execute().use { response ->
-            val range = response.header("Content-Range")
-            val size = range?.substringAfterLast('/', "")?.toLongOrNull()
-                ?: response.header("X-Linked-Size")?.toLongOrNull()
-                ?: response.header("Content-Length")?.toLongOrNull()
-            RemoteInfo(
-                fileName = fileNameOf(response.header("Content-Disposition"), url),
-                size = size,
-                etag = response.header("X-Linked-Etag") ?: response.header("ETag"),
-            )
+    }
+
+    private fun okhttp3.Response.toPlan(url: String): DownloadPlan {
+        val chain = mutableListOf<okhttp3.Response>()
+        var cursor: okhttp3.Response? = this
+        while (cursor != null) {
+            chain.add(cursor)
+            cursor = cursor.priorResponse
         }
+        val ordered = chain.asReversed()
+        val first = ordered.first()
+        val last = ordered.last()
+        val size = first.header("X-Linked-Size")?.toLongOrNull()
+            ?: last.header("Content-Range")?.substringAfterLast('/', "")?.toLongOrNull()
+            ?: last.header("Content-Length")?.toLongOrNull()
+        return DownloadPlan(
+            fileName = fileNameOf(
+                last.header("Content-Disposition") ?: first.header("Content-Disposition"),
+                url,
+            ),
+            size = size?.takeIf { it > 0L },
+            sha256 = normalizeSha256(first.header("X-Linked-Etag")),
+            etag = last.header("ETag")?.trim()?.takeIf { it.isNotEmpty() },
+            hops = reportHops(),
+        )
     }
 
     private fun normalizeLink(raw: String): String {
@@ -404,7 +437,6 @@ class LocalModelRepository(
         const val KEY_ID = "modelId"
         const val KEY_SOURCE_TYPE = "sourceType"
         const val KEY_URL = "url"
-        const val KEY_ETAG = "etag"
         const val KEY_URI = "uri"
 
         private val SHARD_PATTERN = Regex("-\\d{5}-of-\\d{5}\\.gguf$", RegexOption.IGNORE_CASE)

@@ -285,6 +285,29 @@ fun KnoxBottomSheet(
 }
 
 /**
+ * Standard content body for [KnoxBottomSheet]. The sheet already applies the
+ * horizontal/bottom safe insets to its surface, so this adds the side margin
+ * that keeps text and buttons off the screen edge (in landscape the inset and
+ * this padding add up).
+ *
+ * Sheets that already pad their content themselves (Model Settings) should not
+ * wrap it in this.
+ */
+@Composable
+fun KnoxSheetBody(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 16.dp),
+        content = content,
+    )
+}
+
+/**
  * Anchored dropdown. Uses a Popup window (unavoidable for an anchored overlay)
  * with a position provider that keeps it fully inside the screen minus the
  * status bar, navigation bar and IME insets, and caps its max height.
