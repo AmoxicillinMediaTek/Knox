@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.runtime.Composable
@@ -53,6 +55,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -432,10 +435,15 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
             } else {
                 null
             }
-            if (webSearch != null) {
-                WebSearchBody(webSearch)
+            val webFetch = if (call.name == "web_fetch" && status != "error") {
+                parseWebFetchOutput(result?.content.orEmpty())
             } else {
-                Column(
+                null
+            }
+            when {
+                webFetch != null -> WebFetchBody(webFetch)
+                webSearch != null -> WebSearchBody(webSearch)
+                else -> Column(
                     Modifier
                         .fillMaxWidth()
                         .heightIn(max = 240.dp)
@@ -612,9 +620,122 @@ private fun openWebUrl(context: Context, url: String) {
     }
 }
 
+/* -------------------------------------------------------------- web fetch */
+
+private data class WebFetchView(
+    val title: String,
+    val url: String,
+    val statusCode: Int,
+    val contentType: String,
+    val content: String,
+    val startIndex: Int,
+    val totalChars: Int,
+    val truncated: Boolean,
+    val note: String,
+)
+
+/** Parses the stored web_fetch JSON, or returns null for errors and bad JSON. */
+private fun parseWebFetchOutput(text: String): WebFetchView? {
+    if (text.isBlank()) return null
+    val obj = runCatching { KnoxJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
+    if (obj.containsKey("error")) return null
+    if (obj["tool"].asString() != "web_fetch") return null
+    val url = obj["final_url"].asString() ?: obj["url"].asString().orEmpty()
+    return WebFetchView(
+        title = obj["title"].asString().orEmpty().trim(),
+        url = url,
+        statusCode = obj["status_code"].asString()?.toIntOrNull() ?: 0,
+        contentType = obj["content_type"].asString().orEmpty(),
+        content = obj["content"].asString().orEmpty(),
+        startIndex = obj["start_index"].asString()?.toIntOrNull() ?: 0,
+        totalChars = obj["total_chars"].asString()?.toIntOrNull() ?: 0,
+        truncated = obj["truncated"].asString() == "true",
+        note = obj["note"].asString().orEmpty().trim(),
+    )
+}
+
+@Composable
+private fun WebFetchBody(view: WebFetchView) {
+    val colors = KnoxTheme.colors
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth()) {
+        if (view.title.isNotBlank()) {
+            KText(
+                view.title,
+                color = colors.textPrimary,
+                style = KnoxTheme.typography.body.copy(
+                    fontSize = scaledSp(14f),
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+        KText(
+            view.url,
+            color = Color(0xFF4D6BFE),
+            style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f)),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.clickable { openWebUrl(context, view.url) },
+        )
+        Spacer(Modifier.height(2.dp))
+        val meta = buildString {
+            append("HTTP ").append(view.statusCode)
+            if (view.contentType.isNotBlank()) append(" · ").append(view.contentType)
+            append(" · ").append(formatCount(view.totalChars)).append(" chars")
+        }
+        KText(
+            meta,
+            color = colors.textSecondary,
+            style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+        )
+        if (view.truncated) {
+            val end = view.startIndex + view.content.length
+            KText(
+                "Showing characters ${formatCount(view.startIndex)} to ${formatCount(end)}",
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+            )
+        }
+        if (view.content.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            SelectionContainer {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    KText(
+                        view.content,
+                        color = colors.textSecondary,
+                        style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+                    )
+                }
+            }
+        }
+        if (view.note.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            KText(
+                view.note,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(
+                    fontSize = scaledSp(13f),
+                    fontStyle = FontStyle.Italic,
+                ),
+            )
+        }
+    }
+}
+
+private fun formatCount(value: Int): String = String.format(Locale.US, "%,d", value)
+
 private fun toolIcon(name: String): ImageVector = when (name) {
     "bash" -> Icons.Outlined.Terminal
     "web_search" -> Icons.Outlined.Search
+    "web_fetch" -> Icons.Outlined.Public
     else -> Icons.Outlined.Description
 }
 
@@ -637,6 +758,14 @@ private fun toolLabel(call: ToolCallInfo, status: String): String {
             }
             prefix + query.take(80)
         }
+        "web_fetch" -> {
+            val url = fetchArg(args)
+            when (status) {
+                "running" -> "Fetching: " + fetchHost(url)
+                "cancelled" -> "Cancelled: " + fetchHost(url)
+                else -> "Fetched: " + middleEllipsis(fetchTitle(url), 64)
+            }
+        }
         "write" -> "Wrote ${path ?: "file"}"
         "read" -> "Read ${path ?: "file"}"
         "edit" -> "Edited ${path ?: "file"}"
@@ -652,7 +781,29 @@ private fun describeArgs(call: ToolCallInfo): String = when (call.name) {
         val query = (args?.get("query") ?: args?.get("q") ?: args?.get("search_query")).asString()
         if (query.isNullOrBlank()) call.arguments else "Search: $query"
     }
+    "web_fetch" -> {
+        val url = fetchArg(parseArgs(call.arguments))
+        if (url.isBlank()) call.arguments else "Fetch: $url"
+    }
     else -> call.arguments
+}
+
+private fun fetchArg(args: JsonObject?): String =
+    (args?.get("url") ?: args?.get("uri") ?: args?.get("link") ?: args?.get("target_url"))
+        .asString()
+        .orEmpty()
+        .trim()
+
+private fun fetchHost(url: String): String {
+    val host = runCatching { Uri.parse(url).host }.getOrNull().orEmpty()
+    return host.ifBlank { url }
+}
+
+private fun fetchTitle(url: String): String {
+    val uri = runCatching { Uri.parse(url) }.getOrNull()
+    val host = uri?.host.orEmpty()
+    if (host.isEmpty()) return url
+    return host + uri?.path.orEmpty()
 }
 
 /* --------------------------------------------------------- file cards */

@@ -13,16 +13,18 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 
 /**
- * The six agent tools. File and shell tools are scoped to a single chat
- * workspace; web_search is independent of it and of Alpine. Arguments are
- * parsed leniently (fenced JSON, unknown keys, `cmd` alias) and errors shown to
- * the model are short and actionable, never internal class names.
+ * The seven agent tools. File and shell tools are scoped to a single chat
+ * workspace; web_search and web_fetch are independent of it and of Alpine.
+ * Arguments are parsed leniently (fenced JSON, unknown keys, `cmd` alias) and
+ * errors shown to the model are short and actionable, never internal class
+ * names.
  */
 class AgentTools(
     private val workspaceRoot: File,
     private val shell: BashExecutor,
     private val json: Json,
     private val webSearchClient: WebSearchClient,
+    private val webFetchClient: WebFetchClient,
 ) {
 
     data class ToolResult(
@@ -98,6 +100,26 @@ class AgentTools(
                     val limit = maxResults.coerceIn(1, 10)
                     val capped = query.take(400)
                     val output = webSearchClient.search(capped, limit)
+                    val failed = runCatching {
+                        org.json.JSONObject(output).has("error")
+                    }.getOrDefault(false)
+                    ToolResult(if (failed) "error" else "ok", output)
+                }
+
+                "web_fetch" -> {
+                    val url = (
+                        args.string("url") ?: args.string("uri") ?: args.string("link")
+                            ?: args.string("target_url")
+                        )
+                        ?.trim()
+                        .orEmpty()
+                    if (url.isEmpty()) return@withContext emptyArguments(toolName)
+                    val maxChars = (args.int("max_chars") ?: args.int("maxChars") ?: 8000)
+                        .coerceIn(500, 16_000)
+                    val startIndex = (args.int("start_index") ?: args.int("startIndex") ?: 0)
+                        .coerceAtLeast(0)
+                    val includeLinks = args.bool("include_links") ?: args.bool("includeLinks") ?: false
+                    val output = webFetchClient.fetch(url, maxChars, startIndex, includeLinks)
                     val failed = runCatching {
                         org.json.JSONObject(output).has("error")
                     }.getOrDefault(false)
@@ -310,6 +332,7 @@ class AgentTools(
         "edit" -> "{\"path\":\"notes.txt\",\"oldText\":\"a\",\"newText\":\"b\"}"
         "present_files" -> "{\"paths\":[\"report.pdf\"]}"
         "web_search" -> "{\"query\":\"kotlin coroutines\"}"
+        "web_fetch" -> "{\"url\":\"https://example.com\"}"
         else -> "{}"
     }
 

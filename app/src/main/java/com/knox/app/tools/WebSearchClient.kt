@@ -5,24 +5,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 /**
  * DuckDuckGo web search with no API key. The Instant Answer API supplies the
@@ -131,8 +124,8 @@ class WebSearchClient(baseClient: OkHttpClient) {
         val request = Request.Builder()
             .url(endpoint)
             .post(FormBody.Builder().add("q", query).build())
-            .header("User-Agent", USER_AGENT)
-            .header("Accept-Language", ACCEPT_LANGUAGE)
+            .header("User-Agent", WebHttp.USER_AGENT)
+            .header("Accept-Language", WebHttp.ACCEPT_LANGUAGE)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .build()
         return try {
@@ -168,8 +161,8 @@ class WebSearchClient(baseClient: OkHttpClient) {
         val request = Request.Builder()
             .url(url)
             .get()
-            .header("User-Agent", USER_AGENT)
-            .header("Accept-Language", ACCEPT_LANGUAGE)
+            .header("User-Agent", WebHttp.USER_AGENT)
+            .header("Accept-Language", WebHttp.ACCEPT_LANGUAGE)
             .header("Accept", "application/json")
             .build()
         return try {
@@ -191,31 +184,8 @@ class WebSearchClient(baseClient: OkHttpClient) {
     }
 
     private suspend fun execute(request: Request): HttpResponse {
-        val call = client.newCall(request)
-        return suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation { call.cancel() }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isCancelled) return
-                    continuation.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (continuation.isCancelled) {
-                        response.close()
-                        return
-                    }
-                    runCatching {
-                        response.use {
-                            HttpResponse(it.code, it.body?.string().orEmpty())
-                        }
-                    }.onSuccess { continuation.resume(it) }
-                        .onFailure {
-                            if (!continuation.isCancelled) continuation.resumeWithException(it)
-                        }
-                }
-            })
-        }
+        val response = WebHttp.execute(client.newCall(request))
+        return response.use { HttpResponse(it.code, it.body?.string().orEmpty()) }
     }
 
     /** Keeps request starts at least one second apart across the app. */
@@ -315,11 +285,6 @@ class WebSearchClient(baseClient: OkHttpClient) {
         const val HTML_ENDPOINT = "https://html.duckduckgo.com/html/"
         const val LITE_ENDPOINT = "https://lite.duckduckgo.com/lite/"
         const val INSTANT_ANSWER_ENDPOINT = "https://api.duckduckgo.com/?q="
-
-        const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-        const val ACCEPT_LANGUAGE = "en-US,en;q=0.8"
 
         const val MIN_REQUEST_INTERVAL_MS = 1_000L
         const val CACHE_TTL_MS = 10 * 60 * 1_000L
