@@ -13,14 +13,16 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 
 /**
- * The five agent tools, scoped to a single chat workspace. Arguments are parsed
- * leniently (fenced JSON, unknown keys, `cmd` alias) and errors shown to the
- * model are short and actionable, never internal class names.
+ * The six agent tools. File and shell tools are scoped to a single chat
+ * workspace; web_search is independent of it and of Alpine. Arguments are
+ * parsed leniently (fenced JSON, unknown keys, `cmd` alias) and errors shown to
+ * the model are short and actionable, never internal class names.
  */
 class AgentTools(
     private val workspaceRoot: File,
     private val shell: BashExecutor,
     private val json: Json,
+    private val webSearchClient: WebSearchClient,
 ) {
 
     data class ToolResult(
@@ -85,6 +87,21 @@ class AgentTools(
                         ?: return@withContext missing("paths")
                     if (paths.isEmpty()) return@withContext missing("paths")
                     presentFiles(paths)
+                }
+
+                "web_search" -> {
+                    val query = (args.string("query") ?: args.string("q") ?: args.string("search_query"))
+                        ?.trim()
+                        .orEmpty()
+                    if (query.isEmpty()) return@withContext emptyArguments(toolName)
+                    val maxResults = args.int("max_results") ?: args.int("maxResults") ?: 5
+                    val limit = maxResults.coerceIn(1, 10)
+                    val capped = query.take(400)
+                    val output = webSearchClient.search(capped, limit)
+                    val failed = runCatching {
+                        org.json.JSONObject(output).has("error")
+                    }.getOrDefault(false)
+                    ToolResult(if (failed) "error" else "ok", output)
                 }
 
                 else -> ToolResult("error", "Unknown tool: $toolName", argsError = true)
@@ -292,6 +309,7 @@ class AgentTools(
         "write" -> "{\"path\":\"notes.txt\",\"content\":\"hello\"}"
         "edit" -> "{\"path\":\"notes.txt\",\"oldText\":\"a\",\"newText\":\"b\"}"
         "present_files" -> "{\"paths\":[\"report.pdf\"]}"
+        "web_search" -> "{\"query\":\"kotlin coroutines\"}"
         else -> "{}"
     }
 

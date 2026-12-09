@@ -92,10 +92,18 @@ The project is built in CI; you do not need a local Android SDK.
 ## Agent tools and Alpine Linux
 
 Each chat gets its own workspace folder (`filesDir/workspaces/<title>-<chatId>`).
-The model can call `bash`, `read`, `write`, `edit` and `present_files`; only the
-chat's workspace is bind-mounted at `/workspace` inside Alpine, so other chats,
-the database and API keys are unreachable. The `cd` guard is best effort; the
-hard guarantee is that nothing but the chat workspace is mounted.
+The model can call `bash`, `read`, `write`, `edit`, `present_files` and
+`web_search`; only the chat's workspace is bind-mounted at `/workspace` inside
+Alpine, so other chats, the database and API keys are unreachable. The `cd`
+guard is best effort; the hard guarantee is that nothing but the chat workspace
+is mounted.
+
+### Web search
+
+`web_search` needs no API key and no Alpine install. Queries are sent to
+DuckDuckGo (the HTML result pages and its Instant Answer API); nothing else from
+the chat or the app is sent. The app keeps a short-lived in-memory cache of the
+last few queries and sends at most one search at a time.
 
 Alpine (minirootfs) is downloaded on demand from `dl-cdn.alpinelinux.org`,
 verified by SHA-256 and extracted with Apache Commons Compress. Commands run

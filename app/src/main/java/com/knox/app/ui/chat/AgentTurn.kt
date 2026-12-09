@@ -1,5 +1,8 @@
 package com.knox.app.ui.chat
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,6 +32,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -49,6 +53,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -74,6 +79,7 @@ import com.knox.app.util.toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
@@ -398,7 +404,7 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
             KnoxIcon(toolIcon(call.name), null, Modifier.size(18.dp), colors.textSecondary)
             Spacer(Modifier.width(8.dp))
             KText(
-                toolLabel(call),
+                toolLabel(call, status),
                 color = colors.textSecondary,
                 style = KnoxTheme.typography.secondary,
                 maxLines = 1,
@@ -421,26 +427,35 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
         }
 
         if (expanded) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 240.dp)
-                    .verticalScroll(rememberScrollState())
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFF1C1C1C))
-                    .padding(10.dp),
-            ) {
-                BasicText(
-                    text = describeArgs(call),
-                    style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textSecondary),
-                )
-                val output = result?.content.orEmpty()
-                if (output.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
+            val webSearch = if (call.name == "web_search" && status != "error") {
+                parseWebSearchOutput(result?.content.orEmpty())
+            } else {
+                null
+            }
+            if (webSearch != null) {
+                WebSearchBody(webSearch)
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                        .verticalScroll(rememberScrollState())
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF1C1C1C))
+                        .padding(10.dp),
+                ) {
                     BasicText(
-                        text = output,
-                        style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textPrimary),
+                        text = describeArgs(call),
+                        style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textSecondary),
                     )
+                    val output = result?.content.orEmpty()
+                    if (output.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        BasicText(
+                            text = output,
+                            style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textPrimary),
+                        )
+                    }
                 }
             }
             val alpineMissing = call.name == "bash" && status != "running" &&
@@ -453,14 +468,175 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
     }
 }
 
-private fun toolIcon(name: String): ImageVector =
-    if (name == "bash") Icons.Outlined.Terminal else Icons.Outlined.Description
+/* ------------------------------------------------------------- web search */
 
-private fun toolLabel(call: ToolCallInfo): String {
+private data class WebSearchItem(val title: String, val url: String, val snippet: String)
+
+private data class WebSearchView(
+    val abstractText: String,
+    val sourceUrl: String,
+    val note: String,
+    val results: List<WebSearchItem>,
+)
+
+/** Parses the stored web_search JSON, or returns null for errors and bad JSON. */
+private fun parseWebSearchOutput(text: String): WebSearchView? {
+    if (text.isBlank()) return null
+    val obj = runCatching { KnoxJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
+    if (obj.containsKey("error")) return null
+    if (obj["tool"].asString() != "web_search") return null
+    val array = obj["results"] as? JsonArray
+    val results = array?.mapNotNull { element ->
+        val item = element as? JsonObject ?: return@mapNotNull null
+        val title = item["title"].asString().orEmpty().trim()
+        val url = item["url"].asString().orEmpty().trim()
+        if (title.isEmpty() || url.isEmpty()) return@mapNotNull null
+        WebSearchItem(title, url, item["snippet"].asString().orEmpty().trim())
+    } ?: emptyList()
+    return WebSearchView(
+        abstractText = obj["abstract"].asString().orEmpty().trim(),
+        sourceUrl = obj["source_url"].asString().orEmpty().trim(),
+        note = obj["note"].asString().orEmpty().trim(),
+        results = results,
+    )
+}
+
+@Composable
+private fun WebSearchBody(view: WebSearchView) {
+    val colors = KnoxTheme.colors
+    val context = LocalContext.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(max = 320.dp)
+            .verticalScroll(rememberScrollState())
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF1C1C1C))
+            .padding(10.dp),
+    ) {
+        if (view.abstractText.isNotBlank()) {
+            KText(
+                view.abstractText,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+            )
+            val sourceHost = hostOf(view.sourceUrl)
+            if (sourceHost.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                KText(
+                    sourceHost,
+                    color = Color(0xFF4D6BFE),
+                    style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f)),
+                )
+            }
+            if (view.results.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+        view.results.forEachIndexed { index, item ->
+            if (index > 0) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(colors.border))
+            }
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { openWebUrl(context, item.url) }
+                    .padding(vertical = 6.dp),
+            ) {
+                KText(
+                    item.title,
+                    color = colors.textPrimary,
+                    style = KnoxTheme.typography.body.copy(
+                        fontSize = scaledSp(14f),
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val host = hostOf(item.url)
+                if (host.isNotBlank()) {
+                    KText(
+                        host,
+                        color = Color(0xFF4D6BFE),
+                        style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f)),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (item.snippet.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    KText(
+                        item.snippet,
+                        color = colors.textSecondary,
+                        style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        val fallbackNote = view.note.ifBlank {
+            if (view.results.isEmpty() && view.abstractText.isBlank()) {
+                "No results found. Try different keywords."
+            } else {
+                ""
+            }
+        }
+        if (fallbackNote.isNotBlank()) {
+            KText(
+                fallbackNote,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+            )
+        }
+    }
+}
+
+private fun hostOf(url: String): String {
+    val value = url.trim()
+    if (value.isEmpty()) return ""
+    return runCatching { Uri.parse(value).host.orEmpty() }
+        .getOrDefault("")
+        .removePrefix("www.")
+}
+
+private fun openWebUrl(context: Context, url: String) {
+    val value = url.trim()
+    val lower = value.lowercase(Locale.US)
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(value)))
+    } catch (t: Throwable) {
+        // No browser installed; ignore.
+    }
+}
+
+private fun toolIcon(name: String): ImageVector = when (name) {
+    "bash" -> Icons.Outlined.Terminal
+    "web_search" -> Icons.Outlined.Search
+    else -> Icons.Outlined.Description
+}
+
+private fun toolLabel(call: ToolCallInfo, status: String): String {
     val args = parseArgs(call.arguments)
     val path = args?.get("path").asString()
     return when (call.name) {
         "bash" -> "Ran: " + (args?.get("command").asString() ?: call.arguments).replace('\n', ' ').take(60)
+        "web_search" -> {
+            val query = (args?.get("query") ?: args?.get("q") ?: args?.get("search_query"))
+                .asString()
+                ?.replace('\n', ' ')
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: call.arguments.replace('\n', ' ').trim()
+            val prefix = when (status) {
+                "running" -> "Searching: "
+                "cancelled" -> "Cancelled: "
+                else -> "Searched: "
+            }
+            prefix + query.take(80)
+        }
         "write" -> "Wrote ${path ?: "file"}"
         "read" -> "Read ${path ?: "file"}"
         "edit" -> "Edited ${path ?: "file"}"
@@ -471,6 +647,11 @@ private fun toolLabel(call: ToolCallInfo): String {
 
 private fun describeArgs(call: ToolCallInfo): String = when (call.name) {
     "bash" -> "$ " + (parseArgs(call.arguments)?.get("command").asString() ?: call.arguments)
+    "web_search" -> {
+        val args = parseArgs(call.arguments)
+        val query = (args?.get("query") ?: args?.get("q") ?: args?.get("search_query")).asString()
+        if (query.isNullOrBlank()) call.arguments else "Search: $query"
+    }
     else -> call.arguments
 }
 

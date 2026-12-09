@@ -21,6 +21,7 @@ import com.knox.app.data.repo.ProviderRepository
 import com.knox.app.linux.AlpineManager
 import com.knox.app.linux.AlpineShell
 import com.knox.app.linux.ProotLauncher
+import com.knox.app.tools.WebSearchClient
 import com.knox.app.vm.ChatViewModel
 import com.knox.app.vm.ProvidersViewModel
 import com.knox.app.vm.SettingsViewModel
@@ -55,6 +56,7 @@ class AppContainer(context: Context) {
         .build()
 
     val chatApi: ChatApi = ChatApi(httpClient, KnoxJson)
+    val webSearchClient: WebSearchClient = WebSearchClient(httpClient)
     val providerRepository: ProviderRepository =
         ProviderRepository(database.providerDao(), database.modelDao(), crypto, chatApi)
     val chatRepository: ChatRepository =
@@ -75,7 +77,7 @@ class AppContainer(context: Context) {
     val chatViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            ChatViewModel(chatRepository, providerRepository, settingsRepository, alpineShell, appScope) as T
+            ChatViewModel(chatRepository, providerRepository, settingsRepository, alpineShell, appScope, webSearchClient) as T
     }
 
     val providersViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {

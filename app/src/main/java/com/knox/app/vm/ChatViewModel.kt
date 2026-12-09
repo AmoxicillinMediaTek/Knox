@@ -27,6 +27,7 @@ import com.knox.app.data.repo.ProviderRepository
 import com.knox.app.data.repo.TurnFailure
 import com.knox.app.tools.AgentTools
 import com.knox.app.tools.BashExecutor
+import com.knox.app.tools.WebSearchClient
 import com.knox.app.util.ThinkingParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +80,7 @@ class ChatViewModel(
     private val settingsRepository: SettingsRepository,
     private val shell: BashExecutor,
     private val appScope: kotlinx.coroutines.CoroutineScope,
+    private val webSearchClient: WebSearchClient,
 ) : ViewModel() {
 
     val chats: StateFlow<List<ChatEntity>> = chatRepository.observeChats()
@@ -285,7 +287,7 @@ class ChatViewModel(
             _streaming.value = StreamingState()
             return
         }
-        val tools = AgentTools(workspace, shell, KnoxJson)
+        val tools = AgentTools(workspace, shell, KnoxJson, webSearchClient)
 
         RequestLog.beginTurn()
         var rounds = 0
@@ -579,7 +581,7 @@ class ChatViewModel(
 
     private fun parseTextToolCalls(blocks: List<String>): List<ToolCall> {
         if (blocks.isEmpty()) return emptyList()
-        val validTools = setOf("bash", "read", "write", "edit", "present_files")
+        val validTools = setOf("bash", "read", "write", "edit", "present_files", "web_search")
         return blocks.mapNotNull { block ->
             val obj = runCatching {
                 KnoxJson.parseToJsonElement(ToolCallAccumulator.stripJsonFences(block)) as? JsonObject
