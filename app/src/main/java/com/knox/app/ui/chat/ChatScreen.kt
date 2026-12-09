@@ -67,6 +67,7 @@ import com.knox.app.R
 import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.Role
+import com.knox.app.data.db.isCarrier
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
@@ -75,6 +76,7 @@ import com.knox.app.ui.components.KnoxDialog
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
+import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.nav.KnoxDrawerState
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.AttachmentKind
@@ -180,10 +182,7 @@ fun ChatScreen(
         message.orderIndex > lastCompactionIndex &&
             message.kind != "compaction" &&
             message.roleEnum != Role.SYSTEM &&
-            !(message.roleEnum == Role.ASSISTANT &&
-                message.content.isBlank() &&
-                message.reasoning.isNullOrBlank() &&
-                message.toolCallsJson.isNullOrBlank())
+            !message.isCarrier()
     }
     val compactHint = when {
         streaming.active -> "Wait for the reply to finish"
@@ -402,7 +401,7 @@ fun ChatScreen(
             )
         }
 
-        if (showModelSettings) {
+        KnoxOverlayHost(if (showModelSettings) Unit else null) {
             ModelSettingsSheet(
                 models = models,
                 localModels = localModels,
@@ -439,7 +438,7 @@ fun ChatScreen(
             )
         }
 
-        memoryWarning?.let { warning ->
+        KnoxOverlayHost(memoryWarning) { warning ->
             KnoxConfirmDialog(
                 title = "This model may not fit in memory",
                 message = "It needs about ${formatMemory(warning.neededBytes)} and about " +
@@ -450,11 +449,11 @@ fun ChatScreen(
             )
         }
 
-        selectText?.let { text ->
+        KnoxOverlayHost(selectText) { text ->
             SelectSheet(text = text, onDismiss = { selectText = null })
         }
 
-        regenerateTarget?.let { target ->
+        KnoxOverlayHost(regenerateTarget) { target ->
             KnoxConfirmDialog(
                 title = "Regenerate this reply?",
                 message = "Regenerating removes this reply and every message after it.",
@@ -467,7 +466,7 @@ fun ChatScreen(
             )
         }
 
-        deleteChatTarget?.let { chat ->
+        KnoxOverlayHost(deleteChatTarget) { chat ->
             KnoxConfirmDialog(
                 title = "Delete this chat?",
                 message = "Its workspace files will be deleted too. This cannot be undone.",
@@ -477,14 +476,14 @@ fun ChatScreen(
             )
         }
 
-        filePreviewPath?.let { path ->
-            val ws = workspace
-            if (ws != null) {
-                FilePreviewSheet(workspace = ws, path = path, onDismiss = { filePreviewPath = null })
-            }
+        val preview = filePreviewPath?.let { path -> workspace?.let { it to path } }
+        KnoxOverlayHost(preview) { payload ->
+            val ws = payload.first
+            val path = payload.second
+            FilePreviewSheet(workspace = ws, path = path, onDismiss = { filePreviewPath = null })
         }
 
-        menuChat?.let { chat ->
+        KnoxOverlayHost(menuChat) { chat ->
             KnoxDialog(onDismiss = { menuChat = null }) {
                 KText(chat.title, style = KnoxTheme.typography.row, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(18.dp))
@@ -502,7 +501,7 @@ fun ChatScreen(
             }
         }
 
-        renameChat?.let { chat ->
+        KnoxOverlayHost(renameChat) { chat ->
             RenameChatDialog(
                 initial = chat.title,
                 onRename = { title ->
@@ -581,6 +580,12 @@ private fun MessageList(
         if (atBottom) {
             val count = listState.layoutInfo.totalItemsCount
             if (count > 0) listState.animateScrollToItem(count - 1)
+        }
+    }
+    LaunchedEffect(streaming.connecting, streaming.loadingModel) {
+        if (atBottom && streamingActive) {
+            val count = listState.layoutInfo.totalItemsCount
+            if (count > 0) listState.scrollToItem(count - 1)
         }
     }
     LaunchedEffect(streaming.content, streaming.reasoning) {
@@ -669,7 +674,8 @@ private fun MessageList(
         if (streamingActive && (
                 streaming.content.isNotBlank() ||
                     streaming.reasoning.isNotBlank() ||
-                    streaming.loadingModel != null
+                    streaming.loadingModel != null ||
+                    streaming.connecting
                 )
         ) {
             item(key = "streaming") {

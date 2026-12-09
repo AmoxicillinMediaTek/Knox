@@ -115,8 +115,18 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE chatId = :chatId AND toolCallId = :callId LIMIT 1")
     suspend fun findTool(chatId: Long, callId: String): MessageEntity?
 
-    @Query("UPDATE messages SET content = :content, toolStatus = :status WHERE id = :id")
-    suspend fun updateTool(id: Long, content: String, status: String)
+    @Query(
+        "UPDATE messages SET content = :content, toolStatus = :status, " +
+            "toolMetaJson = COALESCE(:meta, toolMetaJson) WHERE id = :id",
+    )
+    suspend fun updateTool(id: Long, content: String, status: String, meta: String?)
+
+    /** Marks the last assistant row of a turn as stopped by the user. */
+    @Query(
+        "UPDATE messages SET errorKind = 'interrupted', errorMessage = :message, " +
+            "errorDetails = NULL WHERE id = :id",
+    )
+    suspend fun setInterrupted(id: Long, message: String?)
 
     @Query("SELECT * FROM messages WHERE content LIKE '%' || :query || '%' OR reasoning LIKE '%' || :query || '%'")
     suspend fun search(query: String): List<MessageEntity>

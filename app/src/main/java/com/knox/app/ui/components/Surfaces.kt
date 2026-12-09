@@ -2,12 +2,19 @@ package com.knox.app.ui.components
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,15 +46,25 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -126,6 +144,56 @@ fun SettingRow(
 }
 
 /**
+ * True while the shared sheet/dialog inside an [KnoxOverlayHost] is playing its
+ * exit animation. The host keeps the last non-null payload composed until the
+ * animation finishes, so a state that becomes null does not blank the overlay.
+ */
+private val LocalOverlayExiting = staticCompositionLocalOf { false }
+private val LocalOverlayExitFinished = staticCompositionLocalOf<() -> Unit> { {} }
+
+/**
+ * Keeps the last non-null overlay payload composed while the shared overlay
+ * animates out, then removes it in the animation's finished callback. Use it
+ * for every conditionally shown sheet and dialog.
+ */
+@Composable
+fun <T : Any> KnoxOverlayHost(
+    value: T?,
+    content: @Composable (T) -> Unit,
+) {
+    var last by remember { mutableStateOf<T?>(value) }
+    var visible by remember { mutableStateOf(value != null) }
+    var exiting by remember { mutableStateOf(false) }
+    val current = rememberUpdatedState(value)
+
+    LaunchedEffect(value) {
+        if (value != null) {
+            last = value
+            visible = true
+            exiting = false
+        } else if (visible) {
+            exiting = true
+        }
+    }
+
+    val payload = last
+    if (visible && payload != null) {
+        CompositionLocalProvider(
+            LocalOverlayExiting provides exiting,
+            LocalOverlayExitFinished provides {
+                if (current.value == null) {
+                    visible = false
+                    exiting = false
+                    last = null
+                }
+            },
+        ) {
+            content(payload)
+        }
+    }
+}
+
+/**
  * In-composition modal dialog. It lives inside the root composition so the
  * Activity's window insets apply: the scrim covers the whole screen and the
  * surface is centered inside the safe area, capped with scrollable content.
@@ -136,14 +204,35 @@ fun KnoxDialog(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = KnoxTheme.colors
+    val exiting = LocalOverlayExiting.current
+    val onExitFinished = LocalOverlayExitFinished.current
+    val progress = remember { Animatable(1f) }
+
+    LaunchedEffect(exiting) {
+        if (exiting) {
+            progress.animateTo(1f, tween(160, easing = FastOutLinearInEasing))
+            onExitFinished()
+        } else {
+            progress.animateTo(0f, tween(220, easing = FastOutSlowInEasing))
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(colors.scrim)
-                .pointerInput(Unit) { detectTapGestures { onDismiss() } },
+                .background(colors.scrim.copy(alpha = colors.scrim.alpha * (1f - progress.value)))
+                .then(
+                    // While exiting the scrim swallows touches: it must not
+                    // dismiss twice and must not tap through to the screen.
+                    if (!exiting) {
+                        Modifier.pointerInput(Unit) { detectTapGestures { onDismiss() } }
+                    } else {
+                        Modifier.pointerInput(Unit) { detectTapGestures { } }
+                    },
+                ),
         )
-        BackHandler { onDismiss() }
+        if (!exiting) BackHandler { onDismiss() }
         BoxWithConstraints(
             Modifier
                 .fillMaxSize()
@@ -156,6 +245,13 @@ fun KnoxDialog(
                     .fillMaxWidth()
                     .widthIn(max = 420.dp)
                     .heightIn(max = maxHeight)
+                    .graphicsLayer {
+                        val p = progress.value
+                        alpha = 1f - p
+                        translationY = 32.dp.toPx() * p
+                        scaleX = 1f - 0.04f * p
+                        scaleY = 1f - 0.04f * p
+                    }
                     .clip(KnoxTheme.shapes.card)
                     .background(colors.settingsCard)
                     .pointerInput(Unit) { detectTapGestures { } }
@@ -216,27 +312,63 @@ fun KnoxBottomSheet(
     val colors = KnoxTheme.colors
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val drag = remember { Animatable(0f) }
+    val exiting = LocalOverlayExiting.current
+    val onExitFinished = LocalOverlayExitFinished.current
+
+    // 1f is fully hidden below the edge, 0f is open. A single Animatable makes
+    // a reopen during the exit reverse smoothly from the current position.
+    val progress = remember { Animatable(1f) }
+    var sheetHeightPx by remember { mutableFloatStateOf(0f) }
+    var dragPx by remember { mutableFloatStateOf(0f) }
     val shape = RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius)
+
+    LaunchedEffect(exiting) {
+        if (exiting) {
+            progress.animateTo(1f, tween(220, easing = FastOutLinearInEasing))
+            onExitFinished()
+        } else {
+            // A reopen while the sheet was sliding away starts from a clean
+            // position instead of the finger offset left by a swipe.
+            dragPx = 0f
+            progress.animateTo(0f, tween(300, easing = FastOutSlowInEasing))
+        }
+    }
+
+    val dragState = rememberDraggableState { delta ->
+        if (!exiting) dragPx = (dragPx + delta).coerceAtLeast(0f)
+    }
 
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(colors.scrim)
-                .pointerInput(Unit) { detectTapGestures { onDismiss() } },
+                .background(colors.scrim.copy(alpha = colors.scrim.alpha * (1f - progress.value)))
+                .then(
+                    // While exiting the scrim swallows touches: it must not
+                    // dismiss twice and must not tap through to the screen.
+                    if (!exiting) {
+                        Modifier.pointerInput(Unit) { detectTapGestures { onDismiss() } }
+                    } else {
+                        Modifier.pointerInput(Unit) { detectTapGestures { } }
+                    },
+                ),
         )
-        BackHandler { onDismiss() }
+        if (!exiting) BackHandler { onDismiss() }
         BoxWithConstraints(
             Modifier.fillMaxSize(),
             contentAlignment = Alignment.BottomCenter,
         ) {
             val maxSheetHeight = maxHeight * 0.85f
+            val fallbackHeightPx = with(density) { maxHeight.toPx() }
             Column(
                 Modifier
                     .fillMaxWidth()
                     .heightIn(max = maxSheetHeight)
-                    .offset { IntOffset(0, drag.value.roundToInt()) }
+                    .onSizeChanged { sheetHeightPx = it.height.toFloat() }
+                    .offset {
+                        val height = if (sheetHeightPx > 0f) sheetHeightPx else fallbackHeightPx
+                        IntOffset(0, (dragPx + progress.value * height).roundToInt())
+                    }
                     .clip(shape)
                     .background(surfaceColor)
                     .then(
@@ -254,19 +386,32 @@ fun KnoxBottomSheet(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .pointerInput(Unit) {
-                            detectVerticalDragGestures(
-                                onDragEnd = {
-                                    if (drag.value > with(density) { 72.dp.toPx() }) {
-                                        onDismiss()
-                                    } else {
-                                        scope.launch { drag.animateTo(0f) }
-                                    }
-                                },
-                            ) { _, amount ->
-                                scope.launch { drag.snapTo((drag.value + amount).coerceAtLeast(0f)) }
-                            }
-                        },
+                        .then(
+                            if (!exiting) {
+                                Modifier.draggable(
+                                    state = dragState,
+                                    orientation = Orientation.Vertical,
+                                    onDragStopped = { velocity ->
+                                        val height = if (sheetHeightPx > 0f) {
+                                            sheetHeightPx
+                                        } else {
+                                            fallbackHeightPx
+                                        }
+                                        if (dragPx > height * 0.3f || velocity > 1_200f) {
+                                            onDismiss()
+                                        } else {
+                                            scope.launch {
+                                                animate(dragPx, 0f, animationSpec = spring()) { value, _ ->
+                                                    dragPx = value
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            } else {
+                                Modifier
+                            },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(
@@ -331,7 +476,18 @@ fun KnoxDropdown(
 
     Box(modifier) {
         anchor()
-        if (expanded) {
+        var shown by remember { mutableStateOf(expanded) }
+        val progress = remember { Animatable(if (expanded) 0f else 1f) }
+        LaunchedEffect(expanded) {
+            if (expanded) {
+                shown = true
+                progress.animateTo(0f, tween(150, easing = FastOutSlowInEasing))
+            } else if (shown) {
+                progress.animateTo(1f, tween(100, easing = FastOutLinearInEasing))
+                shown = false
+            }
+        }
+        if (shown) {
             Popup(
                 popupPositionProvider = remember(topInset, bottomInset) {
                     DropdownPositionProvider(topInset, bottomInset)
@@ -343,6 +499,13 @@ fun KnoxDropdown(
                     Modifier
                         .widthIn(min = 200.dp, max = 300.dp)
                         .heightIn(max = maxHeight)
+                        .graphicsLayer {
+                            val p = progress.value
+                            alpha = 1f - p
+                            scaleX = 0.92f + 0.08f * (1f - p)
+                            scaleY = 0.92f + 0.08f * (1f - p)
+                            transformOrigin = TransformOrigin(0f, 0f)
+                        }
                         .clip(RoundedCornerShape(14.dp))
                         .background(colors.settingsCard)
                         .verticalScroll(rememberScrollState())

@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -72,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
@@ -107,6 +109,7 @@ import com.knox.app.ui.components.KnoxDialog
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
+import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.components.KnoxRadio
 import com.knox.app.ui.components.KnoxSheetBody
 import com.knox.app.ui.theme.KnoxTheme
@@ -114,6 +117,7 @@ import com.knox.app.util.copyToClipboard
 import com.knox.app.util.toast
 import com.knox.app.vm.LocalModelsViewModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import java.util.Locale
 
@@ -269,17 +273,36 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
             EngineInfoButton(engine = engine, supported = supported) { showInfo = true }
         }
 
-        if (dialOpen) {
+        AnimatedVisibility(
+            visible = dialOpen,
+            enter = fadeIn(tween(300)),
+            exit = fadeOut(tween(220)),
+        ) {
             Box(
                 Modifier
                     .fillMaxSize()
                     .background(colors.scrim)
-                    .clickable { dialOpen = false },
+                    .then(if (dialOpen) Modifier.clickable { dialOpen = false } else Modifier),
             )
         }
 
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val maxPillWidth = maxWidth - 32.dp
+            var pillsVisible by remember { mutableStateOf(dialOpen) }
+            val linkAnim = remember { Animatable(0f) }
+            val filesAnim = remember { Animatable(0f) }
+            LaunchedEffect(dialOpen) {
+                if (dialOpen) {
+                    pillsVisible = true
+                    launch { filesAnim.animateTo(1f, tween(150)) }
+                    launch { linkAnim.animateTo(1f, tween(150, delayMillis = 40)) }
+                } else {
+                    val filesJob = launch { filesAnim.animateTo(0f, tween(100)) }
+                    linkAnim.animateTo(0f, tween(100))
+                    filesJob.join()
+                    pillsVisible = false
+                }
+            }
             Column(
                 Modifier
                     .align(Alignment.BottomEnd)
@@ -287,28 +310,38 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
                     .padding(16.dp),
                 horizontalAlignment = Alignment.End,
             ) {
-                AnimatedVisibility(
-                    visible = dialOpen,
-                    enter = fadeIn(tween(150)) + slideInVertically(tween(180)) { it / 3 },
-                    exit = fadeOut(tween(120)) + slideOutVertically(tween(150)) { it / 3 },
-                ) {
+                if (pillsVisible) {
                     Column(horizontalAlignment = Alignment.End) {
-                        SpeedDialPill(
-                            label = "Load model from link (GGUF)",
-                            icon = Icons.Outlined.Link,
-                            maxWidth = maxPillWidth,
+                        Box(
+                            Modifier.graphicsLayer {
+                                alpha = linkAnim.value
+                                translationY = (1f - linkAnim.value) * 24.dp.toPx()
+                            },
                         ) {
-                            dialOpen = false
-                            showLink = true
+                            SpeedDialPill(
+                                label = "Load model from link (GGUF)",
+                                icon = Icons.Outlined.Link,
+                                maxWidth = maxPillWidth,
+                            ) {
+                                dialOpen = false
+                                showLink = true
+                            }
                         }
                         Spacer(Modifier.height(10.dp))
-                        SpeedDialPill(
-                            label = "Load model from files",
-                            icon = Icons.Outlined.FolderOpen,
-                            maxWidth = maxPillWidth,
+                        Box(
+                            Modifier.graphicsLayer {
+                                alpha = filesAnim.value
+                                translationY = (1f - filesAnim.value) * 24.dp.toPx()
+                            },
                         ) {
-                            dialOpen = false
-                            showFileNote = true
+                            SpeedDialPill(
+                                label = "Load model from files",
+                                icon = Icons.Outlined.FolderOpen,
+                                maxWidth = maxPillWidth,
+                            ) {
+                                dialOpen = false
+                                showFileNote = true
+                            }
                         }
                         Spacer(Modifier.height(12.dp))
                     }
@@ -337,7 +370,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         }
     }
 
-    if (showLink) {
+    KnoxOverlayHost(if (showLink) Unit else null) {
         LinkSheet(
             error = linkError,
             busy = busy,
@@ -351,7 +384,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    if (showFileNote) {
+    KnoxOverlayHost(if (showFileNote) Unit else null) {
         KnoxBottomSheet(onDismiss = { showFileNote = false }) {
             KnoxSheetBody {
                 KText("Load model from files", style = KnoxTheme.typography.title)
@@ -374,7 +407,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         }
     }
 
-    if (showInfo) {
+    KnoxOverlayHost(if (showInfo) Unit else null) {
         EngineInfoSheet(
             engine = engine,
             version = viewModel.engineVersion,
@@ -395,7 +428,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    sheetModel?.let { model ->
+    KnoxOverlayHost(sheetModel) { model ->
         ModelSheet(
             model = models.firstOrNull { it.id == model.id } ?: model,
             onDismiss = { sheetModel = null },
@@ -418,7 +451,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    downloadReport?.let { report ->
+    KnoxOverlayHost(downloadReport) { report ->
         MonospaceSheet(
             title = "Download details",
             text = report,
@@ -427,7 +460,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    renameTarget?.let { model ->
+    KnoxOverlayHost(renameTarget) { model ->
         RenameDialog(
             model = model,
             onDismiss = { renameTarget = null },
@@ -438,7 +471,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    contextTarget?.let { model ->
+    KnoxOverlayHost(contextTarget) { model ->
         LocalContextDialog(
             model = model,
             onDismiss = { contextTarget = null },
@@ -449,7 +482,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    deleteTarget?.let { model ->
+    KnoxOverlayHost(deleteTarget) { model ->
         KnoxConfirmDialog(
             title = "Delete model?",
             message = "This deletes the model file.",
@@ -459,7 +492,7 @@ fun LocalModelsScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    metered?.let { pending ->
+    KnoxOverlayHost(metered) { pending ->
         KnoxConfirmDialog(
             title = "You're on mobile data",
             message = "Download ${formatGigabytes(pending.bytes)}?",

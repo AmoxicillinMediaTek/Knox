@@ -91,6 +91,7 @@ import com.knox.app.ui.components.KnoxDialog
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
+import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.theme.KnoxTheme
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -569,7 +570,7 @@ private fun ContextPage(
         }
     }
 
-    if (showLengthDialog) {
+    KnoxOverlayHost(if (showLengthDialog) Unit else null) {
         ContextLengthDialog(
             initial = contextOverride?.toString().orEmpty(),
             maxValue = localLimit?.takeIf { it > 0L }?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt(),

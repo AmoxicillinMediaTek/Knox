@@ -1,5 +1,8 @@
 package com.knox.app.ui.chat
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,8 +25,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,17 +58,24 @@ data class TurnNoticeData(
     val title: String,
     val message: String = "",
     val details: String? = null,
+    /** A user Stop notice: stop icon and a quieter second line. */
+    val interrupted: Boolean = false,
 )
 
 /** Builds the inline notice for a stored assistant/compaction row. */
 fun MessageEntity.turnNotice(): TurnNoticeData? {
     val kind = errorKind ?: return null
-    val severity = when (kind) {
-        "max_tokens", "round_cap", "tool_args", "tools_unsupported", "tools_disabled" ->
+    // A dropped connection stores details; a user Stop does not.
+    val interrupted = kind == "interrupted" && errorDetails.isNullOrBlank()
+    val severity = when {
+        interrupted -> TurnNoticeSeverity.NOTICE
+        kind in setOf("max_tokens", "round_cap", "tool_args", "tools_unsupported", "tools_disabled") ->
             TurnNoticeSeverity.NOTICE
         else -> TurnNoticeSeverity.ERROR
     }
-    val title = when (kind) {
+    val title = when {
+        interrupted -> "You interrupted this response."
+        else -> when (kind) {
         "http_401", "http_403" -> "Invalid API key or no access (HTTP 401)"
         "http_404" -> "Model or endpoint not found (HTTP 404)"
         "http_429" -> "Rate limit or quota reached (HTTP 429)"
@@ -104,12 +116,14 @@ fun MessageEntity.turnNotice(): TurnNoticeData? {
         } else {
             "The request failed."
         }
+        }
     }
     return TurnNoticeData(
         severity = severity,
         title = title,
         message = errorMessage.orEmpty(),
         details = errorDetails?.takeIf { it.isNotBlank() },
+        interrupted = interrupted,
     )
 }
 
@@ -124,13 +138,19 @@ fun TurnNotice(
     message: String,
     details: String?,
     modifier: Modifier = Modifier,
+    interrupted: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val colors = KnoxTheme.colors
     if (severity == TurnNoticeSeverity.NOTICE) {
         Column(modifier.fillMaxWidth()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                KnoxIcon(Icons.Outlined.Info, null, Modifier.size(16.dp), colors.noticeText)
+                KnoxIcon(
+                    if (interrupted) Icons.Outlined.Stop else Icons.Outlined.Info,
+                    null,
+                    Modifier.size(if (interrupted) 14.dp else 16.dp),
+                    colors.noticeText,
+                )
                 Spacer(Modifier.width(6.dp))
                 KText(
                     title,
@@ -144,7 +164,9 @@ fun TurnNotice(
                 KText(
                     message,
                     color = colors.noticeText,
-                    style = KnoxTheme.typography.small.copy(fontSize = scaledSp(14f)),
+                    style = KnoxTheme.typography.small.copy(
+                        fontSize = scaledSp(if (interrupted) 13f else 14f),
+                    ),
                 )
             }
             if (!details.isNullOrBlank()) {
@@ -287,5 +309,26 @@ private fun NoticeDetails(details: String) {
                 )
             }
         }
+    }
+}
+
+/** Fades an interruption notice in over 150 ms. */
+@Composable
+fun FadeInTurnNotice(
+    notice: TurnNoticeData,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    AnimatedVisibility(visible = shown, enter = fadeIn(tween(150)), modifier = modifier) {
+        TurnNotice(
+            severity = notice.severity,
+            title = notice.title,
+            message = notice.message,
+            details = notice.details,
+            interrupted = notice.interrupted,
+            actions = actions,
+        )
     }
 }

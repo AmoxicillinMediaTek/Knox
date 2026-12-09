@@ -8,6 +8,7 @@ import com.knox.app.data.db.MessageDao
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.db.Role
+import com.knox.app.data.db.isCarrier
 import com.knox.app.data.export.ExportBundle
 import com.knox.app.data.export.ExportChat
 import com.knox.app.data.export.ExportMessage
@@ -192,6 +193,28 @@ class ChatRepository(
             failure.details,
         )
 
+    /** Records a user Stop on the assistant row that carries the turn's text. */
+    suspend fun setInterruption(id: Long, message: String?) = messageDao.setInterrupted(id, message)
+
+    /** Inserts the empty assistant row that carries a user-interruption notice. */
+    suspend fun addInterruptedMessage(chatId: Long, message: String?): Long {
+        val count = messageDao.count(chatId)
+        val now = System.currentTimeMillis()
+        val id = messageDao.insert(
+            MessageEntity(
+                chatId = chatId,
+                role = "assistant",
+                content = "",
+                createdAt = now,
+                orderIndex = count,
+                errorKind = "interrupted",
+                errorMessage = message,
+            ),
+        )
+        chatDao.touch(chatId, now)
+        return id
+    }
+
     suspend fun addCompactionMessage(
         chatId: Long,
         state: String,
@@ -250,7 +273,7 @@ class ChatRepository(
     ): Long {
         val existing = messageDao.findTool(chatId, callId)
         if (existing != null) {
-            messageDao.updateTool(existing.id, output, status)
+            messageDao.updateTool(existing.id, output, status, null)
             return existing.id
         }
         val count = messageDao.count(chatId)
@@ -272,8 +295,12 @@ class ChatRepository(
         return id
     }
 
-    suspend fun updateToolMessage(id: Long, content: String, status: String) =
-        messageDao.updateTool(id, content, status)
+    suspend fun updateToolMessage(
+        id: Long,
+        content: String,
+        status: String,
+        meta: String? = null,
+    ) = messageDao.updateTool(id, content, status, meta)
 
     suspend fun truncateFrom(chatId: Long, orderIndex: Int) = messageDao.deleteFrom(chatId, orderIndex)
 
@@ -479,12 +506,6 @@ class ChatRepository(
     private fun latestDoneCompaction(history: List<MessageEntity>): MessageEntity? =
         history.lastOrNull { it.kind == "compaction" && it.compactionState == "done" }
 
-    private fun MessageEntity.isErrorCarrier(): Boolean =
-        roleEnum == Role.ASSISTANT &&
-            content.isBlank() &&
-            reasoning.isNullOrBlank() &&
-            toolCallsJson.isNullOrBlank()
-
     /**
      * Builds the exact request body that would be sent now, without network,
      * so the context estimate matches the real request.
@@ -678,7 +699,7 @@ class ChatRepository(
             all
         }
         val included = after.filter {
-            it.kind != "compaction" && !it.isErrorCarrier() && it.roleEnum != Role.SYSTEM
+            it.kind != "compaction" && !it.isCarrier() && it.roleEnum != Role.SYSTEM
         }
         val summaryBlock = previousSummary?.takeIf { it.isNotBlank() }
             ?.let { "Summary of earlier conversation:\n$it" }
@@ -915,7 +936,7 @@ class ChatRepository(
 
         for (message in history) {
             if (message.kind == "compaction") continue
-            if (message.isErrorCarrier()) continue
+            if (message.isCarrier()) continue
             when (message.roleEnum) {
                 Role.SYSTEM -> Unit
 

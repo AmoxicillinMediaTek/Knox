@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ModelEntity::class,
         LocalModelEntity::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -102,10 +102,24 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds the UI-only write/edit diff column without touching existing rows. */
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN toolMetaJson TEXT")
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
             "knox.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).build()
+        ).addMigrations(
+            MIGRATION_1_2,
+            MIGRATION_2_3,
+            MIGRATION_3_4,
+            MIGRATION_4_5,
+            MIGRATION_5_6,
+            MIGRATION_6_7,
+        ).build()
     }
 }

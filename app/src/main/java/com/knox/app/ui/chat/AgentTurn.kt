@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +26,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -35,12 +38,15 @@ import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +59,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -64,6 +71,8 @@ import com.knox.app.data.context.ContextEstimator
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.export.KnoxJson
+import com.knox.app.tools.FileDiff
+import com.knox.app.tools.LineDiff
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxButton
@@ -80,6 +89,7 @@ import com.knox.app.util.FileTypes
 import com.knox.app.util.copyToClipboard
 import com.knox.app.util.toast
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonArray
@@ -213,18 +223,24 @@ fun AiTurnRow(
             val canRetry = isLastTurn && notice.severity == TurnNoticeSeverity.ERROR
             val needsProviders = message.errorKind in setOf("http_401", "http_403", "http_404")
             val needsLocalModels = message.errorKind?.startsWith("context_overflow") == true
-            TurnNotice(
-                severity = notice.severity,
-                title = notice.title,
-                message = notice.message,
-                details = notice.details,
-            ) {
+            val noticeActions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
                 if (canRetry) {
                     TurnNoticeAction("Retry", onRegenerate)
                     if (needsProviders || needsLocalModels) Spacer(Modifier.width(10.dp))
                 }
                 if (needsProviders) TurnNoticeAction("Open Providers", onOpenThirdPartyProviders)
                 if (needsLocalModels) TurnNoticeAction("Open Local models", onOpenLocalModels)
+            }
+            if (notice.interrupted) {
+                FadeInTurnNotice(notice, actions = noticeActions)
+            } else {
+                TurnNotice(
+                    severity = notice.severity,
+                    title = notice.title,
+                    message = notice.message,
+                    details = notice.details,
+                    actions = noticeActions,
+                )
             }
         }
 
@@ -398,6 +414,11 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
 
     LaunchedEffect(status) { expanded = running }
 
+    val diff = remember(call.id, result?.toolStatus, result?.toolMetaJson) {
+        if (status == "ok") diffForRow(call, result) else null
+    }
+    val path = toolPath(call)
+
     Column(Modifier.fillMaxWidth().animateContentSize()) {
         Row(
             Modifier
@@ -417,10 +438,16 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (diff != null && !running) {
+                Spacer(Modifier.width(6.dp))
+                DiffStats(diff)
+            }
             Spacer(Modifier.width(6.dp))
             when {
                 running -> KnoxSpinner(size = 14.dp, color = colors.textSecondary)
                 status == "ok" -> KnoxIcon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.accent)
+                status == "cancelled" ->
+                    KnoxIcon(Icons.Outlined.Stop, "Cancelled", Modifier.size(16.dp), colors.textSecondary)
                 else -> KnoxIcon(Icons.Outlined.Close, null, Modifier.size(16.dp), colors.danger)
             }
             Spacer(Modifier.width(4.dp))
@@ -446,34 +473,210 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
             when {
                 webFetch != null -> WebFetchBody(webFetch)
                 webSearch != null -> WebSearchBody(webSearch)
-                else -> Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 240.dp)
-                        .verticalScroll(rememberScrollState())
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF1C1C1C))
-                        .padding(10.dp),
-                ) {
-                    BasicText(
-                        text = describeArgs(call),
-                        style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textSecondary),
-                    )
-                    val output = result?.content.orEmpty()
-                    if (output.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        BasicText(
-                            text = output,
-                            style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textPrimary),
-                        )
-                    }
-                }
+                call.name == "bash" && status != "error" && status != "cancelled" ->
+                    BashConsole(call = call, result = result, running = running)
+                (call.name == "write" || call.name == "edit") && diff != null ->
+                    DiffBody(path = path, diff = diff)
+                else -> RawToolBody(call = call, result = result)
             }
             val alpineMissing = call.name == "bash" && status != "running" &&
                 result?.content?.contains("Alpine Linux is not installed") == true
             if (alpineMissing) {
                 Spacer(Modifier.height(8.dp))
                 KnoxButton("Download Alpine", onDownloadAlpine, filled = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun RawToolBody(call: ToolCallInfo, result: MessageEntity?) {
+    val colors = KnoxTheme.colors
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(max = 240.dp)
+            .verticalScroll(rememberScrollState())
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF1C1C1C))
+            .padding(10.dp),
+    ) {
+        BasicText(
+            text = describeArgs(call),
+            style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textSecondary),
+        )
+        val output = result?.content.orEmpty()
+        if (output.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            BasicText(
+                text = output,
+                style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textPrimary),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiffBody(path: String, diff: FileDiff) {
+    val colors = KnoxTheme.colors
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            KText(
+                path,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f)),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(50))
+                    .clickable {
+                        context.copyToClipboard(LineDiff.unified(diff, path))
+                        context.toast("Copied")
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                KnoxIcon(Icons.Outlined.ContentCopy, "Copy diff", Modifier.size(16.dp), colors.textSecondary)
+            }
+        }
+        diff.note?.takeIf { it.isNotBlank() }?.let { note ->
+            Spacer(Modifier.height(4.dp))
+            KText(
+                note,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f)),
+            )
+        }
+        if (diff.hunks.any { it.lines.isNotEmpty() }) {
+            Spacer(Modifier.height(8.dp))
+            DiffView(diff)
+        }
+    }
+}
+
+private fun toolPath(call: ToolCallInfo): String =
+    parseArgs(call.arguments)?.get("path").asString()?.takeIf { it.isNotBlank() } ?: call.name
+
+/** Stored diff first; old rows fall back to the tool arguments. */
+private fun diffForRow(call: ToolCallInfo, result: MessageEntity?): FileDiff? {
+    LineDiff.decode(result?.toolMetaJson)?.let { return it }
+    val args = parseArgs(call.arguments) ?: return null
+    return when (call.name) {
+        "write" -> args.get("content").asString()?.let { LineDiff.fromWriteArgs(it) }
+        "edit" -> {
+            val oldText = (args.get("oldText") ?: args.get("old_text")).asString()
+            val newText = (args.get("newText") ?: args.get("new_text")).asString()
+            if (oldText == null || newText == null) null else LineDiff.fromEditArgs(oldText, newText)
+        }
+        else -> null
+    }
+}
+
+/**
+ * Bash output block. While the command runs it follows the end of the output;
+ * a user drag away from the bottom turns follow off and shows a jump button.
+ */
+@Composable
+private fun BashConsole(call: ToolCallInfo, result: MessageEntity?, running: Boolean) {
+    val colors = KnoxTheme.colors
+    val vertical = rememberScrollState()
+    val horizontal = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var follow by remember { mutableStateOf(true) }
+    var dragging by remember { mutableStateOf(false) }
+    val threshold = with(LocalDensity.current) { 24.dp.toPx() }
+
+    LaunchedEffect(vertical) {
+        vertical.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> dragging = true
+                is DragInteraction.Stop, is DragInteraction.Cancel -> dragging = false
+            }
+        }
+    }
+    LaunchedEffect(vertical, dragging, threshold) {
+        snapshotFlow { vertical.value to vertical.maxValue }.collect { (value, max) ->
+            val distance = (max - value).coerceAtLeast(0)
+            if (max > 0 && distance <= threshold) {
+                follow = true
+            } else if (dragging) {
+                follow = false
+            }
+        }
+    }
+    LaunchedEffect(vertical, horizontal, follow, running) {
+        if (!follow) return@LaunchedEffect
+        snapshotFlow { vertical.maxValue }.collect { max ->
+            if (max > 0) {
+                vertical.scrollTo(max)
+                horizontal.scrollTo(0)
+            }
+        }
+    }
+
+    val command = parseArgs(call.arguments)?.get("command").asString() ?: call.arguments
+    val output = result?.content.orEmpty()
+
+    Box(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 240.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF1C1C1C))
+                .horizontalScroll(horizontal),
+        ) {
+            Column(
+                Modifier
+                    .verticalScroll(vertical)
+                    .padding(10.dp),
+            ) {
+                BasicText(
+                    text = "$ " + command,
+                    style = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = colors.textSecondary,
+                    ),
+                    softWrap = false,
+                )
+                if (output.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    BasicText(
+                        text = output,
+                        style = TextStyle(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = colors.textPrimary,
+                        ),
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+        if (!follow && running) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xFF262626))
+                    .border(1.dp, Color(0xFF333333), RoundedCornerShape(50))
+                    .clickable {
+                        scope.launch {
+                            follow = true
+                            vertical.scrollTo(vertical.maxValue)
+                            horizontal.scrollTo(0)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                KnoxIcon(Icons.Outlined.ArrowDownward, "Jump to end", Modifier.size(18.dp), Color.White)
             }
         }
     }
@@ -743,6 +946,7 @@ private fun toolIcon(name: String): ImageVector = when (name) {
 }
 
 private fun toolLabel(call: ToolCallInfo, status: String): String {
+    if (status == "cancelled") return "Cancelled"
     val args = parseArgs(call.arguments)
     val path = args?.get("path").asString()
     return when (call.name) {

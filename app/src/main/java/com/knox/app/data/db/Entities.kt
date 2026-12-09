@@ -63,9 +63,23 @@ data class MessageEntity(
     val errorKind: String? = null,
     val errorMessage: String? = null,
     val errorDetails: String? = null,
+    /** UI-only write/edit diff JSON; never sent to a provider or estimator. */
+    val toolMetaJson: String? = null,
 ) {
     val roleEnum: Role get() = Role.from(role)
 }
+
+/**
+ * A row that only carries a notice (a request error or a user interruption).
+ * It has no content, reasoning, tool calls or diff, so it is never sent to the
+ * provider and is skipped by compaction and the context estimator.
+ */
+fun MessageEntity.isCarrier(): Boolean =
+    roleEnum == Role.ASSISTANT &&
+        content.isBlank() &&
+        reasoning.isNullOrBlank() &&
+        toolCallsJson.isNullOrBlank() &&
+        toolMetaJson.isNullOrBlank()
 
 @Entity(tableName = "providers")
 data class ProviderEntity(

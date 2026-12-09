@@ -12,6 +12,7 @@ import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.db.LocalModelEntity
 import com.knox.app.data.db.Role
+import com.knox.app.data.db.isCarrier
 import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
@@ -56,6 +57,7 @@ import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.JsonNull
@@ -75,6 +77,8 @@ data class StreamingState(
     val answerStarted: Boolean = false,
     val thinkingMs: Long? = null,
     val loadingModel: String? = null,
+    /** Waiting for the first real token of a request. */
+    val connecting: Boolean = false,
 )
 
 /** Live summary text while a compaction is streaming. */
@@ -216,6 +220,9 @@ class ChatViewModel(
     private var streamJob: Job? = null
     private var compactionJob: Job? = null
     private var starting = false
+    /** Set only by [stop] so navigation cancellations never write a notice. */
+    private var stopRequested = false
+    private var stoppedToolName: String? = null
 
     fun selectChat(id: Long?) {
         streamJob?.cancel()
@@ -313,12 +320,25 @@ class ChatViewModel(
 
     private fun startStreaming(chatId: Long) {
         streamJob?.cancel()
+        stopRequested = false
+        stoppedToolName = null
         streamJob = viewModelScope.launch { runAssistant(chatId) }
     }
 
     fun stop() {
-        streamJob?.cancel()
-        compactionJob?.cancel()
+        // Stop during compaction keeps its old behavior: the partial summary is
+        // deleted and nothing is shown.
+        val compaction = compactionJob
+        if (compaction?.isActive == true) {
+            compaction.cancel()
+            return
+        }
+        val job = streamJob
+        // A tap after the turn finished (or a second tap) does nothing.
+        if (job == null || !job.isActive || stopRequested) return
+        stopRequested = true
+        _streaming.value = _streaming.value.copy(connecting = false)
+        job.cancel()
     }
 
     private data class ToolCall(val id: String, val name: String, val arguments: String)
@@ -463,6 +483,12 @@ class ChatViewModel(
             }
         } catch (ce: CancellationException) {
             finalState = RequestLog.TurnState.STOPPED
+            if (stopRequested) {
+                withContext(NonCancellable) {
+                    runCatching { completeInterruptedTurn(chatId) }
+                }
+                RequestLog.noteStoppedByUser(rounds.coerceAtLeast(1))
+            }
             throw ce
         } catch (t: Exception) {
             Log.e(TAG, "Assistant loop failed", t)
@@ -473,6 +499,73 @@ class ChatViewModel(
         } finally {
             RequestLog.finishTurn(finalState)
             _streaming.value = StreamingState()
+            stopRequested = false
+            stoppedToolName = null
+        }
+    }
+
+    /**
+     * Records the interruption on the last assistant row of the current turn,
+     * or on a new empty carrier when the turn has no assistant row yet or the
+     * last row is a tool result. Runs inside NonCancellable.
+     */
+    private suspend fun completeInterruptedTurn(chatId: Long) {
+        val all = chatRepository.getMessages(chatId)
+        val lastUser = all.indexOfLast { it.roleEnum == Role.USER }
+        val turn = if (lastUser >= 0) all.drop(lastUser + 1) else all
+        if (turn.isEmpty()) return
+        // Only one interruption per turn.
+        if (turn.any { it.errorKind == "interrupted" && it.errorDetails.isNullOrBlank() }) return
+
+        // Calls that were emitted but never started have no row yet. Give each
+        // a cancelled row so no tool row can keep spinning after the stop.
+        val toolCallIds = turn.filter { it.roleEnum == Role.TOOL }
+            .mapNotNull { it.toolCallId }
+            .toSet()
+        turn.filter { it.roleEnum == Role.ASSISTANT && !it.toolCallsJson.isNullOrBlank() }
+            .forEach { assistant ->
+                parseStoredToolCalls(assistant.toolCallsJson).forEach { call ->
+                    if (call.id !in toolCallIds) {
+                        chatRepository.addToolMessage(
+                            chatId = chatId,
+                            callId = call.id,
+                            name = call.name,
+                            argsJson = call.arguments,
+                            status = "cancelled",
+                            output = "Cancelled by user",
+                        )
+                    }
+                }
+            }
+
+        val message = when (stoppedToolName) {
+            null -> null
+            "bash" -> "The running command was stopped. Files it already changed are kept."
+            else -> "The running tool was stopped."
+        }
+        val last = chatRepository.getMessages(chatId).lastOrNull() ?: return
+        if (last.roleEnum == Role.ASSISTANT && last.kind == null) {
+            chatRepository.setInterruption(last.id, message)
+        } else {
+            chatRepository.addInterruptedMessage(chatId, message)
+        }
+        chatRepository.finalizeTitleIfTemporary(chatId)
+    }
+
+    private fun parseStoredToolCalls(text: String?): List<ToolCall> {
+        if (text.isNullOrBlank()) return emptyList()
+        val array = runCatching { KnoxJson.parseToJsonElement(text) as? JsonArray }.getOrNull()
+            ?: return emptyList()
+        return array.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val id = (obj["id"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content
+                ?: return@mapNotNull null
+            val function = obj["function"] as? JsonObject
+            val name = (function?.get("name") as? JsonPrimitive)
+                ?.takeIf { it !is JsonNull }?.content.orEmpty()
+            val arguments = (function?.get("arguments") as? JsonPrimitive)
+                ?.takeIf { it !is JsonNull }?.content.orEmpty()
+            ToolCall(id, name, arguments)
         }
     }
 
@@ -489,7 +582,9 @@ class ChatViewModel(
             loadingModel = params.localModel
                 ?.takeIf { !llama.isRunningModel(it.id) }
                 ?.displayName,
+            connecting = true,
         )
+        var sawSignal = false
         val parser = ThinkingParser()
         val accumulator = ToolCallAccumulator()
         var answerStarted = false
@@ -503,6 +598,12 @@ class ChatViewModel(
             chatRepository.streamReply(chatId, params).collect { event ->
                 when (event) {
                     is StreamEvent.Delta -> {
+                        if (!event.reasoning.isNullOrEmpty() ||
+                            !event.content.isNullOrEmpty() ||
+                            event.toolCalls.isNotEmpty()
+                        ) {
+                            sawSignal = true
+                        }
                         event.reasoning?.let { parser.addReasoningDelta(it) }
                         event.content?.let { parser.addContentDelta(it) }
                         event.finishReason?.let { lastFinishReason = it }
@@ -523,6 +624,7 @@ class ChatViewModel(
                             startedAt = startedAt,
                             answerStarted = answerStarted,
                             thinkingMs = thinkingMs,
+                            connecting = !sawSignal,
                         )
                     }
 
@@ -611,7 +713,7 @@ class ChatViewModel(
             val cacheKey = call.name + "\u0000" + call.arguments.trim()
             val cached = if (call.arguments.isNotBlank()) cachedResults[cacheKey] else null
             if (cached != null) {
-                chatRepository.updateToolMessage(messageId, cached.output, cached.status)
+                chatRepository.updateToolMessage(messageId, cached.output, cached.status, cached.meta)
                 if (!cached.argsError) allArgsError = false
                 continue
             }
@@ -630,13 +732,23 @@ class ChatViewModel(
                 val result = tools.executeFromJson(call.name, call.arguments) { output -> latest.set(output) }
                 done.set(true)
                 updater.join()
-                chatRepository.updateToolMessage(messageId, result.output, result.status)
+                stoppedToolName = null
+                chatRepository.updateToolMessage(messageId, result.output, result.status, result.meta)
                 if (!result.argsError) allArgsError = false
                 if (call.arguments.isNotBlank()) cachedResults[cacheKey] = result
             } catch (ce: CancellationException) {
+                // Stop the progress writer before writing the final status, so
+                // a late 100 ms update can never put the row back to running.
                 done.set(true)
+                stoppedToolName = call.name
                 withContext(NonCancellable) {
-                    chatRepository.updateToolMessage(messageId, "Cancelled by user", "cancelled")
+                    runCatching {
+                        updater.cancel()
+                        updater.join()
+                    }
+                    runCatching {
+                        chatRepository.updateToolMessage(messageId, "Cancelled by user", "cancelled")
+                    }
                 }
                 throw ce
             } catch (t: Exception) {
@@ -953,7 +1065,7 @@ class ChatViewModel(
                         all
                     }
                     val hasSomething = after.any {
-                        it.kind != "compaction" && !it.isErrorCarrier() && it.roleEnum != Role.SYSTEM
+                        it.kind != "compaction" && !it.isCarrier() && it.roleEnum != Role.SYSTEM
                     }
                     if (!hasSomething) {
                         starting = false
@@ -1099,7 +1211,7 @@ class ChatViewModel(
         var messageTokens = 0L
         var toolTokens = 0L
         sent.forEach { message ->
-            if (message.kind == "compaction" || message.isErrorCarrier()) return@forEach
+            if (message.kind == "compaction" || message.isCarrier()) return@forEach
             val estimate = ContextEstimator.estimateStoredMessage(
                 role = message.role,
                 content = message.content,
@@ -1131,7 +1243,7 @@ class ChatViewModel(
                 .filter {
                     it.orderIndex > anchor.orderIndex &&
                         it.kind != "compaction" &&
-                        !it.isErrorCarrier()
+                        !it.isCarrier()
                 }
                 .sumOf {
                     ContextEstimator.estimateStoredMessage(
@@ -1158,12 +1270,6 @@ class ChatViewModel(
             source = source,
         )
     }
-
-    private fun MessageEntity.isErrorCarrier(): Boolean =
-        roleEnum == Role.ASSISTANT &&
-            content.isBlank() &&
-            reasoning.isNullOrBlank() &&
-            toolCallsJson.isNullOrBlank()
 
     private companion object {
         const val TAG = "ChatViewModel"

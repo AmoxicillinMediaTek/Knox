@@ -55,6 +55,7 @@ import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
+import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.components.KnoxRadio
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.copyToClipboard
@@ -258,7 +259,7 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
         }
     }
 
-    if (showDelete) {
+    KnoxOverlayHost(if (showDelete) Unit else null) {
         KnoxConfirmDialog(
             title = "Delete Alpine?",
             message = "The AI will no longer be able to run commands until you download it again.",
@@ -268,13 +269,15 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    if (showReport) {
+    KnoxOverlayHost(if (showReport) Unit else null) {
         SelfTestReportSheet(report = selfTest.report, onDismiss = { showReport = false })
     }
 
-    if (showRelease) {
+    KnoxOverlayHost(
+        if (showRelease) installedRelease ?: ALPINE_RECOMMENDED_RELEASE else null,
+    ) { installed ->
         ReleaseSheet(
-            installed = installedRelease ?: ALPINE_RECOMMENDED_RELEASE,
+            installed = installed,
             onDismiss = { showRelease = false },
             onSelect = { release ->
                 showRelease = false
@@ -283,7 +286,7 @@ fun AlpineScreen(container: AppContainer, onBack: () -> Unit) {
         )
     }
 
-    pendingRelease?.let { target ->
+    KnoxOverlayHost(pendingRelease) { target ->
         KnoxConfirmDialog(
             title = "Reinstall Alpine?",
             message = "This reinstalls Alpine. Packages you installed with apk are removed. " +

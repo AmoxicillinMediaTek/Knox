@@ -31,6 +31,8 @@ class AgentTools(
         val status: String,
         val output: String,
         val argsError: Boolean = false,
+        /** UI-only write/edit diff JSON; never sent to the model. */
+        val meta: String? = null,
     ) {
         val ok: Boolean get() = status == "ok"
     }
@@ -189,10 +191,24 @@ class AgentTools(
         if (file.isDirectory) return error("Path is a directory: $path")
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_WRITE) return error("Content too large (max 2 MB)")
+        val existed = file.isFile
+        val oldBytes = if (existed && file.length() <= LineDiff.MAX_OLD_BYTES) {
+            runCatching { file.readBytes() }.getOrNull()
+        } else {
+            null
+        }
         return try {
             file.parentFile?.mkdirs()
             file.writeBytes(bytes)
-            ToolResult("ok", "Wrote $path (${bytes.size} bytes)")
+            val diff = when {
+                !existed -> LineDiff.write(null, content)
+                oldBytes == null -> LineDiff.skipped()
+                else -> {
+                    val oldText = readDiffableText(oldBytes)
+                    if (oldText == null) LineDiff.skipped() else LineDiff.write(oldText, content)
+                }
+            }
+            ToolResult("ok", "Wrote $path (${bytes.size} bytes)", meta = encodeMeta(diff))
         } catch (t: Throwable) {
             error("Could not write file: ${t.message}")
         }
@@ -202,7 +218,11 @@ class AgentTools(
         if (oldText.isEmpty()) return ToolResult("error", "Missing required argument 'oldText'.", argsError = true)
         val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
         if (!file.exists() || !file.isFile) return error("File not found: $path")
-        val text = runCatching { file.readText() }.getOrElse { return error("Could not read file: ${it.message}") }
+        val bytes = runCatching { file.readBytes() }.getOrElse {
+            return error("Could not read file: ${it.message}")
+        }
+        val text = String(bytes, Charsets.UTF_8)
+        val skipDiff = bytes.size > LineDiff.MAX_OLD_BYTES || looksBinary(bytes)
         val count = countOccurrences(text, oldText)
         when {
             count == 0 -> return error("oldText was not found in $path")
@@ -218,11 +238,19 @@ class AgentTools(
         }
         return try {
             file.writeText(updated)
-            ToolResult("ok", if (replaceAll) "Replaced $count occurrences in $path" else "Edited $path")
+            val diff = if (skipDiff) LineDiff.skipped() else LineDiff.edit(text, updated)
+            ToolResult(
+                "ok",
+                if (replaceAll) "Replaced $count occurrences in $path" else "Edited $path",
+                meta = encodeMeta(diff),
+            )
         } catch (t: Throwable) {
             error("Could not write file: ${t.message}")
         }
     }
+
+    private fun encodeMeta(diff: FileDiff): String? =
+        runCatching { LineDiff.encode(diff) }.getOrNull()
 
     private fun presentFiles(paths: List<String>): ToolResult {
         val lines = mutableListOf<String>()

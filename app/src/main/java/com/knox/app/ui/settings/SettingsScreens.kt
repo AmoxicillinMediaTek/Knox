@@ -56,6 +56,7 @@ import com.knox.app.data.prefs.Appearance
 import com.knox.app.ui.components.CardContainer
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxConfirmDialog
+import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxSlider
@@ -493,7 +494,7 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
         }
     }
 
-    if (showDeleteAll) {
+    KnoxOverlayHost(if (showDeleteAll) Unit else null) {
         KnoxConfirmDialog(
             title = "Delete all chats?",
             message = "This removes every chat and message from this device. It cannot be undone.",
@@ -502,7 +503,7 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
             onDismiss = { showDeleteAll = false },
         )
     }
-    if (showDeleteWorkspaces) {
+    KnoxOverlayHost(if (showDeleteWorkspaces) Unit else null) {
         KnoxConfirmDialog(
             title = "Delete all workspaces?",
             message = "All files the AI wrote in every chat will be removed. This cannot be undone.",
@@ -511,7 +512,7 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
             onDismiss = { showDeleteWorkspaces = false },
         )
     }
-    if (showRequestLog) {
+    KnoxOverlayHost(if (showRequestLog) Unit else null) {
         RequestLogSheet(onDismiss = { showRequestLog = false })
     }
     }

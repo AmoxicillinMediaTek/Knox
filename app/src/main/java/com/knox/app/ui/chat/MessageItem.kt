@@ -44,6 +44,7 @@ import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxIcon
+import com.knox.app.ui.components.LoadingRow
 import com.knox.app.ui.components.ShimmerText
 import com.knox.app.ui.markdown.MarkdownText
 import com.knox.app.ui.markdown.answerMarkdownStyle
@@ -153,10 +154,9 @@ fun StreamingMessageRow(
             )
         } else if (state.reasoning.isBlank()) {
             val loading = state.loadingModel
-            if (loading != null) {
-                ShimmerText("Loading $loading...", style = KnoxTheme.typography.body)
-            } else {
-                KText("...", color = colors.textSecondary, style = KnoxTheme.typography.body)
+            when {
+                loading != null -> LoadingRow("Loading $loading...")
+                state.connecting -> LoadingRow()
             }
         }
     }

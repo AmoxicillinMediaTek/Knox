@@ -77,6 +77,7 @@ object RequestLog {
     private var loggedMessageCount = 0
     private var startedAt = 0L
     private var nextIsCompaction = false
+    private var stoppedByUserRound: Int? = null
 
     fun beginTurn(compaction: Boolean = false) = synchronized(lock) {
         rounds.clear()
@@ -85,6 +86,7 @@ object RequestLog {
         loggedMessageCount = 0
         startedAt = System.currentTimeMillis()
         nextIsCompaction = compaction
+        stoppedByUserRound = null
     }
 
     fun beginRound(number: Int) = synchronized(lock) {
@@ -175,6 +177,9 @@ object RequestLog {
 
     fun noteStreamOptionsRetry() = synchronized(lock) { current?.retryStreamOptions = true }
 
+    /** The user pressed Stop during the given round. */
+    fun noteStoppedByUser(round: Int) = synchronized(lock) { stoppedByUserRound = round }
+
     fun noteUsage(usage: Usage) = synchronized(lock) { current?.usage = usage }
 
     fun setParsedCalls(calls: List<CallSnapshot>) = synchronized(lock) {
@@ -196,6 +201,7 @@ object RequestLog {
             builder.appendLine("Last turn request log")
             builder.appendLine("Kind: ${if (rounds.any { it.compaction }) "context compaction" else "chat"}")
             builder.appendLine("State: ${state.label()}")
+            stoppedByUserRound?.let { builder.appendLine("Stopped by user in round $it") }
             builder.appendLine("Rounds: ${rounds.size}")
             builder.appendLine("Tool calls per round:")
             rounds.forEach { round ->

@@ -43,6 +43,7 @@ import com.knox.app.ui.components.CardContainer
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
+import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxSwitch
@@ -282,7 +283,7 @@ private fun ProviderEditor(
             }
         }
 
-        if (showDelete) {
+        KnoxOverlayHost(if (showDelete) Unit else null) {
             KnoxConfirmDialog(
                 title = "Delete provider?",
                 message = "This removes the provider and its cached models. Chats are kept.",

@@ -83,7 +83,7 @@ fun DiagnosticsCard(summary: String, report: String, modifier: Modifier = Modifi
         }
     }
 
-    if (showFull) {
+    KnoxOverlayHost(if (showFull) Unit else null) {
         KnoxBottomSheet(onDismiss = { showFull = false }) {
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
