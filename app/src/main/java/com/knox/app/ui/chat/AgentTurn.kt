@@ -22,11 +22,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -38,26 +40,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.knox.app.data.context.ContextEstimator
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.export.KnoxJson
 import com.knox.app.ui.components.KText
+import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxSpinner
+import com.knox.app.ui.components.ShimmerText
 import com.knox.app.ui.markdown.MarkdownText
+import com.knox.app.ui.markdown.MarkdownStyle
 import com.knox.app.ui.markdown.answerMarkdownStyle
 import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.ui.theme.scaledSp
 import com.knox.app.util.FileKind
 import com.knox.app.util.FileTypes
+import com.knox.app.util.copyToClipboard
+import com.knox.app.util.toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -72,12 +85,19 @@ import java.util.Locale
 sealed interface ChatRow {
     data class User(val message: MessageEntity) : ChatRow
     data class Turn(val messages: List<MessageEntity>) : ChatRow
+    data class Compaction(val message: MessageEntity) : ChatRow
 }
 
 fun buildChatRows(messages: List<MessageEntity>): List<ChatRow> {
     val rows = mutableListOf<ChatRow>()
     var current: MutableList<MessageEntity>? = null
     for (message in messages) {
+        if (message.kind == "compaction") {
+            current?.let { rows.add(ChatRow.Turn(it.toList())) }
+            current = null
+            rows.add(ChatRow.Compaction(message))
+            continue
+        }
         if (message.roleEnum == Role.USER) {
             current?.let { rows.add(ChatRow.Turn(it.toList())) }
             current = null
@@ -134,19 +154,21 @@ fun AiTurnRow(
     entries: List<MessageEntity>,
     workspace: File?,
     actionsVisible: Boolean,
+    isLastTurn: Boolean,
     onCopy: (String) -> Unit,
     onSelect: (String) -> Unit,
     onShare: (String) -> Unit,
+    onRegenerate: () -> Unit,
     onCopyCode: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
-    toolsNote: String?,
-    notice: String?,
+    onOpenProviders: () -> Unit,
 ) {
     val joinedAnswer = mutableListOf<String>()
     Column(Modifier.fillMaxWidth()) {
         entries.forEach { message ->
             if (message.roleEnum != Role.ASSISTANT) return@forEach
+            if (message.kind == "compaction") return@forEach
             if (!message.reasoning.isNullOrBlank()) {
                 ThinkingAccordion(
                     reasoning = message.reasoning,
@@ -172,24 +194,38 @@ fun AiTurnRow(
             }
         }
 
+        // Stored generation notices sit inside the turn, after its rows.
+        entries.forEach { message ->
+            if (message.roleEnum != Role.ASSISTANT) return@forEach
+            if (message.kind == "compaction") return@forEach
+            val notice = message.turnNotice() ?: return@forEach
+            Spacer(Modifier.height(10.dp))
+            val canRetry = isLastTurn && notice.severity == TurnNoticeSeverity.ERROR
+            val needsProviders = message.errorKind in setOf("http_401", "http_403", "http_404")
+            TurnNotice(
+                severity = notice.severity,
+                title = notice.title,
+                message = notice.message,
+                details = notice.details,
+            ) {
+                if (canRetry) {
+                    TurnNoticeAction("Retry", onRegenerate)
+                    if (needsProviders) Spacer(Modifier.width(10.dp))
+                }
+                if (needsProviders) TurnNoticeAction("Open Providers", onOpenProviders)
+            }
+        }
+
         val answer = joinedAnswer.joinToString("\n\n")
-        if (actionsVisible && answer.isNotBlank()) {
+        if (actionsVisible) {
             MessageActions(
                 onCopy = { onCopy(answer) },
                 onSelect = { onSelect(answer) },
                 onShare = { onShare(answer) },
                 onEdit = null,
+                onRegenerate = onRegenerate,
+                showTextActions = answer.isNotBlank(),
             )
-        }
-
-        if (!toolsNote.isNullOrBlank()) {
-            Spacer(Modifier.height(6.dp))
-            KText(toolsNote, color = KnoxTheme.colors.textSecondary, style = KnoxTheme.typography.small)
-        }
-
-        if (!notice.isNullOrBlank()) {
-            Spacer(Modifier.height(6.dp))
-            KText(notice, color = KnoxTheme.colors.danger, style = KnoxTheme.typography.small)
         }
 
         val paths = presentedPaths(entries).distinct()
@@ -201,6 +237,144 @@ fun AiTurnRow(
             }
         }
     }
+}
+
+/* -------------------------------------------------------- compaction row */
+
+@Composable
+fun CompactionMessageBlock(
+    message: MessageEntity,
+    streamingText: String?,
+    onCopyCode: (String) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    val context = LocalContext.current
+    val state = message.compactionState ?: "done"
+
+    if (state == "failed") {
+        val notice = message.turnNotice()
+            ?: TurnNoticeData(
+                TurnNoticeSeverity.ERROR,
+                "Could not compact the context.",
+                message.errorMessage.orEmpty(),
+                message.errorDetails,
+            )
+        TurnNotice(
+            severity = notice.severity,
+            title = notice.title,
+            message = notice.message,
+            details = notice.details,
+        ) {
+            TurnNoticeAction("Retry", onRetry)
+        }
+        return
+    }
+
+    val running = state == "running"
+    var expanded by remember(message.id) { mutableStateOf(running) }
+    var userToggled by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(running) {
+        if (!userToggled) expanded = running
+    }
+
+    KnoxAccordion(
+        expanded = expanded,
+        onToggle = {
+            userToggled = true
+            expanded = !expanded
+        },
+        header = {
+            KnoxIcon(Icons.Outlined.Layers, null, Modifier.size(18.dp), colors.textSecondary)
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                if (running) {
+                    ShimmerText("Compacting context...", style = KnoxTheme.typography.secondary)
+                } else {
+                    KText(
+                        "Context compacted",
+                        color = colors.textSecondary,
+                        style = KnoxTheme.typography.secondary,
+                    )
+                    val before = message.tokensBefore ?: 0L
+                    val after = message.completionTokens?.toLong()
+                        ?: ContextEstimator.estimateText(message.content)
+                    Spacer(Modifier.height(2.dp))
+                    KText(
+                        "${ContextEstimator.formatTokens(before)} → " +
+                            "${ContextEstimator.formatTokens(after)} tokens (est.)",
+                        color = colors.textSecondary,
+                        style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+                    )
+                }
+            }
+        },
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp)
+                .drawBehind {
+                    drawRect(
+                        color = colors.border,
+                        topLeft = Offset(0f, 0f),
+                        size = Size(2.dp.toPx(), size.height),
+                    )
+                },
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp)) {
+                KText(
+                    "Earlier messages stay visible but are no longer sent to the AI. " +
+                        "It continues from this summary.",
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+                )
+                val summary = streamingText ?: message.content
+                if (summary.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    MarkdownText(
+                        markdown = summary,
+                        modifier = Modifier,
+                        style = compactionMarkdownStyle(),
+                        streaming = running,
+                        onCopyCode = onCopyCode,
+                    )
+                }
+                if (!running && message.content.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                context.copyToClipboard(message.content)
+                                context.toast("Copied")
+                            }
+                            .padding(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        KnoxIcon(
+                            Icons.Outlined.ContentCopy,
+                            "Copy summary",
+                            Modifier.size(16.dp),
+                            colors.textSecondary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun compactionMarkdownStyle(): MarkdownStyle {
+    val colors = KnoxTheme.colors
+    return answerMarkdownStyle().copy(
+        textColor = Color(0xFFE5E5E5),
+        mutedColor = colors.textSecondary,
+        baseSizeSp = 15f,
+        headingSizesSp = listOf(19f, 17f, 16f, 15f),
+        codeTextColor = Color(0xFFE5E5E5),
+    )
 }
 
 @Composable

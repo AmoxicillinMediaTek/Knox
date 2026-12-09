@@ -1,6 +1,7 @@
 package com.knox.app.data.repo
 
 import android.util.Log
+import com.knox.app.data.context.ContextEstimator
 import com.knox.app.data.db.ChatDao
 import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageDao
@@ -19,9 +20,11 @@ import com.knox.app.data.prefs.ThinkingMode
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.remote.ChatApi
+import com.knox.app.data.remote.FailureKind
 import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
 import com.knox.app.data.remote.ToolCallAccumulator
+import com.knox.app.data.remote.Usage
 import com.knox.app.tools.toolDefinitions
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.flow.Flow
@@ -51,6 +54,13 @@ data class ChatRequestParams(
     val sendThinking: ThinkingMode = ThinkingMode.AUTO,
     val enableTools: Boolean = true,
     val allowToolsFallback: Boolean = true,
+)
+
+/** A failure that is shown inline inside the AI turn and persisted on a message. */
+data class TurnFailure(
+    val kind: String,
+    val message: String,
+    val details: String,
 )
 
 class ChatRepository(
@@ -122,6 +132,7 @@ class ChatRepository(
         reasoning: String?,
         thinkingMs: Long?,
         toolCallsJson: String? = null,
+        usage: Usage? = null,
     ): Long {
         val count = messageDao.count(chatId)
         val now = System.currentTimeMillis()
@@ -135,11 +146,89 @@ class ChatRepository(
                 toolCallsJson = toolCallsJson,
                 createdAt = now,
                 orderIndex = count,
+                promptTokens = usage?.promptTokens,
+                completionTokens = usage?.completionTokens,
             ),
         )
         chatDao.touch(chatId, now)
         return id
     }
+
+    /** Inserts the empty assistant row that carries an inline error. */
+    suspend fun addErrorMessage(chatId: Long, failure: TurnFailure): Long {
+        val count = messageDao.count(chatId)
+        val now = System.currentTimeMillis()
+        val id = messageDao.insert(
+            MessageEntity(
+                chatId = chatId,
+                role = "assistant",
+                content = "",
+                createdAt = now,
+                orderIndex = count,
+                errorKind = failure.kind,
+                errorMessage = failure.message.ifBlank { null },
+                errorDetails = failure.details.ifBlank { null },
+            ),
+        )
+        chatDao.touch(chatId, now)
+        return id
+    }
+
+    suspend fun setMessageError(id: Long, failure: TurnFailure) =
+        messageDao.setError(
+            id,
+            failure.kind,
+            failure.message.take(500),
+            failure.details,
+        )
+
+    suspend fun addCompactionMessage(
+        chatId: Long,
+        state: String,
+        content: String,
+        tokensBefore: Long,
+    ): Long {
+        val count = messageDao.count(chatId)
+        val now = System.currentTimeMillis()
+        val id = messageDao.insert(
+            MessageEntity(
+                chatId = chatId,
+                role = "assistant",
+                content = content,
+                createdAt = now,
+                orderIndex = count,
+                kind = "compaction",
+                compactionState = state,
+                tokensBefore = tokensBefore,
+            ),
+        )
+        chatDao.touch(chatId, now)
+        return id
+    }
+
+    suspend fun updateCompaction(
+        id: Long,
+        state: String,
+        content: String,
+        completionTokens: Int? = null,
+        failure: TurnFailure? = null,
+    ) = messageDao.updateCompaction(
+        id = id,
+        state = state,
+        content = content,
+        completionTokens = completionTokens,
+        errorKind = failure?.kind,
+        errorMessage = failure?.message?.take(500),
+        errorDetails = failure?.details,
+    )
+
+    suspend fun deleteMessage(id: Long) = messageDao.deleteById(id)
+
+    suspend fun getMessages(chatId: Long): List<MessageEntity> = messageDao.getByChat(chatId)
+
+    suspend fun touchChat(chatId: Long) = chatDao.touch(chatId, System.currentTimeMillis())
+
+    suspend fun deleteAfter(chatId: Long, orderIndex: Int) = messageDao.deleteAfter(chatId, orderIndex)
 
     suspend fun addToolMessage(
         chatId: Long,
@@ -203,16 +292,26 @@ class ChatRepository(
     /** Provider+model keys that rejected `reasoning_content`, remembered for the session. */
     private val reasoningContentUnsupportedModels = mutableSetOf<String>()
 
+    /** Provider+model keys that rejected `stream_options`, remembered for the session. */
+    private val streamUsageUnsupportedModels = mutableSetOf<String>()
+
     fun modelKey(params: ChatRequestParams): String = "${params.provider.id}:${params.modelId}"
 
     fun streamReply(chatId: Long, params: ChatRequestParams): Flow<StreamEvent> = flow {
-        val history = messageDao.getByChat(chatId)
+        val allMessages = messageDao.getByChat(chatId)
+        val compaction = latestDoneCompaction(allMessages)
+        val history = if (compaction != null) {
+            allMessages.filter { it.orderIndex > compaction.orderIndex }
+        } else {
+            allMessages
+        }
         val apiKey = providerRepository.apiKeyOf(params.provider)
         val key = modelKey(params)
         var includeReasoningEffort = params.effort != ModelEffort.DEFAULT &&
             params.provider.id !in reasoningUnsupportedProviders
         var includeTools = params.enableTools && key !in toolsUnsupportedModels
         var includeParallel = params.enableTools && key !in parallelUnsupportedModels
+        var includeUsage = key !in streamUsageUnsupportedModels
         var includeReasoningHistory = when (params.sendThinking) {
             ThinkingMode.ON -> true
             ThinkingMode.OFF -> false
@@ -238,6 +337,8 @@ class ChatRepository(
                 includeParallel = includeParallel,
                 injectThinkingInstruction = params.effort != ModelEffort.NONE &&
                     settingsRepository.needsPromptReasoning(key),
+                includeUsage = includeUsage,
+                compactionSummary = compaction?.content,
             )
             try {
                 emitAll(
@@ -268,6 +369,12 @@ class ChatRepository(
                     includeParallel = false
                     parallelUnsupportedModels.add(key)
                     RequestLog.noteParallelRetry()
+                    continue
+                }
+                if (parameterError && includeUsage && mentionsStreamOptionsError(message)) {
+                    includeUsage = false
+                    streamUsageUnsupportedModels.add(key)
+                    RequestLog.noteStreamOptionsRetry()
                     continue
                 }
                 if (attempts <= 4 && parameterError && includeReasoningEffort && mentionsParameterError(message)) {
@@ -332,6 +439,281 @@ class ChatRepository(
             text.contains("extra inputs") ||
             text.contains("extra_forbidden") ||
             (text.contains("unknown") && text.contains("reasoning"))
+    }
+
+    private fun mentionsStreamOptionsError(message: String): Boolean {
+        val text = message.lowercase()
+        if (text.contains("stream_options") || text.contains("include_usage")) return true
+        val rejects = text.contains("unknown") || text.contains("unsupported") ||
+            text.contains("unrecognized") || text.contains("not permitted")
+        return rejects && text.contains("parameter")
+    }
+
+    // ------------------------------------------------------- compaction/data
+
+    private fun latestDoneCompaction(history: List<MessageEntity>): MessageEntity? =
+        history.lastOrNull { it.kind == "compaction" && it.compactionState == "done" }
+
+    private fun MessageEntity.isErrorCarrier(): Boolean =
+        roleEnum == Role.ASSISTANT &&
+            content.isBlank() &&
+            reasoning.isNullOrBlank() &&
+            toolCallsJson.isNullOrBlank()
+
+    /**
+     * Builds the exact request body that would be sent now, without network,
+     * so the context estimate matches the real request.
+     */
+    suspend fun buildDryRunBody(history: List<MessageEntity>, params: ChatRequestParams): String {
+        val compaction = latestDoneCompaction(history)
+        val sent = if (compaction != null) {
+            history.filter { it.orderIndex > compaction.orderIndex }
+        } else {
+            history
+        }
+        val key = modelKey(params)
+        val includeTools = params.enableTools && key !in toolsUnsupportedModels
+        val includeParallel = params.enableTools && key !in parallelUnsupportedModels
+        val includeReasoningHistory = when (params.sendThinking) {
+            ThinkingMode.ON -> true
+            ThinkingMode.OFF -> false
+            ThinkingMode.AUTO -> sent.any {
+                it.roleEnum == Role.TOOL || (it.roleEnum == Role.ASSISTANT && !it.toolCallsJson.isNullOrBlank())
+            }
+        } && key !in reasoningContentUnsupportedModels
+        return buildRequestBody(
+            modelId = params.modelId,
+            history = sent,
+            systemPrompt = params.systemPrompt,
+            temperature = params.temperature,
+            maxTokens = params.maxTokens,
+            reasoningEffort = if (params.effort != ModelEffort.DEFAULT &&
+                params.provider.id !in reasoningUnsupportedProviders
+            ) {
+                params.effort.apiValue
+            } else {
+                null
+            },
+            includeReasoningHistory = includeReasoningHistory,
+            includeTools = includeTools,
+            includeParallel = includeParallel,
+            injectThinkingInstruction = params.effort != ModelEffort.NONE &&
+                settingsRepository.needsPromptReasoning(key),
+            includeUsage = false,
+            compactionSummary = compaction?.content,
+        )
+    }
+
+    /** Builds the inline failure (title is derived from kind in the UI). */
+    fun describeFailure(params: ChatRequestParams, error: Throwable): TurnFailure {
+        val apiKey = runCatching { providerRepository.apiKeyOf(params.provider) }.getOrDefault("")
+        fun scrub(text: String): String =
+            if (apiKey.isBlank()) text else text.replace(apiKey, "[redacted]")
+
+        if (error is ApiException) {
+            val code = error.code
+            val details = buildString {
+                appendLine("HTTP: ${code ?: "(none)"}")
+                appendLine("Host: ${error.host?.takeIf { it.isNotBlank() } ?: "(unknown)"}")
+                appendLine("Path: ${error.path?.takeIf { it.isNotBlank() } ?: "(unknown)"}")
+                appendLine("Provider: ${params.provider.name}")
+                appendLine("Model: ${params.modelId}")
+                val body = error.body.orEmpty()
+                if (body.isNotBlank()) {
+                    appendLine("Response body:")
+                    append(body.take(2_000))
+                }
+            }
+            if (code != null) {
+                val kind = when (code) {
+                    401 -> "http_401"
+                    403 -> "http_403"
+                    404 -> "http_404"
+                    429 -> "http_429"
+                    400, 422 -> "http_400"
+                    in 500..599 -> "http_500"
+                    else -> "http_400"
+                }
+                return TurnFailure(
+                    kind = kind,
+                    message = scrub(error.message.orEmpty().trim()).take(500),
+                    details = scrub(details),
+                )
+            }
+            return when (error.kind) {
+                FailureKind.TIMEOUT ->
+                    TurnFailure("timeout", "The request timed out.", scrub(details))
+
+                FailureKind.INTERRUPTED ->
+                    TurnFailure("interrupted", "The connection was interrupted.", scrub(details))
+
+                else -> TurnFailure(
+                    "network",
+                    scrub(error.message.orEmpty().trim()).take(500),
+                    scrub(details),
+                )
+            }
+        }
+
+        return TurnFailure(
+            kind = "unknown",
+            message = scrub(error.message ?: error.javaClass.simpleName).take(500),
+            details = "",
+        )
+    }
+
+    /** Request pipeline for compaction: no tools, no reasoning, usage included. */
+    fun streamCompaction(
+        params: ChatRequestParams,
+        systemPrompt: String,
+        transcript: String,
+    ): Flow<StreamEvent> = flow {
+        val key = modelKey(params)
+        val apiKey = providerRepository.apiKeyOf(params.provider)
+        val temperature = minOf(params.temperature, COMPACTION_TEMPERATURE)
+        var includeUsage = key !in streamUsageUnsupportedModels
+        var attempts = 0
+        while (true) {
+            val body = buildCompactionRequestBody(
+                modelId = params.modelId,
+                systemPrompt = systemPrompt,
+                transcript = transcript,
+                temperature = temperature,
+                maxTokens = params.maxTokens,
+                includeUsage = includeUsage,
+            )
+            try {
+                emitAll(
+                    api.streamChat(
+                        baseUrl = params.provider.baseUrl,
+                        apiKey = apiKey,
+                        requestJson = body,
+                        meta = RequestLog.RequestMeta(effort = "none", sendThinking = "off"),
+                    ),
+                )
+                return@flow
+            } catch (error: ApiException) {
+                attempts++
+                val parameterError = error.code == 400 || error.code == 422
+                if (attempts <= 2 && parameterError && includeUsage &&
+                    mentionsStreamOptionsError(error.message.orEmpty())
+                ) {
+                    includeUsage = false
+                    streamUsageUnsupportedModels.add(key)
+                    RequestLog.noteStreamOptionsRetry()
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    /**
+     * Plain-text transcript of everything currently sent, plus the generated
+     * workspace tree, shortened to about 90% of the context when it is known.
+     */
+    suspend fun buildCompactionTranscript(
+        chatId: Long,
+        previousSummary: String?,
+        focus: String,
+        contextLimit: Long?,
+    ): String {
+        val all = messageDao.getByChat(chatId)
+        val marker = latestDoneCompaction(all)
+        val after = if (marker != null) {
+            all.filter { it.orderIndex > marker.orderIndex }
+        } else {
+            all
+        }
+        val included = after.filter {
+            it.kind != "compaction" && !it.isErrorCarrier() && it.roleEnum != Role.SYSTEM
+        }
+        val summaryBlock = previousSummary?.takeIf { it.isNotBlank() }
+            ?.let { "Summary of earlier conversation:\n$it" }
+        val tree = workspaceFor(chatId)?.let { buildWorkspaceTree(it) }
+
+        fun assemble(body: List<String>, omitted: Boolean): String = buildString {
+            summaryBlock?.let {
+                appendLine(it)
+                appendLine()
+            }
+            if (omitted) {
+                appendLine("[older messages omitted]")
+                appendLine()
+            }
+            body.forEach {
+                appendLine(it)
+                appendLine()
+            }
+            tree?.let {
+                appendLine("## Workspace file tree (generated by the app)")
+                appendLine(it)
+                appendLine()
+            }
+            if (focus.isNotBlank()) appendLine("Focus: ${focus.trim()}")
+        }.trim()
+
+        fun render(toolLimit: Int, drop: Int): String {
+            val slice = included.drop(drop)
+            return assemble(slice.map { formatTranscriptMessage(it, toolLimit) }, drop > 0)
+        }
+
+        val threshold = contextLimit?.takeIf { it > 0L }?.let { (it * 9L) / 10L }
+        var text = render(2_000, 0)
+        if (threshold != null && ContextEstimator.estimateText(text) > threshold) {
+            text = render(500, 0)
+            var drop = 1
+            while (included.size - drop > 0 && ContextEstimator.estimateText(text) > threshold) {
+                text = render(500, drop)
+                drop++
+            }
+        }
+        return text
+    }
+
+    private fun formatTranscriptMessage(message: MessageEntity, toolLimit: Int): String {
+        fun cut(text: String, limit: Int = 8_000): String =
+            if (text.length <= limit) text else text.take(limit) + "…"
+        return when (message.roleEnum) {
+            Role.USER -> "[user] " + cut(message.content)
+
+            Role.ASSISTANT -> buildString {
+                if (message.content.isNotBlank()) append("[assistant] ").append(cut(message.content))
+                parseToolCalls(message.toolCallsJson).forEach { call ->
+                    if (isNotEmpty()) appendLine()
+                    append("[tool call ${call.name}] ").append(cut(call.arguments))
+                }
+            }.ifBlank { "[assistant] " }
+
+            Role.TOOL -> "[tool result] " + message.content.take(toolLimit)
+
+            Role.SYSTEM -> ""
+        }
+    }
+
+    private fun buildWorkspaceTree(root: File): String? {
+        val canonicalRoot = runCatching { root.canonicalFile }.getOrNull() ?: return null
+        if (!canonicalRoot.isDirectory) return null
+        val lines = mutableListOf<String>()
+        fun walk(dir: File, depth: Int) {
+            if (depth > 3 || lines.size >= MAX_TREE_ENTRIES) return
+            val children = dir.listFiles()?.sortedBy { it.name.lowercase() } ?: return
+            for (child in children) {
+                if (lines.size >= MAX_TREE_ENTRIES) return
+                if (child.name in TREE_SKIP_NAMES) continue
+                val canonical = runCatching { child.canonicalFile }.getOrNull() ?: continue
+                if (!canonical.path.startsWith(canonicalRoot.path + File.separator)) continue
+                val relative = canonical.relativeTo(canonicalRoot).path.replace(File.separatorChar, '/')
+                if (canonical.isDirectory) {
+                    lines.add("- $relative/")
+                    walk(canonical, depth + 1)
+                } else if (canonical.isFile) {
+                    lines.add("- $relative (${canonical.length()} B)")
+                }
+            }
+        }
+        walk(canonicalRoot, 1)
+        return if (lines.isEmpty()) null else lines.joinToString("\n")
     }
 
     /**
@@ -438,6 +820,8 @@ class ChatRepository(
         includeTools: Boolean,
         includeParallel: Boolean,
         injectThinkingInstruction: Boolean,
+        includeUsage: Boolean,
+        compactionSummary: String?,
     ): String {
         val messages = mutableListOf<JsonObject>()
         val pendingToolCalls = mutableListOf<String>()
@@ -457,6 +841,13 @@ class ChatRepository(
 
         val systemContent = buildList {
             if (systemPrompt.isNotBlank()) add(systemPrompt.trim())
+            if (!compactionSummary.isNullOrBlank()) {
+                add(
+                    "The earlier part of this conversation was compacted to save context. " +
+                        "Continue the work from this summary:\n\n<summary>\n" +
+                        compactionSummary.trim() + "\n</summary>",
+                )
+            }
             if (injectThinkingInstruction) add(HIDDEN_THINKING_INSTRUCTION)
             if (includeTools) add(HIDDEN_TOOLS_INSTRUCTION)
         }.joinToString("\n\n")
@@ -470,6 +861,8 @@ class ChatRepository(
         }
 
         for (message in history) {
+            if (message.kind == "compaction") continue
+            if (message.isErrorCarrier()) continue
             when (message.roleEnum) {
                 Role.SYSTEM -> Unit
 
@@ -504,9 +897,39 @@ class ChatRepository(
                 put("tool_choice", "auto")
                 if (includeParallel) put("parallel_tool_calls", false)
             }
+            if (includeUsage) {
+                putJsonObject("stream_options") { put("include_usage", true) }
+            }
             putJsonArray("messages") { messages.forEach { add(it) } }
         }.toString()
     }
+
+    private fun buildCompactionRequestBody(
+        modelId: String,
+        systemPrompt: String,
+        transcript: String,
+        temperature: Float,
+        maxTokens: Int?,
+        includeUsage: Boolean,
+    ): String = buildJsonObject {
+        put("model", modelId)
+        put("stream", true)
+        put("temperature", temperature)
+        if (maxTokens != null) put("max_tokens", maxTokens)
+        if (includeUsage) {
+            putJsonObject("stream_options") { put("include_usage", true) }
+        }
+        putJsonArray("messages") {
+            addJsonObject {
+                put("role", "system")
+                put("content", systemPrompt)
+            }
+            addJsonObject {
+                put("role", "user")
+                put("content", transcript)
+            }
+        }
+    }.toString()
 
     private fun userMessageJson(message: MessageEntity): JsonObject = buildJsonObject {
         put("role", "user")
@@ -611,6 +1034,24 @@ class ChatRepository(
 
     companion object {
         private const val TAG = "ChatRepository"
+
+        private const val COMPACTION_TEMPERATURE = 0.3f
+        private const val MAX_TREE_ENTRIES = 200
+
+        private val TREE_SKIP_NAMES = setOf(".git", "node_modules", "__pycache__", ".cache")
+
+        /** Hidden compaction instruction; never shown in the UI. */
+        const val COMPACTION_SYSTEM_PROMPT =
+            "You compact conversations. Another AI assistant will continue this project using only your " +
+                "summary, so it must contain everything needed. Write the summary in Markdown with exactly " +
+                "these sections, leaving out a section only if it is empty: ## Goal, ## Current state, " +
+                "## Decisions and constraints, ## Files (workspace paths, what each is for, and its status), " +
+                "## Commands and results that matter, ## Open tasks and next steps, ## Details to remember " +
+                "(names, URLs, versions, user preferences, unresolved error messages). Rules: be specific and " +
+                "factual and never invent; keep exact file paths, commands, identifiers and error text; " +
+                "include short code only when it is needed to continue; never include secrets or API keys; no " +
+                "pleasantries; do not call tools; do not reply to the conversation, only summarize it; write " +
+                "in the user's language."
 
         private const val HIDDEN_THINKING_INSTRUCTION =
             "Before answering, think step by step inside  thinking</think> tags, " +

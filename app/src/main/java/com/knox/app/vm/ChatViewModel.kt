@@ -3,10 +3,14 @@ package com.knox.app.vm
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.knox.app.data.context.ContextBreakdown
+import com.knox.app.data.context.ContextEstimator
+import com.knox.app.data.context.ContextUsage
 import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
+import com.knox.app.data.db.Role
 import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.data.export.attachments
@@ -16,9 +20,11 @@ import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
 import com.knox.app.data.remote.ToolArgsState
 import com.knox.app.data.remote.ToolCallAccumulator
+import com.knox.app.data.remote.Usage
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.data.repo.TurnFailure
 import com.knox.app.tools.AgentTools
 import com.knox.app.tools.BashExecutor
 import com.knox.app.util.ThinkingParser
@@ -28,15 +34,15 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,12 +66,19 @@ data class StreamingState(
     val thinkingMs: Long? = null,
 )
 
+/** Live summary text while a compaction is streaming. */
+data class CompactionStream(
+    val messageId: Long,
+    val text: String,
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
     private val chatRepository: ChatRepository,
     private val providerRepository: ProviderRepository,
     private val settingsRepository: SettingsRepository,
     private val shell: BashExecutor,
+    private val appScope: kotlinx.coroutines.CoroutineScope,
 ) : ViewModel() {
 
     val chats: StateFlow<List<ChatEntity>> = chatRepository.observeChats()
@@ -96,11 +109,40 @@ class ChatViewModel(
     private val _streaming = MutableStateFlow(StreamingState())
     val streaming: StateFlow<StreamingState> = _streaming.asStateFlow()
 
-    private val _toolsNote = MutableStateFlow<String?>(null)
-    val toolsNote: StateFlow<String?> = _toolsNote.asStateFlow()
+    private val _compactionStream = MutableStateFlow<CompactionStream?>(null)
+    val compactionStream: StateFlow<CompactionStream?> = _compactionStream.asStateFlow()
 
-    private val _turnNotice = MutableStateFlow<String?>(null)
-    val turnNotice: StateFlow<String?> = _turnNotice.asStateFlow()
+    private val _activeCompactionId = MutableStateFlow<Long?>(null)
+    val activeCompactionId: StateFlow<Long?> = _activeCompactionId.asStateFlow()
+
+    /** Current context-window use, computed off the main thread. */
+    val contextUsage: StateFlow<ContextUsage?> = combine(messages, settings, enabledModels) { list, current, modelList ->
+        Triple(list, current, modelList)
+    }.mapLatest { (list, current, modelList) ->
+        if (list.isEmpty() || !current.hasActiveModel) return@mapLatest null
+        // Throttle recomputation to about every 300 ms.
+        delay(300)
+        val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
+            ?: return@mapLatest null
+        val model = modelList.firstOrNull {
+            it.providerId == provider.id && it.modelId == current.activeModelId
+        }
+        val setting = current.settingFor(provider.id, current.activeModelId)
+        val params = ChatRequestParams(
+            provider = provider,
+            modelId = current.activeModelId,
+            systemPrompt = current.systemPrompt,
+            temperature = current.temperature,
+            maxTokens = current.maxTokens,
+            effort = setting.effort,
+            sendThinking = setting.sendThinking,
+        )
+        withContext(Dispatchers.Default) {
+            val body = runCatching { chatRepository.buildDryRunBody(list, params) }.getOrNull()
+                ?: return@withContext null
+            buildContextUsage(list, body, model, setting.contextOverride)
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -109,31 +151,35 @@ class ChatViewModel(
         .flatMapLatest { query -> chatRepository.observeChatsFiltered(query.trim()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    private val _events = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val events: SharedFlow<String> = _events
-
     private var streamJob: Job? = null
+    private var compactionJob: Job? = null
     private var starting = false
 
     fun selectChat(id: Long?) {
         streamJob?.cancel()
-        _toolsNote.value = null
-        _turnNotice.value = null
+        compactionJob?.cancel()
         _activeChatId.value = if (id != null && id > 0L) id else null
     }
 
     fun newChat() {
         streamJob?.cancel()
-        _toolsNote.value = null
-        _turnNotice.value = null
+        compactionJob?.cancel()
         _activeChatId.value = null
     }
 
     fun send(text: String, attachments: List<StoredAttachment>) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && attachments.isEmpty()) return
+        if (_streaming.value.active || compactionJob?.isActive == true) return
         if (!settings.value.hasActiveModel) {
-            _events.tryEmit("Add a provider and select a model first.")
+            viewModelScope.launch {
+                _activeChatId.value?.takeIf { it > 0L }?.let { id ->
+                    chatRepository.addErrorMessage(
+                        id,
+                        TurnFailure("unknown", "Select a model before sending.", ""),
+                    )
+                }
+            }
             return
         }
         startConversation(trimmed, attachments, editFromIndex = null)
@@ -142,10 +188,7 @@ class ChatViewModel(
     fun editAndRegenerate(message: MessageEntity, newText: String) {
         val trimmed = newText.trim()
         if (trimmed.isEmpty()) return
-        if (!settings.value.hasActiveModel) {
-            _events.tryEmit("Add a provider and select a model first.")
-            return
-        }
+        if (!settings.value.hasActiveModel) return
         startConversation(trimmed, message.attachments(), editFromIndex = message.orderIndex)
     }
 
@@ -156,8 +199,6 @@ class ChatViewModel(
     ) {
         if (starting || streamJob?.isActive == true) return
         starting = true
-        _toolsNote.value = null
-        _turnNotice.value = null
 
         // Persist on IO in viewModelScope so the chat survives navigation and Stop.
         viewModelScope.launch(Dispatchers.IO) {
@@ -178,7 +219,6 @@ class ChatViewModel(
                 throw ce
             } catch (t: Exception) {
                 Log.e(TAG, "Could not start conversation", t)
-                _events.tryEmit("Could not save the message.")
                 starting = false
                 return@launch
             }
@@ -195,6 +235,7 @@ class ChatViewModel(
 
     fun stop() {
         streamJob?.cancel()
+        compactionJob?.cancel()
     }
 
     private data class ToolCall(val id: String, val name: String, val arguments: String)
@@ -205,16 +246,23 @@ class ChatViewModel(
         val thinkingMs: Long?,
         val toolCalls: List<ToolCall>,
         val toolCallsJson: String?,
-        val failure: String?,
+        val failure: TurnFailure?,
         val finishReason: String?,
         val cutOff: Boolean,
+        val usage: Usage?,
+        val toolsUnsupported: Boolean,
+    )
+
+    private data class ToolRunResult(
+        val allArgsFailed: Boolean,
+        val failure: TurnFailure?,
     )
 
     private suspend fun runAssistant(chatId: Long) {
         val current = settings.value
         val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
         if (provider == null || current.activeModelId.isBlank()) {
-            _events.tryEmit("No model selected.")
+            chatRepository.addErrorMessage(chatId, TurnFailure("unknown", "Select a model before sending.", ""))
             _streaming.value = StreamingState()
             return
         }
@@ -230,7 +278,10 @@ class ChatViewModel(
         )
         val workspace = chatRepository.workspaceFor(chatId)
         if (workspace == null) {
-            _events.tryEmit("Could not create the chat workspace.")
+            chatRepository.addErrorMessage(
+                chatId,
+                TurnFailure("unknown", "Could not create the chat workspace.", ""),
+            )
             _streaming.value = StreamingState()
             return
         }
@@ -241,57 +292,81 @@ class ChatViewModel(
         var completed = false
         var argumentFailureStreak = 0
         var finalState = RequestLog.TurnState.FINISHED
+        var lastAssistantId: Long? = null
         try {
             while (rounds < MAX_ROUNDS) {
                 rounds++
                 val round = streamRound(chatId, params.copy(allowToolsFallback = rounds == 1), rounds)
                 if (round.failure != null) {
-                    _turnNotice.value = round.failure
-                    _events.tryEmit(round.failure)
+                    val partial = round.content.isNotBlank() || round.reasoning.isNotBlank()
+                    if (partial) {
+                        val id = chatRepository.addAssistantMessage(
+                            chatId = chatId,
+                            content = round.content,
+                            reasoning = round.reasoning.ifBlank { null },
+                            thinkingMs = round.thinkingMs,
+                            usage = round.usage,
+                        )
+                        chatRepository.setMessageError(id, round.failure)
+                        chatRepository.finalizeTitleIfTemporary(chatId)
+                    } else {
+                        chatRepository.addErrorMessage(chatId, round.failure)
+                    }
                     finalState = RequestLog.TurnState.FAILED
                     break
                 }
                 val empty = round.content.isBlank() && round.reasoning.isBlank() && round.toolCalls.isEmpty()
-                if (empty) {
-                    _turnNotice.value = "The model returned an empty response."
-                }
-                chatRepository.addAssistantMessage(
+                val messageId = chatRepository.addAssistantMessage(
                     chatId = chatId,
                     content = round.content,
                     reasoning = round.reasoning.ifBlank { null },
                     thinkingMs = round.thinkingMs,
                     toolCallsJson = round.toolCallsJson,
+                    usage = round.usage,
                 )
+                lastAssistantId = messageId
                 chatRepository.finalizeTitleIfTemporary(chatId)
+
+                if (empty) {
+                    chatRepository.setMessageError(messageId, TurnFailure("empty", "", ""))
+                    completed = true
+                    break
+                }
+                if (round.toolsUnsupported) {
+                    chatRepository.setMessageError(messageId, TurnFailure("tools_unsupported", "", ""))
+                }
 
                 if (round.toolCalls.isEmpty()) {
                     if (round.finishReason == "length") {
-                        _turnNotice.value = "Response was cut off (max tokens). Increase Max tokens in Settings > Personalization."
+                        chatRepository.setMessageError(messageId, TurnFailure("max_tokens", "", ""))
                     }
                     completed = true
                     break
                 }
                 if (round.cutOff) {
                     persistCutOffResults(chatId, round.toolCalls)
-                    _turnNotice.value = "Response was cut off (max tokens). Increase Max tokens in Settings > Personalization."
+                    chatRepository.setMessageError(messageId, TurnFailure("max_tokens", "", ""))
                     completed = true
                     break
                 }
 
                 // Keep streaming for the whole turn; clear only the round's text.
                 _streaming.value = StreamingState(active = true)
-                val allArgsFailed = executeTools(chatId, tools, round.toolCalls)
-                argumentFailureStreak = if (allArgsFailed) argumentFailureStreak + 1 else 0
+                val toolResult = executeTools(chatId, tools, round.toolCalls)
+                argumentFailureStreak = if (toolResult.allArgsFailed) argumentFailureStreak + 1 else 0
                 if (argumentFailureStreak >= 2) {
-                    val message = "The model sent tool calls without arguments. See Settings > Data controls > Last request log."
-                    _turnNotice.value = message
-                    _events.tryEmit(message)
+                    chatRepository.setMessageError(messageId, TurnFailure("tool_args", "", ""))
                     break
                 }
+                toolResult.failure?.let { chatRepository.setMessageError(messageId, it) }
             }
             if (!completed && rounds >= MAX_ROUNDS) {
-                _turnNotice.value = "Stopped after $MAX_ROUNDS tool rounds."
-                _events.tryEmit("Stopped after $MAX_ROUNDS tool rounds.")
+                val id = lastAssistantId
+                if (id != null) {
+                    chatRepository.setMessageError(id, TurnFailure("round_cap", "", ""))
+                } else {
+                    chatRepository.addErrorMessage(chatId, TurnFailure("round_cap", "", ""))
+                }
             }
         } catch (ce: CancellationException) {
             finalState = RequestLog.TurnState.STOPPED
@@ -299,8 +374,9 @@ class ChatViewModel(
         } catch (t: Exception) {
             Log.e(TAG, "Assistant loop failed", t)
             finalState = RequestLog.TurnState.FAILED
-            _turnNotice.value = "Request failed: ${t.message ?: t.javaClass.simpleName}"
-            _events.tryEmit(t.message ?: "Request failed.")
+            runCatching {
+                chatRepository.addErrorMessage(chatId, chatRepository.describeFailure(params, t))
+            }
         } finally {
             RequestLog.finishTurn(finalState)
             _streaming.value = StreamingState()
@@ -320,7 +396,9 @@ class ChatViewModel(
         var answerStarted = false
         var thinkingMs: Long? = null
         var lastFinishReason: String? = null
-        var failure: String? = null
+        var failure: TurnFailure? = null
+        var usage: Usage? = null
+        var toolsUnsupported = false
 
         try {
             chatRepository.streamReply(chatId, params).collect { event ->
@@ -329,6 +407,10 @@ class ChatViewModel(
                         event.reasoning?.let { parser.addReasoningDelta(it) }
                         event.content?.let { parser.addContentDelta(it) }
                         event.finishReason?.let { lastFinishReason = it }
+                        event.usage?.let {
+                            usage = it
+                            RequestLog.noteUsage(it)
+                        }
                         event.toolCalls.forEach { accumulator.accept(it) }
                         val answer = parser.answerText()
                         if (!answerStarted && answer.isNotBlank()) {
@@ -348,7 +430,7 @@ class ChatViewModel(
                     StreamEvent.Completed -> Unit
 
                     StreamEvent.ToolsUnsupported -> {
-                        _toolsNote.value = "This model doesn't support tools."
+                        toolsUnsupported = true
                     }
                 }
             }
@@ -361,7 +443,7 @@ class ChatViewModel(
             throw ce
         } catch (t: Exception) {
             Log.e(TAG, "Stream round failed", t)
-            failure = "Request failed: ${t.message ?: t.javaClass.simpleName}"
+            failure = chatRepository.describeFailure(params, t)
         }
 
         parser.finish()
@@ -408,12 +490,15 @@ class ChatViewModel(
             failure = failure,
             finishReason = lastFinishReason,
             cutOff = cutOff && toolCalls.isNotEmpty(),
+            usage = usage,
+            toolsUnsupported = toolsUnsupported,
         )
     }
 
-    /** Returns true when every call failed because its arguments were empty or invalid. */
-    private suspend fun executeTools(chatId: Long, tools: AgentTools, calls: List<ToolCall>): Boolean {
+    /** Returns whether every call failed on arguments, plus any hard tool failure. */
+    private suspend fun executeTools(chatId: Long, tools: AgentTools, calls: List<ToolCall>): ToolRunResult {
         var allArgsError = calls.isNotEmpty()
+        var failure: TurnFailure? = null
         val cachedResults = mutableMapOf<String, AgentTools.ToolResult>()
         for (call in calls) {
             val messageId = chatRepository.addToolMessage(
@@ -466,13 +551,17 @@ class ChatViewModel(
                         "error",
                     )
                 }
-                _turnNotice.value = "Tool call failed: ${t.message ?: t.javaClass.simpleName}"
+                failure = TurnFailure(
+                    "tool_failed",
+                    t.message ?: t.javaClass.simpleName,
+                    "",
+                )
             } finally {
                 done.set(true)
                 updater.cancel()
             }
         }
-        return allArgsError
+        return ToolRunResult(allArgsFailed = allArgsError, failure = failure)
     }
 
     private fun encodeToolCalls(calls: List<ToolCall>): String = buildJsonArray {
@@ -568,6 +657,7 @@ class ChatViewModel(
         viewModelScope.launch {
             if (_activeChatId.value == id) {
                 streamJob?.cancel()
+                compactionJob?.cancel()
                 _activeChatId.value = null
             }
             chatRepository.deleteChat(id)
@@ -579,6 +669,7 @@ class ChatViewModel(
         viewModelScope.launch {
             if (_activeChatId.value in ids) {
                 streamJob?.cancel()
+                compactionJob?.cancel()
                 _activeChatId.value = null
             }
             chatRepository.deleteChats(ids)
@@ -620,6 +711,302 @@ class ChatViewModel(
         val key = "${current.activeProviderId}:${current.activeModelId}"
         viewModelScope.launch { settingsRepository.setModelSendThinking(key, mode) }
     }
+
+    fun setModelContextOverride(tokens: Int?) {
+        val current = settings.value
+        if (current.activeProviderId <= 0L || current.activeModelId.isBlank()) return
+        val key = "${current.activeProviderId}:${current.activeModelId}"
+        viewModelScope.launch { settingsRepository.setModelContextOverride(key, tokens) }
+    }
+
+    // ---------------------------------------------------------- regenerate
+
+    /**
+     * Deletes the whole turn that starts at [fromMessageId] (and everything
+     * after it) but keeps the user message that started it, then runs the turn
+     * again through the normal streaming entry point.
+     */
+    fun regenerate(fromMessageId: Long) {
+        val chatId = _activeChatId.value?.takeIf { it > 0L } ?: return
+        if (starting || streamJob?.isActive == true) return
+        if (!settings.value.hasActiveModel) return
+        starting = true
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val all = chatRepository.getMessages(chatId)
+                val start = all.firstOrNull { it.id == fromMessageId }
+                if (start == null) {
+                    starting = false
+                    return@launch
+                }
+                val userBefore = all.lastOrNull {
+                    it.orderIndex < start.orderIndex && it.roleEnum == Role.USER
+                }
+                val fromIndex = (userBefore?.orderIndex ?: (start.orderIndex - 1)) + 1
+                chatRepository.truncateFrom(chatId, fromIndex)
+                chatRepository.touchChat(chatId)
+                starting = false
+                startStreaming(chatId)
+            } catch (t: Exception) {
+                Log.e(TAG, "Regenerate failed", t)
+                starting = false
+                _streaming.value = StreamingState()
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- compaction
+
+    fun compact(focus: String) = startCompaction(focus, retry = null)
+
+    /** Re-runs a failed compaction in place. */
+    fun retryCompaction(message: MessageEntity) = startCompaction("", retry = message)
+
+    private fun startCompaction(focus: String, retry: MessageEntity?) {
+        val chatId = _activeChatId.value?.takeIf { it > 0L } ?: return
+        if (starting || streamJob?.isActive == true || compactionJob?.isActive == true) return
+        val current = settings.value
+        val provider = providers.value.firstOrNull { it.id == current.activeProviderId }
+        if (provider == null || current.activeModelId.isBlank()) return
+        val modelSetting = current.settingFor(provider.id, current.activeModelId)
+        val params = ChatRequestParams(
+            provider = provider,
+            modelId = current.activeModelId,
+            systemPrompt = current.systemPrompt,
+            temperature = current.temperature,
+            maxTokens = current.maxTokens,
+            effort = modelSetting.effort,
+            sendThinking = modelSetting.sendThinking,
+            enableTools = false,
+        )
+        val contextLimit = modelSetting.contextOverride?.takeIf { it > 0 }?.toLong()
+            ?: enabledModels.value.firstOrNull {
+                it.providerId == provider.id && it.modelId == current.activeModelId
+            }?.contextLength?.takeIf { it > 0L }
+
+        starting = true
+        _streaming.value = StreamingState(active = true)
+        compactionJob = appScope.launch(Dispatchers.IO) {
+            try {
+                val all = chatRepository.getMessages(chatId)
+                val marker = all.lastOrNull {
+                    it.kind == "compaction" && it.compactionState == "done"
+                }
+                if (retry == null) {
+                    val after = if (marker != null) {
+                        all.filter { it.orderIndex > marker.orderIndex }
+                    } else {
+                        all
+                    }
+                    val hasSomething = after.any {
+                        it.kind != "compaction" && !it.isErrorCarrier() && it.roleEnum != Role.SYSTEM
+                    }
+                    if (!hasSomething) {
+                        starting = false
+                        _streaming.value = StreamingState()
+                        return@launch
+                    }
+                }
+                val transcript = chatRepository.buildCompactionTranscript(
+                    chatId = chatId,
+                    previousSummary = marker?.content,
+                    focus = focus,
+                    contextLimit = contextLimit,
+                )
+                val tokensBefore = contextUsage.value?.tokens ?: 0L
+                val messageId = if (retry != null) {
+                    chatRepository.updateCompaction(retry.id, "running", retry.content)
+                    retry.id
+                } else {
+                    chatRepository.addCompactionMessage(
+                        chatId = chatId,
+                        state = "running",
+                        content = "",
+                        tokensBefore = tokensBefore,
+                    )
+                }
+                _activeCompactionId.value = messageId
+                _compactionStream.value = CompactionStream(messageId, "")
+                starting = false
+                startCompactionStream(chatId, messageId, params, transcript)
+            } catch (ce: CancellationException) {
+                starting = false
+                _streaming.value = StreamingState()
+                throw ce
+            } catch (t: Exception) {
+                Log.e(TAG, "Could not start compaction", t)
+                starting = false
+                _streaming.value = StreamingState()
+            }
+        }
+    }
+
+    private fun startCompactionStream(
+        chatId: Long,
+        messageId: Long,
+        params: ChatRequestParams,
+        transcript: String,
+    ) {
+        streamJob?.cancel()
+        compactionJob = appScope.launch {
+            RequestLog.beginTurn(compaction = true)
+            var finalState = RequestLog.TurnState.FINISHED
+            val text = StringBuilder()
+            var usage: Usage? = null
+            try {
+                chatRepository.streamCompaction(
+                    params = params,
+                    systemPrompt = ChatRepository.COMPACTION_SYSTEM_PROMPT,
+                    transcript = transcript,
+                ).collect { event ->
+                    when (event) {
+                        is StreamEvent.Delta -> {
+                            event.content?.let {
+                                text.append(it)
+                                _compactionStream.value = CompactionStream(messageId, text.toString())
+                            }
+                            event.usage?.let {
+                                usage = it
+                                RequestLog.noteUsage(it)
+                            }
+                        }
+
+                        StreamEvent.Completed -> Unit
+                        StreamEvent.ToolsUnsupported -> Unit
+                    }
+                }
+                val summary = text.toString().trim()
+                if (summary.isBlank()) {
+                    chatRepository.updateCompaction(
+                        messageId,
+                        "failed",
+                        "",
+                        usage?.completionTokens,
+                        TurnFailure("empty", "", ""),
+                    )
+                    finalState = RequestLog.TurnState.FAILED
+                } else {
+                    chatRepository.updateCompaction(
+                        messageId,
+                        "done",
+                        summary,
+                        usage?.completionTokens,
+                        null,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                finalState = RequestLog.TurnState.STOPPED
+                withContext(NonCancellable) {
+                    runCatching { chatRepository.deleteMessage(messageId) }
+                }
+                throw ce
+            } catch (t: Exception) {
+                Log.e(TAG, "Compaction failed", t)
+                finalState = RequestLog.TurnState.FAILED
+                val failure = chatRepository.describeFailure(params, t)
+                withContext(NonCancellable) {
+                    runCatching { chatRepository.updateCompaction(messageId, "failed", "", null, failure) }
+                }
+            } finally {
+                RequestLog.finishTurn(finalState)
+                _compactionStream.value = null
+                _activeCompactionId.value = null
+                _streaming.value = StreamingState()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- context
+
+    private fun buildContextUsage(
+        messages: List<MessageEntity>,
+        bodyJson: String,
+        model: ModelEntity?,
+        override: Int?,
+    ): ContextUsage {
+        val limit = override?.takeIf { it > 0 }?.toLong()
+            ?: model?.contextLength?.takeIf { it > 0L }
+        val source = when {
+            override != null && override > 0 -> "manual"
+            model?.contextLength?.let { it > 0L } == true -> "provider"
+            else -> "unknown"
+        }
+        val marker = messages.lastOrNull {
+            it.kind == "compaction" && it.compactionState == "done"
+        }
+        val sent = if (marker != null) {
+            messages.filter { it.orderIndex > marker.orderIndex }
+        } else {
+            messages
+        }
+        var messageTokens = 0L
+        var toolTokens = 0L
+        sent.forEach { message ->
+            if (message.kind == "compaction" || message.isErrorCarrier()) return@forEach
+            val estimate = ContextEstimator.estimateStoredMessage(
+                role = message.role,
+                content = message.content,
+                reasoning = message.reasoning,
+                toolCallsJson = message.toolCallsJson,
+                attachmentsJson = message.attachmentsJson,
+            )
+            if (message.roleEnum == Role.TOOL) toolTokens += estimate else messageTokens += estimate
+        }
+        val summaryTokens = marker?.let { ContextEstimator.estimateText(it.content) } ?: 0L
+        val full = ContextEstimator.estimateRequestBody(bodyJson)
+        val systemTokens = (full - messageTokens - toolTokens - summaryTokens).coerceAtLeast(0L)
+        val breakdown = ContextBreakdown(
+            systemAndTools = systemTokens,
+            messages = messageTokens,
+            toolResults = toolTokens,
+            summary = summaryTokens,
+        )
+
+        val anchor = messages.lastOrNull { message ->
+            message.kind == null &&
+                (message.promptTokens != null || message.completionTokens != null) &&
+                (marker == null || message.orderIndex > marker.orderIndex)
+        }
+        val tokens: Long
+        val estimated: Boolean
+        if (anchor != null) {
+            val afterTokens = messages
+                .filter {
+                    it.orderIndex > anchor.orderIndex &&
+                        it.kind != "compaction" &&
+                        !it.isErrorCarrier()
+                }
+                .sumOf {
+                    ContextEstimator.estimateStoredMessage(
+                        role = it.role,
+                        content = it.content,
+                        reasoning = it.reasoning,
+                        toolCallsJson = it.toolCallsJson,
+                        attachmentsJson = it.attachmentsJson,
+                    )
+                }
+            tokens = (anchor.promptTokens?.toLong() ?: 0L) +
+                (anchor.completionTokens?.toLong() ?: 0L) + afterTokens
+            val lastVisible = messages.lastOrNull { it.kind != "compaction" }
+            estimated = anchor.id != lastVisible?.id
+        } else {
+            tokens = full
+            estimated = true
+        }
+        return ContextUsage(
+            tokens = tokens,
+            limit = limit,
+            estimated = estimated,
+            breakdown = breakdown,
+            source = source,
+        )
+    }
+
+    private fun MessageEntity.isErrorCarrier(): Boolean =
+        roleEnum == Role.ASSISTANT &&
+            content.isBlank() &&
+            reasoning.isNullOrBlank() &&
+            toolCallsJson.isNullOrBlank()
 
     private companion object {
         const val TAG = "ChatViewModel"

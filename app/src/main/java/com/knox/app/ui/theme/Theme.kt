@@ -41,6 +41,16 @@ data class KnoxColors(
     val modelSliderDot: Color,
     val modelSliderThumb: Color,
     val modelSelected: Color,
+    val errorSurface: Color,
+    val errorBorder: Color,
+    val errorTitle: Color,
+    val errorBody: Color,
+    val noticeText: Color,
+    val detailBackground: Color,
+    val contextTrack: Color,
+    val contextProgress: Color,
+    val contextAmber: Color,
+    val contextRed: Color,
 )
 
 val KnoxDarkColors = KnoxColors(
@@ -69,6 +79,16 @@ val KnoxDarkColors = KnoxColors(
     modelSliderDot = Color(0xFF6FB5D3),
     modelSliderThumb = Color(0xFFA8DEFF),
     modelSelected = Color(0xFF374A57),
+    errorSurface = Color(0xFF2A1717),
+    errorBorder = Color(0xFFFF5C5C),
+    errorTitle = Color(0xFFFFFFFF),
+    errorBody = Color(0xFFD0D0D0),
+    noticeText = Color(0xFF8E8E93),
+    detailBackground = Color(0xFF1C1C1C),
+    contextTrack = Color(0xFF004A64),
+    contextProgress = Color(0xFF7DD3FC),
+    contextAmber = Color(0xFFFBBF24),
+    contextRed = Color(0xFFFF5C5C),
 )
 
 val KnoxLightColors = KnoxColors(
@@ -97,6 +117,16 @@ val KnoxLightColors = KnoxColors(
     modelSliderDot = Color(0xFF7FB6CE),
     modelSliderThumb = Color(0xFF81D4FA),
     modelSelected = Color(0xFFCFD8DC),
+    errorSurface = Color(0xFFFDECEC),
+    errorBorder = Color(0xFFC62828),
+    errorTitle = Color(0xFF101014),
+    errorBody = Color(0xFF5C2A2A),
+    noticeText = Color(0xFF6E6E76),
+    detailBackground = Color(0xFFF2F2F4),
+    contextTrack = Color(0xFFCDE9F5),
+    contextProgress = Color(0xFF0288D1),
+    contextAmber = Color(0xFFB7791F),
+    contextRed = Color(0xFFC62828),
 )
 
 @Immutable

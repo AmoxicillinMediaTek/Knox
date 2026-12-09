@@ -50,6 +50,19 @@ data class MessageEntity(
     val toolName: String? = null,
     val toolArgsJson: String? = null,
     val toolStatus: String? = null,
+    /** null for normal rows, "compaction" for the context summary marker. */
+    val kind: String? = null,
+    /** running / done / failed for compaction rows. */
+    val compactionState: String? = null,
+    /** Context size before the compaction started. */
+    val tokensBefore: Long? = null,
+    /** Real prompt usage reported by the provider. */
+    val promptTokens: Int? = null,
+    val completionTokens: Int? = null,
+    /** Inline generation error stored on the assistant row that carries it. */
+    val errorKind: String? = null,
+    val errorMessage: String? = null,
+    val errorDetails: String? = null,
 ) {
     val roleEnum: Role get() = Role.from(role)
 }

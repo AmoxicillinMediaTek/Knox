@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ProviderEntity::class,
         ModelEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -53,10 +53,24 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds nullable generation-error and compaction columns without touching rows. */
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN kind TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN compactionState TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN tokensBefore INTEGER")
+                db.execSQL("ALTER TABLE messages ADD COLUMN promptTokens INTEGER")
+                db.execSQL("ALTER TABLE messages ADD COLUMN completionTokens INTEGER")
+                db.execSQL("ALTER TABLE messages ADD COLUMN errorKind TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN errorMessage TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN errorDetails TEXT")
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
             "knox.db",
-        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
+        ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
     }
 }

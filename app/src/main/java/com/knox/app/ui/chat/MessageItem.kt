@@ -1,7 +1,5 @@
 package com.knox.app.ui.chat
 
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,8 +20,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.runtime.Composable
@@ -36,7 +34,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
@@ -44,6 +41,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.ui.components.KText
+import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.ShimmerText
@@ -175,20 +173,13 @@ fun ThinkingAccordion(
         if (!userToggled) expanded = thinking
     }
 
-    val rotation by animateFloatAsState(if (expanded) 180f else 0f, label = "accordionChevron")
-
-    Column(Modifier.fillMaxWidth().animateContentSize()) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .clickable {
-                    userToggled = true
-                    expanded = !expanded
-                }
-                .padding(vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+    KnoxAccordion(
+        expanded = expanded,
+        onToggle = {
+            userToggled = true
+            expanded = !expanded
+        },
+        header = {
             KnoxIcon(Icons.Outlined.Psychology, null, Modifier.size(18.dp), colors.textSecondary)
             Spacer(Modifier.width(8.dp))
             if (thinking) {
@@ -200,35 +191,27 @@ fun ThinkingAccordion(
                     style = KnoxTheme.typography.secondary,
                 )
             }
-            Spacer(Modifier.width(6.dp))
-            KnoxIcon(
-                Icons.Outlined.KeyboardArrowDown,
-                null,
-                Modifier.size(18.dp).rotate(rotation),
-                colors.textSecondary,
+        },
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp)
+                .drawBehind {
+                    drawRect(
+                        color = colors.border,
+                        topLeft = Offset(0f, 0f),
+                        size = Size(2.dp.toPx(), size.height),
+                    )
+                },
+        ) {
+            MarkdownText(
+                markdown = reasoning,
+                modifier = Modifier.padding(start = 14.dp),
+                style = reasoningMarkdownStyle(),
+                streaming = streaming,
+                onCopyCode = onCopyCode,
             )
-        }
-        if (expanded) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp)
-                    .drawBehind {
-                        drawRect(
-                            color = colors.border,
-                            topLeft = Offset(0f, 0f),
-                            size = Size(2.dp.toPx(), size.height),
-                        )
-                    },
-            ) {
-                MarkdownText(
-                    markdown = reasoning,
-                    modifier = Modifier.padding(start = 14.dp),
-                    style = reasoningMarkdownStyle(),
-                    streaming = streaming,
-                    onCopyCode = onCopyCode,
-                )
-            }
         }
     }
 }
@@ -278,20 +261,30 @@ internal fun MessageActions(
     onSelect: () -> Unit,
     onShare: () -> Unit,
     onEdit: (() -> Unit)?,
+    onRegenerate: (() -> Unit)? = null,
+    showTextActions: Boolean = true,
 ) {
     Row(
         Modifier.padding(top = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ActionIcon(Icons.Outlined.ContentCopy, "Copy", onCopy)
-        Spacer(Modifier.width(16.dp))
-        ActionIcon(Icons.Outlined.SelectAll, "Select", onSelect)
+        if (showTextActions) {
+            ActionIcon(Icons.Outlined.ContentCopy, "Copy", onCopy)
+            Spacer(Modifier.width(16.dp))
+            ActionIcon(Icons.Outlined.SelectAll, "Select", onSelect)
+        }
+        if (onRegenerate != null) {
+            Spacer(Modifier.width(16.dp))
+            ActionIcon(Icons.Outlined.Refresh, "Regenerate", onRegenerate)
+        }
         if (onEdit != null) {
             Spacer(Modifier.width(16.dp))
             ActionIcon(Icons.Outlined.Edit, "Edit", onEdit)
         }
-        Spacer(Modifier.width(16.dp))
-        ActionIcon(Icons.Outlined.Share, "Share", onShare)
+        if (showTextActions) {
+            Spacer(Modifier.width(16.dp))
+            ActionIcon(Icons.Outlined.Share, "Share", onShare)
+        }
     }
 }
 

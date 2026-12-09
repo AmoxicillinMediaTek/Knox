@@ -106,10 +106,8 @@ fun ChatScreen(
     val streaming by viewModel.streaming.collectAsStateWithLifecycle()
     val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
     val workspace by viewModel.workspace.collectAsStateWithLifecycle()
-    val toolsNote by viewModel.toolsNote.collectAsStateWithLifecycle()
-    val turnNotice by viewModel.turnNotice.collectAsStateWithLifecycle()
-
-    LaunchedEffect(Unit) { viewModel.events.collect { context.toast(it) } }
+    val compactionStream by viewModel.compactionStream.collectAsStateWithLifecycle()
+    val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
 
     var input by rememberSaveable { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
@@ -122,6 +120,9 @@ fun ChatScreen(
     var renameChat by remember { mutableStateOf<ChatEntity?>(null) }
     var deleteChatTarget by remember { mutableStateOf<ChatEntity?>(null) }
     var filePreviewPath by remember { mutableStateOf<String?>(null) }
+    var regenerateTarget by remember { mutableStateOf<Long?>(null) }
+
+    val listState = rememberLazyListState()
 
     val drawer = remember { Animatable(0f) }
     val drawerWidth = (LocalConfiguration.current.screenWidthDp * 0.64f).dp
@@ -134,17 +135,15 @@ fun ChatScreen(
         scope.launch {
             val loaded = mutableListOf<PendingAttachment>()
             var unsupported = false
-            var failed = false
             uris.forEach { uri ->
                 when (val result = AttachmentLoader.load(context, uri, System.nanoTime())) {
                     is AttachmentResult.Ok -> loaded.add(result.attachment)
                     AttachmentResult.Unsupported -> unsupported = true
-                    AttachmentResult.Failed -> failed = true
+                    AttachmentResult.Failed -> Unit
                 }
             }
             if (loaded.isNotEmpty()) attachments = attachments + loaded
             if (unsupported) context.toast("Unsupported file")
-            if (failed) context.toast("Could not read file")
         }
     }
 
@@ -153,6 +152,25 @@ fun ChatScreen(
         models.any { it.providerId == activeProvider.id && it.modelId == settings.activeModelId }
     val modelSetting = settings.settingFor(settings.activeProviderId, settings.activeModelId)
     val sendEnabled = !streaming.active && (input.isNotBlank() || attachments.isNotEmpty()) && activeModelValid
+
+    val lastCompactionIndex = messages.lastOrNull {
+        it.kind == "compaction" && it.compactionState == "done"
+    }?.orderIndex ?: -1
+    val hasSomethingToCompact = messages.any { message ->
+        message.orderIndex > lastCompactionIndex &&
+            message.kind != "compaction" &&
+            message.roleEnum != Role.SYSTEM &&
+            !(message.roleEnum == Role.ASSISTANT &&
+                message.content.isBlank() &&
+                message.reasoning.isNullOrBlank() &&
+                message.toolCallsJson.isNullOrBlank())
+    }
+    val compactHint = when {
+        streaming.active -> "Wait for the reply to finish"
+        !activeModelValid -> "Select a model first"
+        !hasSomethingToCompact -> "Nothing to compact"
+        else -> null
+    }
 
     val doSend: () -> Unit = {
         val typed = input.trim()
@@ -223,11 +241,11 @@ fun ChatScreen(
                 Box(Modifier.weight(1f)) {
                     MessageList(
                         messages = messages,
+                        listState = listState,
                         streamingActive = streaming.active,
                         streaming = streaming,
                         workspace = workspace,
-                        toolsNote = toolsNote,
-                        turnNotice = turnNotice,
+                        compactionStream = compactionStream,
                         showEmpty = messages.isEmpty() && !streaming.active,
                         noProviders = providers.isEmpty(),
                         editingMessageId = editingMessage?.id,
@@ -241,6 +259,10 @@ fun ChatScreen(
                             editingMessage = null
                             viewModel.editAndRegenerate(message, text)
                         },
+                        onRegenerate = { firstId, isLast ->
+                            if (isLast) viewModel.regenerate(firstId) else regenerateTarget = firstId
+                        },
+                        onRetryCompaction = viewModel::retryCompaction,
                         onOpenFile = { filePreviewPath = it },
                         onDownloadAlpine = { container.alpineManager.install() },
                     )
@@ -343,17 +365,42 @@ fun ChatScreen(
                 activeModelId = settings.activeModelId,
                 effort = modelSetting.effort,
                 thinking = modelSetting.sendThinking,
+                contextUsage = contextUsage,
+                contextOverride = modelSetting.contextOverride,
+                compactHint = compactHint,
                 onSelectModel = { providerId, modelId -> viewModel.selectModel(providerId, modelId) },
                 onRemoveCustom = { modelDatabaseId -> viewModel.removeCustomModel(modelDatabaseId) },
                 onUseModelId = { providerId, modelId -> viewModel.useCustomModel(providerId, modelId) },
                 onEffortChange = viewModel::setModelEffort,
                 onThinkingChange = viewModel::setModelSendThinking,
+                onContextOverride = viewModel::setModelContextOverride,
+                onCompact = { focus ->
+                    showModelSettings = false
+                    scope.launch {
+                        val count = listState.layoutInfo.totalItemsCount
+                        if (count > 0) listState.animateScrollToItem(count - 1)
+                        viewModel.compact(focus)
+                    }
+                },
                 onDismiss = { showModelSettings = false },
             )
         }
 
         selectText?.let { text ->
             SelectSheet(text = text, onDismiss = { selectText = null })
+        }
+
+        regenerateTarget?.let { target ->
+            KnoxConfirmDialog(
+                title = "Regenerate this reply?",
+                message = "Regenerating removes this reply and every message after it.",
+                confirmText = "Regenerate",
+                onConfirm = {
+                    regenerateTarget = null
+                    viewModel.regenerate(target)
+                },
+                onDismiss = { regenerateTarget = null },
+            )
         }
 
         deleteChatTarget?.let { chat ->
@@ -436,11 +483,11 @@ private fun ChatTopBar(onMenu: () -> Unit, onNewChat: () -> Unit) {
 @Composable
 private fun MessageList(
     messages: List<MessageEntity>,
+    listState: androidx.compose.foundation.lazy.LazyListState,
     streamingActive: Boolean,
     streaming: com.knox.app.vm.StreamingState,
     workspace: java.io.File?,
-    toolsNote: String?,
-    turnNotice: String?,
+    compactionStream: com.knox.app.vm.CompactionStream?,
     showEmpty: Boolean,
     noProviders: Boolean,
     editingMessageId: Long?,
@@ -451,10 +498,11 @@ private fun MessageList(
     onStartEdit: (MessageEntity) -> Unit,
     onCancelEdit: () -> Unit,
     onSendEdit: (MessageEntity, String) -> Unit,
+    onRegenerate: (Long, Boolean) -> Unit,
+    onRetryCompaction: (MessageEntity) -> Unit,
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
 ) {
-    val listState = rememberLazyListState()
     val atBottom by remember {
         derivedStateOf {
             val info = listState.layoutInfo
@@ -475,9 +523,15 @@ private fun MessageList(
             if (count > 0) listState.scrollToItem(count - 1)
         }
     }
+    LaunchedEffect(compactionStream?.text) {
+        if (atBottom && compactionStream != null) {
+            val count = listState.layoutInfo.totalItemsCount
+            if (count > 0) listState.scrollToItem(count - 1)
+        }
+    }
 
     val rows = remember(messages) { buildChatRows(messages) }
-    val lastRow = rows.lastOrNull()
+    val lastTurn = rows.lastOrNull { it is ChatRow.Turn } as? ChatRow.Turn
 
     LazyColumn(
         state = listState,
@@ -498,6 +552,7 @@ private fun MessageList(
                 when (row) {
                     is ChatRow.User -> "u_${row.message.id}"
                     is ChatRow.Turn -> "t_${row.messages.firstOrNull()?.id ?: 0L}"
+                    is ChatRow.Compaction -> "c_${row.message.id}"
                 }
             },
         ) { row ->
@@ -513,39 +568,43 @@ private fun MessageList(
                     onSendEdit = { text -> onSendEdit(row.message, text) },
                 )
 
-                is ChatRow.Turn -> AiTurnRow(
-                    entries = row.messages,
-                    workspace = workspace,
-                    actionsVisible = !streamingActive,
-                    onCopy = onCopy,
-                    onSelect = onSelect,
-                    onShare = onShare,
+                is ChatRow.Turn -> {
+                    val firstId = row.messages.firstOrNull { it.kind == null }?.id
+                        ?: row.messages.firstOrNull()?.id
+                    AiTurnRow(
+                        entries = row.messages,
+                        workspace = workspace,
+                        actionsVisible = !streamingActive,
+                        isLastTurn = row == lastTurn,
+                        onCopy = onCopy,
+                        onSelect = onSelect,
+                        onShare = onShare,
+                        onRegenerate = {
+                            if (firstId != null) onRegenerate(firstId, row == lastTurn)
+                        },
+                        onCopyCode = onCopy,
+                        onOpenFile = onOpenFile,
+                        onDownloadAlpine = onDownloadAlpine,
+                        onOpenProviders = onOpenProviders,
+                    )
+                }
+
+                is ChatRow.Compaction -> CompactionMessageBlock(
+                    message = row.message,
+                    streamingText = compactionStream
+                        ?.takeIf { it.messageId == row.message.id }
+                        ?.text,
                     onCopyCode = onCopy,
-                    onOpenFile = onOpenFile,
-                    onDownloadAlpine = onDownloadAlpine,
-                    toolsNote = if (!streamingActive && row == lastRow) toolsNote else null,
-                    notice = if (row == lastRow) turnNotice else null,
+                    onRetry = { onRetryCompaction(row.message) },
                 )
             }
         }
-        if (streamingActive && (streaming.content.isNotBlank() || streaming.reasoning.isNotBlank() || turnNotice != null)) {
+        if (streamingActive && (streaming.content.isNotBlank() || streaming.reasoning.isNotBlank())) {
             item(key = "streaming") {
-                Column(Modifier.fillMaxWidth()) {
-                    if (streaming.content.isNotBlank() || streaming.reasoning.isNotBlank()) {
-                        StreamingMessageRow(
-                            state = streaming,
-                            onCopyCode = onCopy,
-                        )
-                    }
-                    if (!toolsNote.isNullOrBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        KText(toolsNote, color = KnoxTheme.colors.textSecondary, style = KnoxTheme.typography.small)
-                    }
-                    if (!turnNotice.isNullOrBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        KText(turnNotice, color = KnoxTheme.colors.danger, style = KnoxTheme.typography.small)
-                    }
-                }
+                StreamingMessageRow(
+                    state = streaming,
+                    onCopyCode = onCopy,
+                )
             }
         }
     }

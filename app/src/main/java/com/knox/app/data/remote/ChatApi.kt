@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -27,6 +28,7 @@ sealed interface StreamEvent {
         val reasoning: String?,
         val toolCalls: List<ToolCallDelta> = emptyList(),
         val finishReason: String? = null,
+        val usage: Usage? = null,
     ) : StreamEvent
 
     data object Completed : StreamEvent
@@ -35,7 +37,27 @@ sealed interface StreamEvent {
     data object ToolsUnsupported : StreamEvent
 }
 
-class ApiException(message: String, val code: Int? = null) : IOException(message)
+/** Real token usage from a provider stream chunk. */
+data class Usage(
+    val promptTokens: Int?,
+    val completionTokens: Int?,
+    val totalTokens: Int?,
+)
+
+enum class FailureKind { HTTP, NETWORK, TIMEOUT, INTERRUPTED }
+
+/**
+ * HTTP or transport failure. `message` is the provider's own error message
+ * when it gave one; the ViewModel turns this into an inline turn notice.
+ */
+class ApiException(
+    message: String,
+    val code: Int? = null,
+    val kind: FailureKind = FailureKind.HTTP,
+    val host: String? = null,
+    val path: String? = null,
+    val body: String? = null,
+) : IOException(message)
 
 /** A model returned by `/models`, with whatever capabilities the server discloses. */
 data class RemoteModel(
@@ -92,6 +114,7 @@ class ChatApi(
             .build()
 
         RequestLog.beginRequest(request.url.toString(), requestJson, meta)
+        val url = request.url
         val call = client.newCall(request)
         val job = launch(Dispatchers.IO) {
             try {
@@ -103,13 +126,36 @@ class ChatApi(
                     val errorBody = runCatching { response.body?.string() }.getOrNull().orEmpty()
                     response.close()
                     val detail = extractErrorDetail(errorBody).ifBlank { statusMessage }
-                    if (isActive) close(ApiException(readableError(code, detail), code))
+                    if (isActive) {
+                        close(
+                            ApiException(
+                                detail,
+                                code = code,
+                                host = url.host,
+                                path = url.encodedPath,
+                                body = errorBody.take(2_000),
+                            ),
+                        )
+                    }
                     return@launch
                 }
-                parseStream(response) { event -> trySend(event) }
-                if (isActive) close()
+                val terminal = parseStream(response) { event -> trySend(event) }
+                if (isActive) {
+                    if (!terminal.sawDone && !terminal.sawFinish) {
+                        close(
+                            ApiException(
+                                "The stream ended before it finished.",
+                                kind = FailureKind.INTERRUPTED,
+                                host = url.host,
+                                path = url.encodedPath,
+                            ),
+                        )
+                    } else {
+                        close()
+                    }
+                }
             } catch (t: Throwable) {
-                if (isActive) close(ApiException("Network error: ${t.message ?: "stream failed"}"))
+                if (isActive) close(t.asApiFailure(url))
             }
         }
 
@@ -119,7 +165,11 @@ class ChatApi(
         }
     }
 
-    private suspend fun parseStream(response: Response, emit: (StreamEvent) -> Unit) {
+    private data class Terminal(val sawDone: Boolean, val sawFinish: Boolean)
+
+    private suspend fun parseStream(response: Response, emit: (StreamEvent) -> Unit): Terminal {
+        var sawDone = false
+        var sawFinish = false
         response.use { resp ->
             val source = resp.body!!.source()
             val dataBuffer = StringBuilder()
@@ -130,16 +180,40 @@ class ChatApi(
                     line.startsWith("data:") -> dataBuffer.append(line.removePrefix("data:").trim()).append('\n')
                     line.isEmpty() -> {
                         if (dataBuffer.isNotEmpty()) {
-                            emit(parsePayload(dataBuffer.toString().trim()))
+                            val payload = dataBuffer.toString().trim()
                             dataBuffer.clear()
+                            if (payload == "[DONE]") sawDone = true
+                            val event = parsePayload(payload)
+                            if (event is StreamEvent.Delta && !event.finishReason.isNullOrBlank()) sawFinish = true
+                            emit(event)
                         }
                     }
                 }
             }
             if (dataBuffer.isNotEmpty()) {
-                emit(parsePayload(dataBuffer.toString().trim()))
+                val payload = dataBuffer.toString().trim()
+                if (payload == "[DONE]") sawDone = true
+                val event = parsePayload(payload)
+                if (event is StreamEvent.Delta && !event.finishReason.isNullOrBlank()) sawFinish = true
+                emit(event)
             }
         }
+        return Terminal(sawDone, sawFinish)
+    }
+
+    private fun Throwable.asApiFailure(url: HttpUrl): ApiException {
+        if (this is ApiException) return this
+        val kind = when (this) {
+            is java.net.SocketTimeoutException, is java.io.InterruptedIOException -> FailureKind.TIMEOUT
+            is java.net.UnknownHostException, is java.net.ConnectException -> FailureKind.NETWORK
+            else -> FailureKind.NETWORK
+        }
+        return ApiException(
+            message ?: javaClass.simpleName,
+            kind = kind,
+            host = url.host,
+            path = url.encodedPath,
+        )
     }
 
     /**
@@ -150,8 +224,15 @@ class ChatApi(
         if (payload == "[DONE]") return StreamEvent.Completed
         return try {
             val root = json.parseToJsonElement(payload) as? JsonObject ?: return StreamEvent.Completed
+            val usage = parseUsage(root)
             val choices = root["choices"] as? JsonArray
-            if (choices == null || choices.isEmpty()) return StreamEvent.Completed
+            if (choices == null || choices.isEmpty()) {
+                return if (usage != null) {
+                    StreamEvent.Delta(null, null, emptyList(), null, usage)
+                } else {
+                    StreamEvent.Completed
+                }
+            }
 
             var content: String? = null
             var reasoning: String? = null
@@ -186,12 +267,21 @@ class ChatApi(
                 collectToolCalls(delta, message, toolCalls).let { if (it) signal = true }
             }
 
-            if (!signal && toolCalls.isEmpty()) return StreamEvent.Completed
-            StreamEvent.Delta(content, reasoning, toolCalls, finishReason)
+            if (!signal && toolCalls.isEmpty() && usage == null) return StreamEvent.Completed
+            StreamEvent.Delta(content, reasoning, toolCalls, finishReason, usage)
         } catch (t: Throwable) {
             Log.e("ChatApi", "Could not parse SSE payload: " + (t.message ?: ""), t)
             StreamEvent.Completed
         }
+    }
+
+    private fun parseUsage(root: JsonObject): Usage? {
+        val usage = root["usage"] as? JsonObject ?: return null
+        val prompt = usage["prompt_tokens"].intOrNull()
+        val completion = usage["completion_tokens"].intOrNull()
+        val total = usage["total_tokens"].intOrNull()
+        if (prompt == null && completion == null && total == null) return null
+        return Usage(prompt, completion, total)
     }
 
     /** Returns true when at least one tool call entry was found. */
@@ -383,6 +473,12 @@ class ChatApi(
         return primitive.content.toLongOrNull() ?: primitive.content.toDoubleOrNull()?.toLong()
     }
 
+    private fun JsonElement?.intOrNull(): Int? {
+        val primitive = this as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return primitive.content.toIntOrNull() ?: primitive.content.toDoubleOrNull()?.toInt()
+    }
+
     private fun JsonElement?.booleanOrNull(): Boolean? {
         val primitive = this as? JsonPrimitive ?: return null
         if (primitive is JsonNull) return null
@@ -437,9 +533,9 @@ class ChatApi(
                 is JsonPrimitive -> error.takeIf { it !is JsonNull }?.content
                 else -> null
             } ?: root["message"].stringOrNull()
-            if (!message.isNullOrBlank()) return message.take(400)
+            if (!message.isNullOrBlank()) return message.take(2_000)
         }
-        return trimmed.take(400)
+        return trimmed.take(2_000)
     }
 
     private fun JsonElement?.stringOrNull(): String? {

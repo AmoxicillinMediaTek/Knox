@@ -18,6 +18,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,9 +33,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Check
@@ -47,31 +51,41 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.knox.app.data.context.ContextEstimator
+import com.knox.app.data.context.ContextUsage
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.prefs.ModelEffort
 import com.knox.app.data.prefs.ThinkingMode
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxBottomSheet
+import com.knox.app.ui.components.KnoxDialog
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
+import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.theme.KnoxTheme
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -80,8 +94,9 @@ import kotlin.math.roundToLong
 private const val PAGE_MAIN = 0
 private const val PAGE_MODELS = 1
 private const val PAGE_OPTIONS = 2
+private const val PAGE_CONTEXT = 3
 
-/** Full model settings: reasoning effort and capabilities on three short pages. */
+/** Full model settings: context use, reasoning effort and capabilities. */
 @Composable
 fun ModelSettingsSheet(
     models: List<ModelEntity>,
@@ -90,11 +105,16 @@ fun ModelSettingsSheet(
     activeModelId: String,
     effort: ModelEffort,
     thinking: ThinkingMode,
+    contextUsage: ContextUsage?,
+    contextOverride: Int?,
+    compactHint: String?,
     onSelectModel: (Long, String) -> Unit,
     onRemoveCustom: (Long) -> Unit,
     onUseModelId: (Long, String) -> Unit,
     onEffortChange: (ModelEffort) -> Unit,
     onThinkingChange: (ThinkingMode) -> Unit,
+    onContextOverride: (Int?) -> Unit,
+    onCompact: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
@@ -156,14 +176,25 @@ fun ModelSettingsSheet(
                     onThinkingChange = onThinkingChange,
                 )
 
+                PAGE_CONTEXT -> ContextPage(
+                    usage = contextUsage,
+                    contextOverride = contextOverride,
+                    compactHint = compactHint,
+                    onBack = { page = PAGE_MAIN },
+                    onContextOverride = onContextOverride,
+                    onCompact = onCompact,
+                )
+
                 else -> MainPage(
                     model = activeModel,
                     provider = activeProvider,
                     modelId = activeModelId,
                     effort = effort,
+                    contextUsage = contextUsage,
                     onEffortChange = onEffortChange,
                     onOpenModels = { page = PAGE_MODELS },
                     onOpenOptions = { page = PAGE_OPTIONS },
+                    onOpenContext = { page = PAGE_CONTEXT },
                 )
             }
         }
@@ -176,13 +207,16 @@ private fun MainPage(
     provider: ProviderEntity?,
     modelId: String,
     effort: ModelEffort,
+    contextUsage: ContextUsage?,
     onEffortChange: (ModelEffort) -> Unit,
     onOpenModels: () -> Unit,
     onOpenOptions: () -> Unit,
+    onOpenContext: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            ContextGroup(usage = contextUsage, onClick = onOpenContext)
             Spacer(Modifier.weight(1f))
             ModelsPill(provider = provider, onClick = onOpenModels)
         }
@@ -214,6 +248,434 @@ private fun MainPage(
             },
         )
         Spacer(Modifier.height(18.dp))
+    }
+}
+
+/* ------------------------------------------------------------- context */
+
+@Composable
+private fun ContextGroup(usage: ContextUsage?, onClick: () -> Unit) {
+    val colors = KnoxTheme.colors
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val percent = usage?.percent
+    val description = if (percent != null) {
+        "Context window, $percent percent used. Tap to manage."
+    } else {
+        "Context window, length unknown. Tap to manage."
+    }
+    Row(
+        Modifier
+            .heightIn(min = 48.dp)
+            .alpha(if (pressed) 0.8f else 1f)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
+            .semantics {
+                role = androidx.compose.ui.semantics.Role.Button
+                contentDescription = description
+            }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ContextRing(usage = usage, size = 52.dp, stroke = 6.dp) {
+            KText(
+                text = percent?.let { "$it%" } ?: "?",
+                color = colors.textPrimary,
+                style = KnoxTheme.typography.small.copy(
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                ),
+                maxLines = 1,
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column {
+            KText(
+                "Context",
+                color = colors.textPrimary,
+                style = KnoxTheme.typography.body.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
+            )
+            Spacer(Modifier.height(2.dp))
+            val line = when {
+                usage == null || !usage.hasLimit -> "Length unknown"
+                else -> "${if (usage?.estimated == true) "~" else ""}" +
+                    "${ContextEstimator.formatTokens(usage?.tokens ?: 0L)} / " +
+                    formatContextLength(usage?.limit ?: 0L)
+            }
+            KText(
+                line,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** The same ring on the main row and on the Context page. */
+@Composable
+private fun ContextRing(
+    usage: ContextUsage?,
+    size: Dp,
+    stroke: Dp,
+    content: @Composable () -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    val known = usage?.hasLimit == true
+    val percent = usage?.percent ?: 0
+    val target = if (known) (percent.coerceAtLeast(0) / 100f).coerceIn(0f, 1f) else 0f
+    val fraction by animateFloatAsState(
+        targetValue = target,
+        animationSpec = tween(600),
+        label = "contextSweep",
+    )
+    val progressColor = when {
+        !known -> colors.contextTrack
+        percent >= 90 -> colors.contextRed
+        percent >= 70 -> colors.contextAmber
+        else -> colors.contextProgress
+    }
+    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(size)) {
+            val strokePx = stroke.toPx()
+            val inset = strokePx / 2f
+            val arcSize = Size(this.size.width - strokePx, this.size.height - strokePx)
+            drawArc(
+                color = colors.contextTrack,
+                startAngle = -90f,
+                sweepAngle = 360f,
+                useCenter = false,
+                topLeft = Offset(inset, inset),
+                size = arcSize,
+                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+            )
+            if (known && fraction > 0f) {
+                drawArc(
+                    color = progressColor,
+                    startAngle = -90f,
+                    sweepAngle = 360f * fraction,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                )
+            }
+        }
+        content()
+    }
+}
+
+@Composable
+private fun ContextPage(
+    usage: ContextUsage?,
+    contextOverride: Int?,
+    compactHint: String?,
+    onBack: () -> Unit,
+    onContextOverride: (Int?) -> Unit,
+    onCompact: (String) -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    var showLengthDialog by remember { mutableStateOf(false) }
+    val known = usage?.hasLimit == true
+    val percent = usage?.percent
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 20.dp),
+    ) {
+        PageHeader(title = "Context", onBack = onBack)
+        Spacer(Modifier.height(12.dp))
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                ContextRing(usage = usage, size = 140.dp, stroke = 12.dp) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        KText(
+                            text = percent?.let { "$it%" } ?: "?",
+                            color = colors.textPrimary,
+                            style = KnoxTheme.typography.greeting.copy(
+                                fontSize = 32.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            maxLines = 1,
+                        )
+                        if (known) {
+                            KText(
+                                "used",
+                                color = colors.textSecondary,
+                                style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                val tokens = usage?.tokens ?: 0L
+                KText(
+                    text = if (known) {
+                        "${ContextEstimator.formatTokens(tokens)} of " +
+                            "${formatContextLength(usage?.limit ?: 0L)} tokens"
+                    } else if (usage != null) {
+                        "${ContextEstimator.formatTokens(tokens)} tokens"
+                    } else {
+                        "Length unknown"
+                    },
+                    color = colors.textPrimary,
+                    style = KnoxTheme.typography.body.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                Spacer(Modifier.height(4.dp))
+                KText(
+                    text = when {
+                        usage == null -> "Estimated"
+                        usage.estimated -> "Estimated"
+                        else -> "From the provider's last response"
+                    },
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.small.copy(fontSize = 14.sp),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+            }
+
+            Spacer(Modifier.height(20.dp))
+            val shape = RoundedCornerShape(28.dp)
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .border(1.5.dp, colors.modelCardBorder, shape)
+                    .padding(16.dp),
+            ) {
+                val breakdown = usage?.breakdown
+                val breakdownTilde = if (usage?.estimated == false) "" else "~"
+                BreakdownRow(
+                    "System prompt and tools",
+                    "$breakdownTilde${ContextEstimator.formatTokens(breakdown?.systemAndTools ?: 0L)}",
+                )
+                BreakdownRow(
+                    "Messages",
+                    "$breakdownTilde${ContextEstimator.formatTokens(breakdown?.messages ?: 0L)}",
+                )
+                BreakdownRow(
+                    "Tool results",
+                    "$breakdownTilde${ContextEstimator.formatTokens(breakdown?.toolResults ?: 0L)}",
+                )
+                if ((breakdown?.summary ?: 0L) > 0L) {
+                    BreakdownRow(
+                        "Summary",
+                        "$breakdownTilde${ContextEstimator.formatTokens(breakdown.summary)}",
+                    )
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(colors.modelCardBorder))
+                val lengthValue = when {
+                    contextOverride != null && contextOverride > 0 ->
+                        "${formatContextLength(contextOverride.toLong())} (manual)"
+
+                    known -> "${formatContextLength(usage?.limit ?: 0L)} (from provider)"
+                    else -> "Unknown"
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { showLengthDialog = true }
+                        .padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    KText(
+                        "Context length",
+                        color = colors.textSecondary,
+                        style = KnoxTheme.typography.small.copy(fontSize = 14.sp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    KText(
+                        lengthValue,
+                        color = colors.textPrimary,
+                        style = KnoxTheme.typography.small.copy(
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        maxLines = 1,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    KnoxIcon(
+                        Icons.Outlined.ChevronRight,
+                        null,
+                        Modifier.size(18.dp),
+                        colors.textSecondary,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            CompactContextCard(compactHint = compactHint, onCompact = onCompact)
+        }
+    }
+
+    if (showLengthDialog) {
+        ContextLengthDialog(
+            initial = contextOverride?.toString().orEmpty(),
+            onSave = { tokens ->
+                onContextOverride(tokens)
+                showLengthDialog = false
+            },
+            onReset = {
+                onContextOverride(null)
+                showLengthDialog = false
+            },
+            onDismiss = { showLengthDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun BreakdownRow(label: String, value: String) {
+    val colors = KnoxTheme.colors
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        KText(
+            label,
+            color = colors.textSecondary,
+            style = KnoxTheme.typography.small.copy(fontSize = 14.sp),
+            modifier = Modifier.weight(1f),
+        )
+        KText(
+            value,
+            color = colors.textPrimary,
+            style = KnoxTheme.typography.small.copy(fontSize = 14.sp, fontWeight = FontWeight.Bold),
+        )
+    }
+}
+
+@Composable
+private fun CompactContextCard(compactHint: String?, onCompact: (String) -> Unit) {
+    val colors = KnoxTheme.colors
+    var focus by remember { mutableStateOf("") }
+    val shape = RoundedCornerShape(28.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .border(1.5.dp, colors.modelCardBorder, shape)
+            .padding(16.dp),
+    ) {
+        KText(
+            "Compact context",
+            color = colors.textPrimary,
+            style = KnoxTheme.typography.body.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+        )
+        Spacer(Modifier.height(8.dp))
+        KText(
+            "The AI writes a summary of this chat and its workspace files so it can continue the " +
+                "project with far fewer tokens. Earlier messages stay visible but are no longer sent.",
+            color = colors.textSecondary,
+            style = KnoxTheme.typography.small.copy(fontSize = 15.sp),
+        )
+        Spacer(Modifier.height(12.dp))
+        KnoxInputField(
+            value = focus,
+            onValueChange = { focus = it },
+            placeholder = "Optional: what should the summary focus on?",
+            singleLine = false,
+            minHeight = 80.dp,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(14.dp))
+        val enabled = compactHint == null
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(if (enabled) Color(0xFF4D6BFE) else colors.surface)
+                .clickable(enabled = enabled) { onCompact(focus) },
+            contentAlignment = Alignment.Center,
+        ) {
+            KText(
+                "Compact context",
+                color = if (enabled) Color.White else colors.textSecondary,
+                style = KnoxTheme.typography.body.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
+            )
+        }
+        if (compactHint != null) {
+            Spacer(Modifier.height(6.dp))
+            KText(
+                compactHint,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContextLengthDialog(
+    initial: String,
+    onSave: (Int?) -> Unit,
+    onReset: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by remember { mutableStateOf(initial) }
+    val parsed = text.trim().toIntOrNull()
+    KnoxDialog(onDismiss) {
+        KText("Context length", style = KnoxTheme.typography.title)
+        Spacer(Modifier.height(8.dp))
+        KText(
+            "Maximum tokens for this model. Leave it empty to use the provider value.",
+            color = KnoxTheme.colors.textSecondary,
+            style = KnoxTheme.typography.secondary,
+        )
+        Spacer(Modifier.height(14.dp))
+        KnoxInputField(
+            value = text,
+            onValueChange = { value -> text = value.filter { it.isDigit() } },
+            placeholder = "For example 128000",
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (initial.isNotBlank()) {
+                KText(
+                    "Reset to provider value",
+                    color = KnoxTheme.colors.accent,
+                    style = KnoxTheme.typography.secondary,
+                    modifier = Modifier
+                        .align(Alignment.CenterVertically)
+                        .clickable { onReset() },
+                )
+                Spacer(Modifier.weight(1f))
+            }
+            KText(
+                "Cancel",
+                color = KnoxTheme.colors.textSecondary,
+                style = KnoxTheme.typography.row,
+                modifier = Modifier
+                    .clickable { onDismiss() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            KText(
+                "Save",
+                color = if (parsed != null && parsed > 0) {
+                    KnoxTheme.colors.accent
+                } else {
+                    KnoxTheme.colors.textSecondary
+                },
+                style = KnoxTheme.typography.row.copy(fontWeight = FontWeight.Bold),
+                modifier = Modifier
+                    .clickable(enabled = parsed != null && parsed > 0) {
+                        onSave(parsed)
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
     }
 }
 

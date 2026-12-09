@@ -42,6 +42,7 @@ object RequestLog {
     )
 
     private class Round(val number: Int) {
+        var compaction = false
         var url: String? = null
         var model: String? = null
         var params: String = ""
@@ -58,6 +59,8 @@ object RequestLog {
         var retryReasoning = false
         var retryParallel = false
         var retryThinking = false
+        var retryStreamOptions = false
+        var usage: Usage? = null
     }
 
     private val lock = Any()
@@ -66,13 +69,15 @@ object RequestLog {
     private var state = TurnState.IDLE
     private var loggedMessageCount = 0
     private var startedAt = 0L
+    private var nextIsCompaction = false
 
-    fun beginTurn() = synchronized(lock) {
+    fun beginTurn(compaction: Boolean = false) = synchronized(lock) {
         rounds.clear()
         current = null
         state = TurnState.STREAMING
         loggedMessageCount = 0
         startedAt = System.currentTimeMillis()
+        nextIsCompaction = compaction
     }
 
     fun beginRound(number: Int) = synchronized(lock) {
@@ -82,7 +87,10 @@ object RequestLog {
             startedAt = System.currentTimeMillis()
             state = TurnState.STREAMING
         }
-        val round = Round(number)
+        val round = Round(number).also {
+            it.compaction = nextIsCompaction
+            nextIsCompaction = false
+        }
         rounds.add(round)
         current = round
         state = TurnState.STREAMING
@@ -94,6 +102,8 @@ object RequestLog {
             state = TurnState.STREAMING
         }
         val round = current ?: Round(rounds.size + 1).also {
+            it.compaction = nextIsCompaction
+            nextIsCompaction = false
             rounds.add(it)
             current = it
         }
@@ -153,6 +163,10 @@ object RequestLog {
 
     fun noteThinkingRetry() = synchronized(lock) { current?.retryThinking = true }
 
+    fun noteStreamOptionsRetry() = synchronized(lock) { current?.retryStreamOptions = true }
+
+    fun noteUsage(usage: Usage) = synchronized(lock) { current?.usage = usage }
+
     fun setParsedCalls(calls: List<CallSnapshot>) = synchronized(lock) {
         current?.calls?.clear()
         current?.calls?.addAll(calls)
@@ -170,6 +184,7 @@ object RequestLog {
             if (rounds.isEmpty()) return ""
             val builder = StringBuilder()
             builder.appendLine("Last turn request log")
+            builder.appendLine("Kind: ${if (rounds.any { it.compaction }) "context compaction" else "chat"}")
             builder.appendLine("State: ${state.label()}")
             builder.appendLine("Rounds: ${rounds.size}")
             builder.appendLine("Tool calls per round:")
@@ -188,7 +203,14 @@ object RequestLog {
                 "Retries: tools=${yesNo(rounds.any { it.retryTools })}, " +
                     "reasoning_effort=${yesNo(rounds.any { it.retryReasoning })}, " +
                     "parallel_tool_calls=${yesNo(rounds.any { it.retryParallel })}, " +
-                    "reasoning_content=${yesNo(rounds.any { it.retryThinking })}",
+                    "reasoning_content=${yesNo(rounds.any { it.retryThinking })}, " +
+                    "stream_options=${yesNo(rounds.any { it.retryStreamOptions })}",
+            )
+            val usage = rounds.lastOrNull { it.usage != null }?.usage
+            builder.appendLine(
+                "Usage: prompt=${usage?.promptTokens ?: "(none)"}, " +
+                    "completion=${usage?.completionTokens ?: "(none)"}, " +
+                    "total=${usage?.totalTokens ?: "(none)"}",
             )
             builder.appendLine(
                 "Started: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(startedAt))}",
@@ -203,7 +225,7 @@ object RequestLog {
             val builder = StringBuilder()
             for (round in rounds) {
                 builder.appendLine()
-                builder.appendLine("=== Round ${round.number} ===")
+                builder.appendLine("=== Round ${round.number} ===" + if (round.compaction) " (context compaction)" else "")
                 builder.appendLine("Request: ${round.url ?: "(none)"}")
                 builder.appendLine("Model: ${round.model ?: "(unknown)"}")
                 builder.appendLine("Attempts: ${round.attempts}")
@@ -216,6 +238,11 @@ object RequestLog {
                     builder.append(round.addedMessages)
                 }
                 builder.appendLine("Response: HTTP ${round.httpStatus ?: "(none)"}")
+                builder.appendLine(
+                    "Usage: prompt=${round.usage?.promptTokens ?: "(none)"} " +
+                        "completion=${round.usage?.completionTokens ?: "(none)"} " +
+                        "total=${round.usage?.totalTokens ?: "(none)"}",
+                )
                 builder.appendLine("SSE lines with tool_calls/function_call/finish_reason (${round.interesting.size}):")
                 if (round.interesting.isEmpty()) {
                     builder.appendLine("  (none)")
@@ -268,6 +295,7 @@ object RequestLog {
         parts.add("tools=${if (root["tools"] is JsonArray) "yes" else "omitted"}")
         parts.add("tool_choice=${root["tool_choice"].asStringOrNull() ?: "omitted"}")
         parts.add("parallel_tool_calls=${root["parallel_tool_calls"].asStringOrNull() ?: "omitted"}")
+        parts.add("stream_options=${if (root["stream_options"] is JsonObject) "yes" else "omitted"}")
         return parts.joinToString(", ")
     }
 

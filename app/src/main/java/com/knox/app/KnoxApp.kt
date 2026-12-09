@@ -28,6 +28,7 @@ import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -66,10 +67,15 @@ class AppContainer(context: Context) {
             chatApi,
         )
 
+    init {
+        // A compaction cannot survive the process; show it as failed on start.
+        appScope.launch { database.messageDao().failRunningCompactions() }
+    }
+
     val chatViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            ChatViewModel(chatRepository, providerRepository, settingsRepository, alpineShell) as T
+            ChatViewModel(chatRepository, providerRepository, settingsRepository, alpineShell, appScope) as T
     }
 
     val providersViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {

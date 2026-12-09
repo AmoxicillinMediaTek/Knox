@@ -90,6 +90,8 @@ enum class ThinkingMode {
 data class ModelSetting(
     val effort: ModelEffort = ModelEffort.DEFAULT,
     val sendThinking: ThinkingMode = ThinkingMode.AUTO,
+    /** Manual context-window size, overriding the provider's value. */
+    val contextOverride: Int? = null,
 )
 
 data class AppSettings(
@@ -231,6 +233,10 @@ class SettingsRepository(private val context: Context) {
     suspend fun setModelSendThinking(key: String, mode: ThinkingMode) =
         updateModelSetting(key) { it.copy(sendThinking = mode) }
 
+    /** Saves (or clears, when null) the per-model context length override. */
+    suspend fun setModelContextOverride(key: String, tokens: Int?) =
+        updateModelSetting(key) { it.copy(contextOverride = tokens?.takeIf { value -> value > 0 }) }
+
     private suspend fun updateModelSetting(
         key: String,
         transform: (ModelSetting) -> ModelSetting,
@@ -277,6 +283,7 @@ class SettingsRepository(private val context: Context) {
             key to ModelSetting(
                 effort = ModelEffort.from(obj["effort"].stringValue()),
                 sendThinking = ThinkingMode.from(obj["sendThinking"].stringValue()),
+                contextOverride = obj["contextOverride"].intValue(),
             )
         }.toMap()
     }
@@ -286,6 +293,7 @@ class SettingsRepository(private val context: Context) {
             putJsonObject(key) {
                 put("effort", setting.effort.name.lowercase())
                 put("sendThinking", setting.sendThinking.name.lowercase())
+                setting.contextOverride?.let { put("contextOverride", it) }
             }
         }
     }.toString()
@@ -294,5 +302,11 @@ class SettingsRepository(private val context: Context) {
         val primitive = this as? JsonPrimitive ?: return null
         if (primitive is JsonNull) return null
         return primitive.content
+    }
+
+    private fun JsonElement?.intValue(): Int? {
+        val primitive = this as? JsonPrimitive ?: return null
+        if (primitive is JsonNull) return null
+        return primitive.content.toIntOrNull()
     }
 }

@@ -70,6 +70,38 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE chatId = :chatId AND orderIndex >= :fromIndex")
     suspend fun deleteFrom(chatId: Long, fromIndex: Int)
 
+    @Query("DELETE FROM messages WHERE chatId = :chatId AND orderIndex > :index")
+    suspend fun deleteAfter(chatId: Long, index: Int)
+
+    @Query("DELETE FROM messages WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("UPDATE messages SET compactionState = 'failed' WHERE compactionState = 'running'")
+    suspend fun failRunningCompactions()
+
+    @Query(
+        "UPDATE messages SET errorKind = :kind, errorMessage = :message, errorDetails = :details WHERE id = :id",
+    )
+    suspend fun setError(id: Long, kind: String, message: String, details: String)
+
+    @Query(
+        """
+        UPDATE messages SET compactionState = :state, content = :content,
+            completionTokens = :completionTokens,
+            errorKind = :errorKind, errorMessage = :errorMessage, errorDetails = :errorDetails
+        WHERE id = :id
+        """,
+    )
+    suspend fun updateCompaction(
+        id: Long,
+        state: String,
+        content: String,
+        completionTokens: Int?,
+        errorKind: String?,
+        errorMessage: String?,
+        errorDetails: String?,
+    )
+
     @Query("DELETE FROM messages WHERE chatId = :chatId")
     suspend fun deleteByChat(chatId: Long)
 
