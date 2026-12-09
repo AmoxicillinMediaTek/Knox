@@ -1,8 +1,23 @@
 package com.knox.app.ui.nav
 
+import android.util.Log
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
+import androidx.lifecycle.Lifecycle
+import androidx.navigation.NavController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.knox.app.AppContainer
 import com.knox.app.ui.chat.ChatScreen
@@ -14,45 +29,111 @@ import com.knox.app.ui.settings.LanguageScreen
 import com.knox.app.ui.settings.PersonalizationScreen
 import com.knox.app.ui.settings.ProvidersScreen
 import com.knox.app.ui.settings.SettingsScreen
+import com.knox.app.ui.theme.KnoxTheme
+
+private const val FADE_MS = 150
+private const val TAG = "KnoxNav"
+
+private const val ROUTE_CHAT = "chat"
+private const val ROUTE_SETTINGS = "settings"
+
+/**
+ * The only way screens leave the back stack. A tap is ignored unless the
+ * current destination is actually RESUMED (so taps during a transition cannot
+ * pop twice) and there is a previous destination to return to (so the start
+ * destination is never popped, which would leave an empty NavHost).
+ */
+fun safePop(navController: NavController) {
+    val entry = navController.currentBackStackEntry
+    val state = entry?.lifecycle?.currentState
+    if (state != Lifecycle.State.RESUMED) {
+        Log.w(TAG, "Ignored back tap: ${entry?.destination?.route} is $state")
+        return
+    }
+    if (navController.previousBackStackEntry == null) {
+        Log.w(TAG, "Ignored back tap: already at the start destination")
+        return
+    }
+    if (!navController.popBackStack()) {
+        Log.w(TAG, "Ignored back tap: popBackStack returned false")
+    }
+}
 
 @Composable
-fun KnoxNavHost(container: AppContainer) {
+fun KnoxNavHost(
+    container: AppContainer,
+    drawerState: KnoxDrawerState,
+    drawerWidth: Dp,
+) {
     val navController = rememberNavController()
-    NavHost(navController = navController, startDestination = "chat") {
-        composable("chat") {
+    val scope = rememberCoroutineScope()
+    val currentEntry by navController.currentBackStackEntryAsState()
+    val route = currentEntry?.destination?.route
+
+    // A drawer must never stay half-open across a route change, otherwise the
+    // next screen can be shifted off-screen by a stale offset.
+    LaunchedEffect(route) {
+        drawerState.snapClosed()
+    }
+
+    // System Back closes the drawer first; the default NavHost handling is used
+    // otherwise. Inner chat layers (sheet, selection, edit) register their own
+    // BackHandler later in the tree and win while they are active.
+    BackHandler(enabled = drawerState.target > 0.01f) {
+        drawerState.close(scope)
+    }
+
+    NavHost(
+        navController = navController,
+        startDestination = ROUTE_CHAT,
+        modifier = Modifier.fillMaxSize().background(KnoxTheme.colors.background),
+        enterTransition = { fadeIn(tween(FADE_MS)) },
+        exitTransition = { fadeOut(tween(FADE_MS)) },
+        popEnterTransition = { fadeIn(tween(FADE_MS)) },
+        popExitTransition = { fadeOut(tween(FADE_MS)) },
+    ) {
+        composable(ROUTE_CHAT) {
             ChatScreen(
                 container = container,
-                onOpenSettings = { navController.navigate("settings") },
-                onOpenProviders = { navController.navigate("settings/providers") },
+                drawerState = drawerState,
+                drawerWidth = drawerWidth,
+                onOpenSettings = {
+                    navController.navigate(ROUTE_SETTINGS) { launchSingleTop = true }
+                },
+                onOpenProviders = {
+                    navController.navigate("$ROUTE_SETTINGS/providers") { launchSingleTop = true }
+                },
             )
         }
-        composable("settings") {
+        composable(ROUTE_SETTINGS) {
             SettingsScreen(
                 container = container,
-                onBack = { navController.popBackStack() },
-                onOpenTab = { tab -> navController.navigate("settings/$tab") },
+                onBack = { safePop(navController) },
+                onOpenTab = { tab ->
+                    navController.navigate("$ROUTE_SETTINGS/$tab") { launchSingleTop = true }
+                },
             )
         }
-        composable("settings/providers") {
-            ProvidersScreen(container = container, onBack = { navController.popBackStack() })
+        composable("$ROUTE_SETTINGS/providers") {
+            ProvidersScreen(container = container, onBack = { safePop(navController) })
         }
-        composable("settings/linux") {
-            AlpineScreen(container = container, onBack = { navController.popBackStack() })
+        composable("$ROUTE_SETTINGS/linux") {
+            AlpineScreen(container = container, onBack = { safePop(navController) })
         }
-        composable("settings/data") {
-            DataControlsScreen(container = container, onBack = { navController.popBackStack() })
+        composable("$ROUTE_SETTINGS/data") {
+            DataControlsScreen(container = container, onBack = { safePop(navController) })
         }
-        composable("settings/language") {
-            LanguageScreen(container = container, onBack = { navController.popBackStack() })
+        composable("$ROUTE_SETTINGS/language") {
+            LanguageScreen(container = container, onBack = { safePop(navController) })
         }
-        composable("settings/appearance") {
-            AppearanceScreen(container = container, onBack = { navController.popBackStack() })
+        composable("$ROUTE_SETTINGS/appearance") {
+            AppearanceScreen(container = container, onBack = { safePop(navController) })
         }
-        composable("settings/font") {
-            FontSizeScreen(container = container, onBack = { navController.popBackStack() })
+        composable("$ROUTE_SETTINGS/font") {
+            FontSizeScreen(container = container, onBack = { safePop(navController) })
         }
-        composable("settings/personalization") {
-            PersonalizationScreen(container = container, onBack = { navController.popBackStack() })
+        composable("$ROUTE_SETTINGS/personalization") {
+            PersonalizationScreen(container = container, onBack = { safePop(navController) })
         }
     }
 }

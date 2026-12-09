@@ -7,13 +7,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.knox.app.data.prefs.AppSettings
 import com.knox.app.data.prefs.Appearance
+import com.knox.app.ui.nav.KnoxDrawerState
 import com.knox.app.ui.nav.KnoxNavHost
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.LocalePreferences
@@ -40,7 +47,21 @@ class MainActivity : ComponentActivity() {
             }
             SideEffect { applySystemBars(darkTheme) }
             KnoxTheme(darkTheme = darkTheme, fontScale = settings.fontScale) {
-                KnoxNavHost(container = container)
+                // The drawer state lives above the NavHost so it is not
+                // recreated when the chat is replaced by Settings.
+                val drawerState = remember { KnoxDrawerState() }
+                BoxWithConstraints(
+                    Modifier
+                        .fillMaxSize()
+                        .background(KnoxTheme.colors.background),
+                ) {
+                    val drawerWidth = if (maxWidth > 0.dp) maxWidth * 0.64f else 0.dp
+                    KnoxNavHost(
+                        container = container,
+                        drawerState = drawerState,
+                        drawerWidth = drawerWidth,
+                    )
+                }
             }
         }
     }

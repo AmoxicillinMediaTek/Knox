@@ -1,10 +1,9 @@
 package com.knox.app.ui.chat
 
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -38,7 +37,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,11 +53,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -74,6 +75,7 @@ import com.knox.app.ui.components.KnoxDialog
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
+import com.knox.app.ui.nav.KnoxDrawerState
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.AttachmentKind
 import com.knox.app.util.AttachmentLoader
@@ -89,6 +91,8 @@ import kotlin.math.roundToInt
 @Composable
 fun ChatScreen(
     container: AppContainer,
+    drawerState: KnoxDrawerState,
+    drawerWidth: Dp,
     onOpenSettings: () -> Unit,
     onOpenProviders: () -> Unit,
 ) {
@@ -124,9 +128,12 @@ fun ChatScreen(
 
     val listState = rememberLazyListState()
 
-    val drawer = remember { Animatable(0f) }
-    val drawerWidth = (LocalConfiguration.current.screenWidthDp * 0.64f).dp
+    // The drawer width comes from the root BoxWithConstraints; it is only used
+    // once it is measured (greater than zero) and every offset is clamped.
     val drawerWidthPx = with(LocalDensity.current) { drawerWidth.toPx() }
+        .let { if (it.isFinite() && it > 0f) it else 0f }
+    SideEffect { drawerState.updateWidth(drawerWidthPx) }
+    val drawerProgress = drawerState.progress
 
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -200,14 +207,13 @@ fun ChatScreen(
         context.toast("Copied")
     }
 
-    val drawerOpen: () -> Unit = { scope.launch { drawer.animateTo(1f, tween(250)) } }
-    val drawerClose: () -> Unit = { scope.launch { drawer.animateTo(0f, tween(200)) } }
+    val drawerOpen: () -> Unit = { drawerState.open(scope) }
+    val drawerClose: () -> Unit = { drawerState.close(scope) }
 
     BackHandler(
-        enabled = drawer.value > 0.5f || selectText != null || editingMessage != null || selecting,
+        enabled = selectText != null || editingMessage != null || selecting,
     ) {
         when {
-            drawer.value > 0.5f -> drawerClose()
             selectText != null -> selectText = null
             editingMessage != null -> editingMessage = null
             else -> {
@@ -217,11 +223,27 @@ fun ChatScreen(
         }
     }
 
+    // Leaving the chat route must not leave any overlay state behind.
+    DisposableEffect(Unit) {
+        onDispose {
+            showModelSettings = false
+            selectText = null
+            editingMessage = null
+            selecting = false
+            selectedIds = emptySet()
+            menuChat = null
+            renameChat = null
+            deleteChatTarget = null
+            filePreviewPath = null
+            regenerateTarget = null
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(colors.background)) {
         Box(
             Modifier
                 .fillMaxSize()
-                .graphicsLayer { translationX = drawerWidthPx * drawer.value },
+                .graphicsLayer { translationX = drawerWidthPx * drawerProgress },
         ) {
             Column(
                 Modifier
@@ -282,75 +304,82 @@ fun ChatScreen(
             }
         }
 
-        if (drawer.value > 0.001f) {
+        if (drawerProgress > 0.001f && drawerWidthPx > 0f) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.45f * drawer.value))
+                    .background(Color.Black.copy(alpha = 0.5f * drawerProgress))
                     .pointerInput(Unit) { detectTapGestures { drawerClose() } },
             )
         }
 
-        Box(
-            Modifier
-                .fillMaxHeight()
-                .width(drawerWidth)
-                .offset { IntOffset(((drawer.value - 1f) * drawerWidthPx).roundToInt(), 0) },
-        ) {
-            SidebarContent(
-                chats = chats,
-                activeChatId = activeChatId,
-                searchQuery = searchQuery,
-                onSearchChange = viewModel::setSearchQuery,
-                onSelectChat = { id ->
-                    editingMessage = null
-                    viewModel.selectChat(id)
-                    drawerClose()
-                },
-                onChatLongPress = { menuChat = it },
-                selecting = selecting,
-                selectedIds = selectedIds,
-                onStartSelecting = {
-                    selecting = true
-                    selectedIds = emptySet()
-                },
-                onStopSelecting = {
-                    selecting = false
-                    selectedIds = emptySet()
-                },
-                onToggleSelected = { id ->
-                    selectedIds = if (selectedIds.contains(id)) selectedIds - id else selectedIds + id
-                },
-                onDeleteSelected = {
-                    viewModel.deleteChats(selectedIds.toList())
-                    selectedIds = emptySet()
-                    selecting = false
-                },
-                onOpenSettings = {
-                    drawerClose()
-                    onOpenSettings()
-                },
-            )
+        if (drawerWidthPx > 0f) {
+            val rawOffset = (drawerProgress - 1f) * drawerWidthPx
+            val safeOffset = if (!rawOffset.isFinite()) {
+                Log.w("KnoxDrawer", "Drawer offset was not finite; using 0")
+                0f
+            } else {
+                rawOffset.coerceIn(-drawerWidthPx, 0f).also {
+                    if (it != rawOffset) Log.w("KnoxDrawer", "Drawer offset $rawOffset out of range; clamped to $it")
+                }
+            }
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .width(drawerWidth)
+                    .offset { IntOffset(safeOffset.roundToInt(), 0) },
+            ) {
+                SidebarContent(
+                    chats = chats,
+                    activeChatId = activeChatId,
+                    searchQuery = searchQuery,
+                    onSearchChange = viewModel::setSearchQuery,
+                    onSelectChat = { id ->
+                        editingMessage = null
+                        viewModel.selectChat(id)
+                        drawerClose()
+                    },
+                    onChatLongPress = { menuChat = it },
+                    selecting = selecting,
+                    selectedIds = selectedIds,
+                    onStartSelecting = {
+                        selecting = true
+                        selectedIds = emptySet()
+                    },
+                    onStopSelecting = {
+                        selecting = false
+                        selectedIds = emptySet()
+                    },
+                    onToggleSelected = { id ->
+                        selectedIds = if (selectedIds.contains(id)) selectedIds - id else selectedIds + id
+                    },
+                    onDeleteSelected = {
+                        viewModel.deleteChats(selectedIds.toList())
+                        selectedIds = emptySet()
+                        selecting = false
+                    },
+                    onOpenSettings = {
+                        // The route change snaps the drawer closed without animation.
+                        onOpenSettings()
+                    },
+                )
+            }
         }
 
-        if (drawer.value < 0.99f) {
+        if (drawerWidthPx > 0f && drawerProgress < 0.99f) {
             Box(
                 Modifier
                     .align(Alignment.CenterStart)
                     .fillMaxHeight()
                     .width(22.dp)
-                    .pointerInput(Unit) {
+                    .pointerInput(drawerWidthPx) {
                         detectHorizontalDragGestures(
-                            onDragStart = { scope.launch { drawer.stop() } },
-                            onDragEnd = {
-                                scope.launch { drawer.animateTo(if (drawer.value > 0.4f) 1f else 0f, tween(220)) }
-                            },
-                            onDragCancel = {
-                                scope.launch { drawer.animateTo(if (drawer.value > 0.4f) 1f else 0f, tween(220)) }
-                            },
+                            onDragStart = { scope.launch { drawerState.stop() } },
+                            onDragEnd = { scope.launch { drawerState.settle() } },
+                            onDragCancel = { scope.launch { drawerState.settle() } },
                             onHorizontalDrag = { change, amount ->
                                 change.consume()
-                                scope.launch { drawer.snapTo((drawer.value + amount / drawerWidthPx).coerceIn(0f, 1f)) }
+                                scope.launch { drawerState.dragBy(amount) }
                             },
                         )
                     },
