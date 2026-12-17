@@ -51,7 +51,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
@@ -60,7 +59,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -228,57 +226,80 @@ class ChatViewModel(
     )
 
     /** Current context-window use, computed off the main thread. */
-    val contextUsage: StateFlow<ContextUsage?> = combine(
-        combine(messages, settings, enabledModels, localModels) { list, current, modelList, localList ->
-            ContextInputs(list, current, modelList, localList)
-        },
-        streaming,
-        _modelSettingsOpen,
-    ) { inputs, stream, sheetOpen ->
-        ContextTick(inputs, stream.active, sheetOpen)
-    }.filter { tick ->
-        // During streaming recompute only while Model Settings is open, at most once per second.
-        !(tick.streamingActive && !tick.sheetOpen)
-    }.let { ticks ->
-        flow {
-            var lastEmit = 0L
-            ticks.collectLatest { tick ->
+    val contextUsage: StateFlow<ContextUsage?> = run {
+        // Minimum interval between estimates; updated only inside mapLatest.
+        var lastEmit = 0L
+        combine(
+            combine(messages, settings, enabledModels, localModels) { list, current, modelList, localList ->
+                ContextInputs(list, current, modelList, localList)
+            },
+            streaming,
+            _modelSettingsOpen,
+        ) { inputs, stream, sheetOpen ->
+            ContextTick(inputs, stream.active, sheetOpen)
+        }
+            .filter { tick ->
+                // During streaming recompute only while Model Settings is open.
+                !(tick.streamingActive && !tick.sheetOpen)
+            }
+            .mapLatest { tick ->
+                // At most one estimate per period. A newer tick restarts the wait,
+                // so intermediate inputs are dropped rather than queued.
                 val period = if (tick.streamingActive) 1_000L else 300L
                 val wait = (lastEmit + period - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
                 if (wait > 0L) delay(wait)
                 lastEmit = SystemClock.elapsedRealtime()
-                emit(tick)
+                computeContextUsage(tick)
             }
-        }
-    }.mapLatest { tick ->
-        val inputs = tick.inputs
-        val (list, current, modelList, localList) = inputs
-        if (list.isEmpty() || !current.hasActiveModel) return@mapLatest null
-        val activeLocal = localList.firstOrNull {
-            current.activeProviderId == AppSettings.LOCAL_PROVIDER_ID && it.id == current.activeModelId
-        }
-        val provider = if (activeLocal != null) {
-            localProvider(activeLocal)
-        } else {
-            providers.value.firstOrNull { it.id == current.activeProviderId } ?: return@mapLatest null
-        }
-        val model = modelList.firstOrNull {
-            it.providerId == provider.id && it.modelId == current.activeModelId
-        }
-        val setting = current.settingFor(provider.id, current.activeModelId)
-        val params = buildParams(provider, model, activeLocal, setting, enableTools = true) ?: return@mapLatest null
-        withContext(Dispatchers.Default) {
-            val body = runCatching { chatRepository.buildDryRunBody(list, params) }.getOrNull()
-                ?: return@withContext null
+            .flowOn(Dispatchers.Default)
+            .distinctUntilChanged()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    }
+
+    /** Diagnostics for a failing estimate; log once until a computation succeeds. */
+    @Volatile private var contextUsageFailureLogged = false
+
+    /**
+     * Maps one context tick to a usage estimate. Runs on Dispatchers.Default via
+     * `flowOn` and returns a value; it never emits into another flow's collector.
+     * An estimator failure is logged once and shown as an unknown length instead
+     * of crashing the app.
+     */
+    private suspend fun computeContextUsage(tick: ContextTick): ContextUsage? {
+        val (list, current, modelList, localList) = tick.inputs
+        if (list.isEmpty() || !current.hasActiveModel) return null
+        return try {
+            val activeLocal = localList.firstOrNull {
+                current.activeProviderId == AppSettings.LOCAL_PROVIDER_ID && it.id == current.activeModelId
+            }
+            val provider = if (activeLocal != null) {
+                localProvider(activeLocal)
+            } else {
+                providers.value.firstOrNull { it.id == current.activeProviderId } ?: return null
+            }
+            val model = modelList.firstOrNull {
+                it.providerId == provider.id && it.modelId == current.activeModelId
+            }
+            val setting = current.settingFor(provider.id, current.activeModelId)
+            val params = buildParams(provider, model, activeLocal, setting, enableTools = true) ?: return null
+            val body = chatRepository.buildDryRunBody(list, params)
             buildContextUsage(
                 list,
                 body,
                 model,
                 setting.contextOverride,
                 activeLocal?.nCtx?.toLong(),
-            )
+            ).also { contextUsageFailureLogged = false }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Exception) {
+            if (!contextUsageFailureLogged) {
+                contextUsageFailureLogged = true
+                Log.e(TAG, "Could not estimate context usage", t)
+            }
+            null
         }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+    }
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
