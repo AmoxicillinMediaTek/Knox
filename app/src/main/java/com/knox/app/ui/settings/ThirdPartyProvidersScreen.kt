@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,13 +29,18 @@ import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,6 +55,7 @@ import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxSwitch
 import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.ui.theme.scaledSp
 import com.knox.app.util.toast
 import com.knox.app.vm.EditorModel
 import com.knox.app.vm.ProviderEditorState
@@ -248,16 +256,35 @@ private fun ProviderEditor(
                         placeholder = "Search models",
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    val filtered = state.models.filter {
-                        it.modelId.contains(modelQuery.trim(), ignoreCase = true)
+                    val query = modelQuery.trim()
+                    val scope = if (query.isEmpty()) {
+                        state.models
+                    } else {
+                        state.models.filter { it.modelId.contains(query, ignoreCase = true) }
                     }
+                    ModelBulkHeader(
+                        enabledCount = scope.count { it.enabled },
+                        totalCount = scope.size,
+                        loading = state.loading,
+                        showSearchNote = query.isNotEmpty(),
+                        canSelectAll = scope.isNotEmpty() && scope.any { !it.enabled },
+                        canClear = scope.isNotEmpty() && scope.any { it.enabled },
+                        onSelectAll = {
+                            viewModel.setModelsEnabled(scope.map { it.modelId }, true)
+                        },
+                        onClear = {
+                            viewModel.setModelsEnabled(scope.map { it.modelId }, false)
+                        },
+                    )
                     CardContainer {
-                        filtered.forEachIndexed { index, model ->
-                            EditorModelRow(
-                                model = model,
-                                onToggle = { viewModel.toggleModel(model.modelId) },
-                            )
-                            if (index != filtered.lastIndex) {
+                        scope.forEachIndexed { index, model ->
+                            key(model.modelId) {
+                                EditorModelRow(
+                                    model = model,
+                                    onToggle = { viewModel.toggleModel(model.modelId) },
+                                )
+                            }
+                            if (index != scope.lastIndex) {
                                 Box(Modifier.height(1.dp).fillMaxWidth().background(colors.border))
                             }
                         }
@@ -292,6 +319,83 @@ private fun ProviderEditor(
                 onDismiss = { showDelete = false },
             )
         }
+    }
+}
+
+
+
+@Composable
+private fun ModelBulkHeader(
+    enabledCount: Int,
+    totalCount: Int,
+    loading: Boolean,
+    showSearchNote: Boolean,
+    canSelectAll: Boolean,
+    canClear: Boolean,
+    onSelectAll: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    val light = colors.background.luminance() > 0.5f
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            KText(
+                "$enabledCount of $totalCount enabled",
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+                modifier = Modifier.weight(1f),
+            )
+            ModelBulkButton(
+                text = "Select all",
+                color = Color(0xFF4D6BFE),
+                enabled = !loading && canSelectAll,
+                onClick = onSelectAll,
+            )
+            Spacer(Modifier.width(4.dp))
+            ModelBulkButton(
+                text = "Clear",
+                color = if (light) colors.textSecondary else Color.White,
+                enabled = !loading && canClear,
+                onClick = onClear,
+            )
+        }
+        if (showSearchNote) {
+            KText(
+                "Applies to $totalCount shown models.",
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModelBulkButton(
+    text: String,
+    color: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .widthIn(min = 48.dp)
+            .heightIn(min = 48.dp)
+            .alpha(if (enabled) 1f else 0.35f)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        KText(
+            text,
+            color = color,
+            style = KnoxTheme.typography.secondary,
+            maxLines = 1,
+        )
     }
 }
 

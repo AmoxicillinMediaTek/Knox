@@ -12,6 +12,7 @@ import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.repo.ProviderRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -30,6 +31,8 @@ data class EditorModel(
     val supportsVision: Boolean? = null,
     val supportsReasoning: Boolean? = null,
     val supportsTools: Boolean? = null,
+    /** Database row id once the model is saved; null for freshly loaded models. */
+    val databaseId: Long? = null,
 )
 
 data class ProviderEditorState(
@@ -96,6 +99,7 @@ class ProvidersViewModel(
                     supportsVision = it.supportsVision,
                     supportsReasoning = it.supportsReasoning,
                     supportsTools = it.supportsTools,
+                    databaseId = it.id,
                 )
             }
             _editor.update { it?.copy(models = models) }
@@ -112,12 +116,49 @@ class ProvidersViewModel(
 
     fun setApiKey(value: String) = _editor.update { it?.copy(apiKey = value, error = null) }
 
-    fun toggleModel(modelId: String) = _editor.update { state ->
-        state?.copy(
-            models = state.models.map {
-                if (it.modelId == modelId) it.copy(enabled = !it.enabled) else it
-            },
-        )
+    fun toggleModel(modelId: String) {
+        val state = _editor.value ?: return
+        val model = state.models.firstOrNull { it.modelId == modelId } ?: return
+        val enabled = !model.enabled
+        _editor.update { current ->
+            current?.copy(
+                models = current.models.map {
+                    if (it.modelId == modelId) it.copy(enabled = enabled) else it
+                },
+            )
+        }
+        val databaseId = model.databaseId
+        if (databaseId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { repository.setModelEnabled(databaseId, enabled) }
+            }
+        }
+    }
+
+    /**
+     * Applies one enabled value to every model in [modelIds]. Saved rows are
+     * written in a single batched Room transaction (chunks of at most 500 ids);
+     * freshly loaded, unsaved rows keep the value in the editor until Save.
+     */
+    fun setModelsEnabled(modelIds: Collection<String>, enabled: Boolean) {
+        val state = _editor.value ?: return
+        val ids = modelIds.toSet()
+        if (ids.isEmpty()) return
+        val targets = state.models.filter { it.modelId in ids }
+        if (targets.isEmpty()) return
+        _editor.update { current ->
+            current?.copy(
+                models = current.models.map {
+                    if (it.modelId in ids) it.copy(enabled = enabled) else it
+                },
+            )
+        }
+        val databaseIds = targets.mapNotNull { it.databaseId }
+        if (databaseIds.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { repository.setModelsEnabled(databaseIds, enabled) }
+            }
+        }
     }
 
     fun loadModels() {
@@ -145,6 +186,7 @@ class ProvidersViewModel(
                             supportsVision = it.supportsVision,
                             supportsReasoning = it.supportsReasoning,
                             supportsTools = it.supportsTools,
+                            databaseId = previous?.databaseId,
                         )
                     }
                 _editor.update {

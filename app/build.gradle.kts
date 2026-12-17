@@ -13,12 +13,34 @@ android {
         }
     }
 
+    // Per-build version derived from the CI run number, so every build installs
+    // over the previous one. BASE is larger than any versionCode ever committed.
+    val versionBase = 1000
+    val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0
+
+    // Permanent signing key, provided by CI through environment variables. When
+    // the keystore path is absent (local builds, PRs without secrets) Gradle
+    // falls back to the default debug signing key.
+    val knoxKeystorePath = System.getenv("KNOX_KEYSTORE_PATH")
+    val hasKnoxSigning = !knoxKeystorePath.isNullOrBlank()
+
+    signingConfigs {
+        if (hasKnoxSigning) {
+            create("knox") {
+                storeFile = file(knoxKeystorePath!!)
+                storePassword = System.getenv("KNOX_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KNOX_KEY_ALIAS")
+                keyPassword = System.getenv("KNOX_KEY_PASSWORD")
+            }
+        }
+    }
+
     defaultConfig {
         applicationId = "com.knox.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = versionBase + runNumber
+        versionName = "1.0.$runNumber"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -26,6 +48,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (hasKnoxSigning) signingConfig = signingConfigs.getByName("knox")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -33,6 +58,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            if (hasKnoxSigning) signingConfig = signingConfigs.getByName("knox")
         }
     }
 

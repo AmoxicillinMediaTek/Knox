@@ -80,6 +80,32 @@ interface MessageDao {
     @Query("UPDATE messages SET compactionState = 'failed' WHERE compactionState = 'running'")
     suspend fun failRunningCompactions()
 
+    @Query("UPDATE messages SET content = :content WHERE id = :id")
+    suspend fun updateStreamingContent(id: Long, content: String)
+
+    @Query("UPDATE messages SET reasoning = :reasoning WHERE id = :id")
+    suspend fun updateStreamingReasoning(id: Long, reasoning: String?)
+
+    @Query("UPDATE messages SET thinkingMs = :thinkingMs WHERE id = :id")
+    suspend fun updateStreamingThinking(id: Long, thinkingMs: Long?)
+
+    @Query(
+        """
+        UPDATE messages SET content = :content, reasoning = :reasoning, thinkingMs = :thinkingMs,
+            toolCallsJson = :toolCallsJson, promptTokens = :promptTokens, completionTokens = :completionTokens
+        WHERE id = :id
+        """,
+    )
+    suspend fun finalizeAssistantRow(
+        id: Long,
+        content: String,
+        reasoning: String?,
+        thinkingMs: Long?,
+        toolCallsJson: String?,
+        promptTokens: Int?,
+        completionTokens: Int?,
+    )
+
     @Query(
         "UPDATE messages SET errorKind = :kind, errorMessage = :message, errorDetails = :details WHERE id = :id",
     )
@@ -181,6 +207,9 @@ interface ModelDao {
 
     @Query("UPDATE models SET enabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: Long, enabled: Boolean)
+
+    @Query("UPDATE models SET enabled = :enabled WHERE id IN (:ids)")
+    suspend fun setEnabledBatch(ids: List<Long>, enabled: Boolean)
 
     @Query("DELETE FROM models WHERE id = :id")
     suspend fun deleteById(id: Long)

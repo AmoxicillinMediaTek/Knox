@@ -89,6 +89,27 @@ The project is built in CI; you do not need a local Android SDK.
   download the **Knox-debug-apk** artifact, or
 - from a checkout: `gh run download --name Knox-debug-apk`.
 
+### Updating
+
+CI signs every build with the project's permanent signing key (stored in the
+repository secrets), so new APKs install over the previous app and keep your
+chats, settings and models.
+
+- **First permanent-key build:** if you already have an older Knox build that was
+  signed with a different (temporary debug) key, Android refuses to install over
+  it. Uninstall the old app once, then install this build.
+- **Save your chats first:** before uninstalling, open **Settings > Data
+  controls > Export chats to JSON** and keep the file. After installing, import
+  it with **Settings > Data controls > Import chats from JSON**.
+- **Later builds:** install normally; they update in place and keep all data.
+  There is no need to uninstall again.
+- **Never lose the signing key.** Without the same key, future builds cannot
+  install over an existing install. The keystore is provided to CI through the
+  `KNOX_KEYSTORE_BASE64`, `KNOX_KEYSTORE_PASSWORD`, `KNOX_KEY_ALIAS` and
+  `KNOX_KEY_PASSWORD` secrets, and `KNOX_CERT_SHA256` pins the certificate so a
+  build signed with the wrong key fails the workflow. Keep a private backup of
+  the keystore and its credentials.
+
 ## Agent tools and Alpine Linux
 
 Each chat gets its own workspace folder (`filesDir/workspaces/<title>-<chatId>`).

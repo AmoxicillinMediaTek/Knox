@@ -9,6 +9,9 @@ package com.knox.app.util
  * - `<tool_call>...</tool_call>` blocks are removed from the answer and exposed via
  *   [toolCallBlocks] (fallback for gateways that do not send native tool calls).
  * - Partial tags are held back while streaming.
+ *
+ * Each delta is scanned once (the pending tail is bounded to the longest tag
+ * prefix), so total work over a stream is O(chunks + output length).
  */
 class ThinkingParser {
 
@@ -21,6 +24,7 @@ class ThinkingParser {
     private var inThink = false
     private var inToolCall = false
     private var finished = false
+    private var answerVisible = false
 
     fun addReasoningDelta(text: String) {
         if (text.isNotEmpty()) nativeReasoning.append(text)
@@ -39,7 +43,7 @@ class ThinkingParser {
             when {
                 inThink -> inlineReasoning.append(tail)
                 inToolCall -> Unit // Unclosed text tool call: drop it.
-                else -> answer.append(tail)
+                else -> appendAnswer(tail, 0, tail.length)
             }
             tail.clear()
         }
@@ -48,6 +52,9 @@ class ThinkingParser {
     val hasNativeReasoning: Boolean get() = nativeReasoning.isNotEmpty()
 
     val hadAnyReasoning: Boolean get() = nativeReasoning.isNotEmpty() || inlineReasoning.isNotEmpty()
+
+    /** True once any non-whitespace answer text exists (no string copy needed). */
+    val hasAnswerText: Boolean get() = answerVisible
 
     /** Valid `<tool_call>` JSON blocks found in the answer (without the tags). */
     fun toolCallBlocks(): List<String> = toolCallBlocks.toList()
@@ -62,6 +69,20 @@ class ThinkingParser {
     }
 
     fun answerText(): String = answer.toString().trimStart('\n', '\r', ' ', '\t')
+
+    private fun appendAnswer(text: CharSequence, start: Int, end: Int) {
+        if (end <= start) return
+        answer.append(text, start, end)
+        if (!answerVisible) {
+            for (i in start until end) {
+                val c = text[i]
+                if (c != '\n' && c != '\r' && c != ' ' && c != '\t') {
+                    answerVisible = true
+                    break
+                }
+            }
+        }
+    }
 
     private fun drain() {
         while (true) {
@@ -93,18 +114,13 @@ class ThinkingParser {
                 }
 
                 else -> {
-                    val candidates = listOf(
-                        OPEN to indexOfToken(tail, OPEN),
-                        TOOL_OPEN to indexOfToken(tail, TOOL_OPEN),
-                        CLOSE to indexOfToken(tail, CLOSE),
-                        TOOL_CLOSE to indexOfToken(tail, TOOL_CLOSE),
-                    ).filter { it.second >= 0 }
-                    if (candidates.isEmpty()) {
+                    val found = findNextToken(tail)
+                    if (found == null) {
                         emitTail(answer, holdBack(tail, OPEN, CLOSE, TOOL_OPEN, TOOL_CLOSE))
                         return
                     }
-                    val (token, index) = candidates.minBy { it.second }
-                    answer.append(tail, 0, index)
+                    val (token, index) = found
+                    appendAnswer(tail, 0, index)
                     tail.delete(0, index + token.length)
                     when (token) {
                         OPEN -> inThink = true
@@ -116,10 +132,25 @@ class ThinkingParser {
         }
     }
 
+    private fun findNextToken(text: CharSequence): Pair<String, Int>? {
+        val tokens = ALL_TOKENS
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            if (text[i] == '<') {
+                for (token in tokens) {
+                    if (matchesAt(text, i, token)) return token to i
+                }
+            }
+            i++
+        }
+        return null
+    }
+
     private fun emitTail(target: StringBuilder, holdBack: Int) {
         val emit = tail.length - holdBack
         if (emit > 0) {
-            target.append(tail, 0, emit)
+            if (target === answer) appendAnswer(tail, 0, emit) else target.append(tail, 0, emit)
             tail.delete(0, emit)
         }
     }
@@ -134,16 +165,22 @@ class ThinkingParser {
         return 0
     }
 
-    private fun indexOfToken(text: StringBuilder, token: String): Int {
+    private fun indexOfToken(text: CharSequence, token: String): Int {
         val last = text.length - token.length
         if (last < 0) return -1
-        for (i in 0..last) {
-            if (matchesAt(text, i, token)) return i
+        var i = 0
+        while (i <= last) {
+            val c = text[i]
+            if (c == '<') {
+                if (matchesAt(text, i, token)) return i
+            }
+            i++
         }
         return -1
     }
 
     private fun matchesAt(text: CharSequence, start: Int, token: String): Boolean {
+        if (start + token.length > text.length) return false
         for (j in token.indices) {
             if (text[start + j].lowercaseChar() != token[j].lowercaseChar()) return false
         }
@@ -162,6 +199,7 @@ class ThinkingParser {
         private const val CLOSE = "</think>"
         private const val TOOL_OPEN = "<tool_call>"
         private const val TOOL_CLOSE = "</tool_call>"
+        private val ALL_TOKENS = listOf(OPEN, CLOSE, TOOL_OPEN, TOOL_CLOSE)
         private val THINK_TAG_REGEX = Regex("(?i)</?think>")
 
         fun splitStored(content: String, nativeReasoning: String?): Pair<String, String> {

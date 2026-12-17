@@ -1,15 +1,18 @@
 package com.knox.app.data.repo
 
 import com.knox.app.data.crypto.CryptoManager
+import com.knox.app.data.db.KnoxDatabase
 import com.knox.app.data.db.ModelDao
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderDao
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.remote.ChatApi
 import com.knox.app.data.remote.RemoteModel
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 
 class ProviderRepository(
+    private val database: KnoxDatabase,
     private val providerDao: ProviderDao,
     private val modelDao: ModelDao,
     private val crypto: CryptoManager,
@@ -130,6 +133,16 @@ class ProviderRepository(
     suspend fun removeModel(id: Long) = modelDao.deleteById(id)
 
     suspend fun setModelEnabled(id: Long, enabled: Boolean) = modelDao.setEnabled(id, enabled)
+
+    /** Applies one enabled value to many model rows in one transaction, in chunks of at most 500 ids. */
+    suspend fun setModelsEnabled(ids: List<Long>, enabled: Boolean) {
+        if (ids.isEmpty()) return
+        database.withTransaction {
+            ids.chunked(500).forEach { chunk ->
+                if (chunk.isNotEmpty()) modelDao.setEnabledBatch(chunk, enabled)
+            }
+        }
+    }
 
     suspend fun clearModels() = modelDao.deleteAllNonCustom()
 }

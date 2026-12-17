@@ -19,12 +19,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,11 +37,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxIconButton
-import com.knox.app.ui.theme.KnoxColors
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.ui.theme.scaledSp
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** Visual parameters shared by every markdown use (answer and reasoning). */
@@ -102,86 +98,148 @@ fun MarkdownText(
     onCopyCode: (String) -> Unit = {},
 ) {
     val effective = style ?: answerMarkdownStyle()
-    val blocks = rememberMarkdownBlocks(markdown, streaming)
-
+    if (!streaming) {
+        val blocks = remember(markdown) {
+            if (markdown.isEmpty()) emptyList() else parseMarkdown(markdown)
+        }
+        Column(modifier) {
+            blocks.forEachIndexed { index, block ->
+                key(index) {
+                    if (index > 0) Spacer(Modifier.height(10.dp))
+                    RenderMdBlock(block, effective, onCopyCode)
+                }
+            }
+        }
+        return
+    }
+    val splitter = remember { IncrementalMarkdownSplitter() }
+    val sources = remember(markdown) { splitter.update(markdown) }
     Column(modifier) {
-        blocks.forEachIndexed { index, block ->
+        sources.forEachIndexed { index, source ->
+            key(index) {
+                if (index > 0) Spacer(Modifier.height(10.dp))
+                MarkdownBlockView(source, effective, onCopyCode)
+            }
+        }
+    }
+}
+
+/**
+ * Renders one block source. Closed blocks come from the block-text LRU cache;
+ * a cache miss (the growing last block, or a block seen for the first time) is
+ * parsed off the main thread with `produceState` + `Dispatchers.Default`.
+ */
+@Composable
+internal fun MarkdownBlockView(
+    source: String,
+    style: MarkdownStyle,
+    onCopyCode: (String) -> Unit,
+) {
+    val cached = MarkdownBlockCache.get(source)
+    if (cached != null) {
+        RenderBlocks(cached, style, onCopyCode)
+        return
+    }
+    val parsed by produceState<List<MdBlock>?>(initialValue = null, key1 = source) {
+        value = withContext(Dispatchers.Default) { MarkdownBlockCache.parseAndCache(source) }
+    }
+    val blocks = parsed
+    if (blocks != null) RenderBlocks(blocks, style, onCopyCode)
+}
+
+@Composable
+private fun RenderBlocks(
+    blocks: List<MdBlock>,
+    style: MarkdownStyle,
+    onCopyCode: (String) -> Unit,
+) {
+    blocks.forEachIndexed { index, block ->
+        key(index) {
             if (index > 0) Spacer(Modifier.height(10.dp))
-            when (block) {
-                is MdBlock.Heading -> {
-                    val size = effective.headingSizesSp.getOrElse(block.level - 1) { effective.baseSizeSp }
+            RenderMdBlock(block, style, onCopyCode)
+        }
+    }
+}
+
+@Composable
+private fun RenderMdBlock(
+    block: MdBlock,
+    effective: MarkdownStyle,
+    onCopyCode: (String) -> Unit,
+) {
+    when (block) {
+        is MdBlock.Heading -> {
+            val size = effective.headingSizesSp.getOrElse(block.level - 1) { effective.baseSizeSp }
+            RichInline(
+                text = block.text,
+                style = baseTextStyle(effective).copy(fontSize = scaledSp(size), fontWeight = effective.headingWeight),
+                styleSpec = effective,
+            )
+        }
+
+        is MdBlock.Paragraph -> RichInline(
+            text = block.text,
+            style = baseTextStyle(effective),
+            styleSpec = effective,
+        )
+
+        is MdBlock.Bullet -> Column {
+            block.items.forEach { item ->
+                Row(Modifier.padding(vertical = 3.dp)) {
+                    KText("•", color = effective.mutedColor, style = baseTextStyle(effective))
+                    Spacer(Modifier.width(10.dp))
                     RichInline(
-                        text = block.text,
-                        style = baseTextStyle(effective).copy(fontSize = scaledSp(size), fontWeight = effective.headingWeight),
-                        styleSpec = effective,
-                    )
-                }
-
-                is MdBlock.Paragraph -> RichInline(
-                    text = block.text,
-                    style = baseTextStyle(effective),
-                    styleSpec = effective,
-                )
-
-                is MdBlock.Bullet -> Column {
-                    block.items.forEach { item ->
-                        Row(Modifier.padding(vertical = 3.dp)) {
-                            KText("•", color = effective.mutedColor, style = baseTextStyle(effective))
-                            Spacer(Modifier.width(10.dp))
-                            RichInline(
-                                text = item,
-                                style = baseTextStyle(effective),
-                                styleSpec = effective,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-
-                is MdBlock.Ordered -> Column {
-                    block.items.forEach { (number, item) ->
-                        Row(Modifier.padding(vertical = 3.dp)) {
-                            KText("$number.", color = effective.mutedColor, style = baseTextStyle(effective))
-                            Spacer(Modifier.width(10.dp))
-                            RichInline(
-                                text = item,
-                                style = baseTextStyle(effective),
-                                styleSpec = effective,
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-
-                is MdBlock.Code -> CodeBlock(block.language, block.code, effective, onCopyCode)
-
-                is MdBlock.Quote -> Row(Modifier.fillMaxWidth()) {
-                    Box(
-                        Modifier
-                            .width(3.dp)
-                            .height(48.dp)
-                            .background(effective.mutedColor),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    RichInline(
-                        text = block.text,
+                        text = item,
                         style = baseTextStyle(effective),
                         styleSpec = effective,
-                        color = effective.mutedColor,
                         modifier = Modifier.weight(1f),
                     )
                 }
-
-                is MdBlock.Table -> TableBlock(block.header, block.rows, effective)
-
-                MdBlock.Rule -> Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(effective.mutedColor.copy(alpha = 0.4f)),
-                )
             }
         }
+
+        is MdBlock.Ordered -> Column {
+            block.items.forEach { (number, item) ->
+                Row(Modifier.padding(vertical = 3.dp)) {
+                    KText("$number.", color = effective.mutedColor, style = baseTextStyle(effective))
+                    Spacer(Modifier.width(10.dp))
+                    RichInline(
+                        text = item,
+                        style = baseTextStyle(effective),
+                        styleSpec = effective,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        is MdBlock.Code -> CodeBlock(block.language, block.code, effective, onCopyCode)
+
+        is MdBlock.Quote -> Row(Modifier.fillMaxWidth()) {
+            Box(
+                Modifier
+                    .width(3.dp)
+                    .height(48.dp)
+                    .background(effective.mutedColor),
+            )
+            Spacer(Modifier.width(12.dp))
+            RichInline(
+                text = block.text,
+                style = baseTextStyle(effective),
+                styleSpec = effective,
+                color = effective.mutedColor,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        is MdBlock.Table -> TableBlock(block.header, block.rows, effective)
+
+        MdBlock.Rule -> Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(effective.mutedColor.copy(alpha = 0.4f)),
+        )
     }
 }
 
@@ -288,34 +346,6 @@ private fun TableRow(cells: List<String>, columns: Int, style: MarkdownStyle, he
 
 /* ---------------------------------------------------------------- parsing */
 
-/**
- * Parses on the main thread once for static text. While streaming, the text
- * grows token by token, so it is parsed off the main thread at most once every
- * ~80 ms instead.
- */
-@Composable
-private fun rememberMarkdownBlocks(markdown: String, streaming: Boolean): List<MdBlock> {
-    if (!streaming) {
-        return remember(markdown) { if (markdown.isEmpty()) emptyList() else parseMarkdown(markdown) }
-    }
-    var blocks by remember { mutableStateOf(emptyList<MdBlock>()) }
-    val current by rememberUpdatedState(markdown)
-    LaunchedEffect(Unit) {
-        var lastParsed: String? = null
-        while (true) {
-            val text = current
-            if (text != lastParsed) {
-                lastParsed = text
-                blocks = withContext(Dispatchers.Default) {
-                    if (text.isEmpty()) emptyList() else parseMarkdown(text)
-                }
-            }
-            delay(80)
-        }
-    }
-    return blocks
-}
-
 private sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Paragraph(val text: String) : MdBlock
@@ -325,6 +355,26 @@ private sealed interface MdBlock {
     data class Quote(val text: String) : MdBlock
     data class Table(val header: List<String>, val rows: List<List<String>>) : MdBlock
     data object Rule : MdBlock
+}
+
+/** LRU cache of parsed Markdown blocks keyed by their exact source text. */
+private object MarkdownBlockCache {
+    private const val MAX_ENTRIES = 200
+    private val entries = object : LinkedHashMap<String, List<MdBlock>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<MdBlock>>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    @Synchronized
+    fun get(source: String): List<MdBlock>? = entries[source]
+
+    @Synchronized
+    fun parseAndCache(source: String): List<MdBlock> {
+        entries[source]?.let { return it }
+        val parsed = if (source.isEmpty()) emptyList() else parseMarkdown(source)
+        entries[source] = parsed
+        return parsed
+    }
 }
 
 private val headingRegex = Regex("^(#{1,6})\\s+(.*)$")

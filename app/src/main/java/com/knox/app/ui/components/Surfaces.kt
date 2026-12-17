@@ -1,6 +1,7 @@
 package com.knox.app.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -8,6 +9,8 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -550,7 +553,13 @@ fun KnoxAccordion(
                 colors.textSecondary,
             )
         }
-        if (expanded) body()
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(tween(200)),
+            exit = shrinkVertically(tween(200)),
+        ) {
+            Column { body() }
+        }
     }
 }
 

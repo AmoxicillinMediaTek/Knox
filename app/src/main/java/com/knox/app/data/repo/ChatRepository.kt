@@ -193,6 +193,39 @@ class ChatRepository(
             failure.details,
         )
 
+    /** Writes only the changed streaming columns of the pre-created assistant row. */
+    suspend fun persistStreamingProgress(
+        id: Long,
+        content: String,
+        contentChanged: Boolean,
+        reasoning: String?,
+        reasoningChanged: Boolean,
+        thinkingMs: Long?,
+        thinkingChanged: Boolean,
+    ) {
+        if (contentChanged) messageDao.updateStreamingContent(id, content)
+        if (reasoningChanged) messageDao.updateStreamingReasoning(id, reasoning)
+        if (thinkingChanged) messageDao.updateStreamingThinking(id, thinkingMs)
+    }
+
+    /** Saves the final assistant row fields (content, reasoning, tool calls, usage) in place. */
+    suspend fun finalizeAssistantRow(
+        id: Long,
+        content: String,
+        reasoning: String?,
+        thinkingMs: Long?,
+        toolCallsJson: String? = null,
+        usage: Usage? = null,
+    ) = messageDao.finalizeAssistantRow(
+        id = id,
+        content = content,
+        reasoning = reasoning?.takeIf { it.isNotBlank() },
+        thinkingMs = thinkingMs,
+        toolCallsJson = toolCallsJson,
+        promptTokens = usage?.promptTokens,
+        completionTokens = usage?.completionTokens,
+    )
+
     /** Records a user Stop on the assistant row that carries the turn's text. */
     suspend fun setInterruption(id: Long, message: String?) = messageDao.setInterrupted(id, message)
 

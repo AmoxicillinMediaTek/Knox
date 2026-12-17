@@ -4,10 +4,15 @@ import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,44 +35,50 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AddComment
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
 import com.knox.app.R
 import com.knox.app.data.db.ChatEntity
-import com.knox.app.data.db.MessageEntity
-import com.knox.app.data.db.Role
-import com.knox.app.data.db.isCarrier
 import com.knox.app.data.export.StoredAttachment
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
@@ -87,8 +98,20 @@ import com.knox.app.util.copyToClipboard
 import com.knox.app.util.shareText
 import com.knox.app.util.toast
 import com.knox.app.vm.ChatViewModel
+import com.knox.app.vm.CompactionStream
+import com.knox.app.vm.StreamingSnapshot
+import com.knox.app.vm.StreamingState
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+
+private data class ScrollButtonMetrics(
+    val distance: Float,
+    val viewport: Float,
+    val itemCount: Int,
+    val atBottom: Boolean,
+)
 
 @Composable
 fun ChatScreen(
@@ -107,7 +130,7 @@ fun ChatScreen(
 
     val chats by viewModel.searchResults.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
-    val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val rows by viewModel.chatRows.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val providers by viewModel.providers.collectAsStateWithLifecycle()
     val models by viewModel.enabledModels.collectAsStateWithLifecycle()
@@ -119,12 +142,13 @@ fun ChatScreen(
     val compactionStream by viewModel.compactionStream.collectAsStateWithLifecycle()
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
     val memoryWarning by viewModel.memoryWarning.collectAsStateWithLifecycle()
+    val hasSomethingToCompact by viewModel.hasSomethingToCompact.collectAsStateWithLifecycle()
 
     var input by rememberSaveable { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
     var showModelSettings by remember { mutableStateOf(false) }
     var selectText by remember { mutableStateOf<String?>(null) }
-    var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var editingMessage by remember { mutableStateOf<ChatRow.User?>(null) }
     var selecting by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(emptySet<Long>()) }
     var menuChat by remember { mutableStateOf<ChatEntity?>(null) }
@@ -134,6 +158,86 @@ fun ChatScreen(
     var regenerateTarget by remember { mutableStateOf<Long?>(null) }
 
     val listState = rememberLazyListState()
+    val density = LocalDensity.current
+    val scrollController = remember(listState, scope, density) {
+        ChatScrollController(
+            listState = listState,
+            scope = scope,
+            spacingPx = with(density) { 16.dp.toPx() },
+            anchorHeightPx = with(density) { 1.dp.toPx() },
+            dragThresholdPx = with(density) { 24.dp.toPx() },
+        )
+    }
+    LaunchedEffect(scrollController) {
+        launch { scrollController.observeDragInteractions() }
+        launch { scrollController.observeReachedBottom() }
+        launch { scrollController.runFollowLoop() }
+    }
+    LaunchedEffect(Unit) { scrollController.onStart() }
+    LaunchedEffect(activeChatId) { scrollController.onStart() }
+
+    var showScrollToBottom by remember { mutableStateOf(false) }
+    LaunchedEffect(scrollController) {
+        var shown = false
+        snapshotFlow {
+            val state = scrollController.listState
+            val info = state.layoutInfo
+            val itemCount = (info.totalItemsCount - 1).coerceAtLeast(0)
+            val visible = info.visibleItemsInfo
+            val last = visible.lastOrNull()
+            val average = if (visible.isEmpty()) {
+                0f
+            } else {
+                visible.sumOf { it.size } / visible.size.toFloat()
+            }
+            val contentEnd = info.viewportEndOffset - info.afterContentPadding
+            val hidden = last?.let {
+                (it.offset + it.size - contentEnd).coerceAtLeast(0)
+            } ?: 0
+            val after = last?.let { info.totalItemsCount - it.index - 1 } ?: 0
+            val distance = hidden + after * average
+            val viewport = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
+            ScrollButtonMetrics(
+                distance = distance.toFloat(),
+                viewport = viewport.toFloat(),
+                itemCount = itemCount,
+                atBottom = !state.canScrollForward,
+            )
+        }.distinctUntilChanged().collect { metrics ->
+            val next = when {
+                // Hysteresis: once visible, stay until under half a viewport;
+                // always hide at the bottom or with fewer than 6 items.
+                shown && (
+                    metrics.atBottom ||
+                        metrics.itemCount < 6 ||
+                        metrics.distance < metrics.viewport * 0.5f
+                    ) -> false
+
+                !shown && !metrics.atBottom &&
+                    metrics.itemCount >= 6 &&
+                    metrics.distance >= metrics.viewport -> true
+
+                else -> shown
+            }
+            if (next != shown) {
+                shown = next
+                showScrollToBottom = next
+            }
+        }
+    }
+
+    // Persist the live stream when the app is sent to the background.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) viewModel.persistStreamingNow()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(showModelSettings) {
+        viewModel.setModelSettingsOpen(showModelSettings)
+    }
 
     // The drawer width comes from the root BoxWithConstraints; it is only used
     // once it is measured (greater than zero) and every offset is clamped.
@@ -175,15 +279,6 @@ fun ChatScreen(
     val modelSetting = settings.settingFor(settings.activeProviderId, settings.activeModelId)
     val sendEnabled = !streaming.active && (input.isNotBlank() || attachments.isNotEmpty()) && activeModelValid
 
-    val lastCompactionIndex = messages.lastOrNull {
-        it.kind == "compaction" && it.compactionState == "done"
-    }?.orderIndex ?: -1
-    val hasSomethingToCompact = messages.any { message ->
-        message.orderIndex > lastCompactionIndex &&
-            message.kind != "compaction" &&
-            message.roleEnum != Role.SYSTEM &&
-            !message.isCarrier()
-    }
     val compactHint = when {
         streaming.active -> "Wait for the reply to finish"
         !activeModelValid -> "Select a model first"
@@ -208,6 +303,7 @@ fun ChatScreen(
                 .filter { it.kind == AttachmentKind.IMAGE }
                 .mapNotNull { attachment -> attachment.dataUrl?.let { StoredAttachment("image", attachment.name, it) } }
             viewModel.send(body, stored)
+            scrollController.onSend()
             input = ""
             attachments = emptyList()
             editingMessage = null
@@ -239,6 +335,7 @@ fun ChatScreen(
     DisposableEffect(Unit) {
         onDispose {
             showModelSettings = false
+            viewModel.setModelSettingsOpen(false)
             selectText = null
             editingMessage = null
             selecting = false
@@ -269,18 +366,19 @@ fun ChatScreen(
                         input = ""
                         attachments = emptyList()
                         viewModel.setSearchQuery("")
+                        scrollController.onStart()
                         viewModel.newChat()
                     },
                 )
                 Box(Modifier.weight(1f)) {
                     MessageList(
-                        messages = messages,
-                        listState = listState,
-                        streamingActive = streaming.active,
+                        controller = scrollController,
+                        rows = rows,
                         streaming = streaming,
+                        streamingSnapshot = viewModel.streamingSnapshot,
                         workspace = workspace,
                         compactionStream = compactionStream,
-                        showEmpty = messages.isEmpty() && !streaming.active,
+                        showEmpty = rows.isEmpty() && !streaming.active,
                         noProviders = (providers.isEmpty() || !settings.thirdPartyEnabled) &&
                             localModels.none { it.status == "ready" },
                         editingMessageId = editingMessage?.id,
@@ -292,16 +390,25 @@ fun ChatScreen(
                         onCancelEdit = { editingMessage = null },
                         onSendEdit = { message, text ->
                             editingMessage = null
-                            viewModel.editAndRegenerate(message, text)
+                            scrollController.onSend()
+                            viewModel.editAndRegenerate(message.orderIndex, message.attachments, text)
                         },
                         onRegenerate = { firstId, isLast ->
+                            scrollController.onSend()
                             if (isLast) viewModel.regenerate(firstId) else regenerateTarget = firstId
                         },
-                        onRetryCompaction = viewModel::retryCompaction,
+                        onRetryCompaction = { id, content -> viewModel.retryCompaction(id, content) },
                         onOpenFile = { filePreviewPath = it },
                         onDownloadAlpine = { container.alpineManager.install() },
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
+                    )
+                    ScrollToBottomButton(
+                        visible = showScrollToBottom,
+                        onClick = { scrollController.goToBottom() },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp),
                     )
                 }
                 Composer(
@@ -351,6 +458,7 @@ fun ChatScreen(
                     onSearchChange = viewModel::setSearchQuery,
                     onSelectChat = { id ->
                         editingMessage = null
+                        scrollController.onStart()
                         viewModel.selectChat(id)
                         drawerClose()
                     },
@@ -428,11 +536,8 @@ fun ChatScreen(
                 onContextOverride = viewModel::setModelContextOverride,
                 onCompact = { focus ->
                     showModelSettings = false
-                    scope.launch {
-                        val count = listState.layoutInfo.totalItemsCount
-                        if (count > 0) listState.animateScrollToItem(count - 1)
-                        viewModel.compact(focus)
-                    }
+                    scrollController.goToBottom()
+                    viewModel.compact(focus)
                 },
                 onDismiss = { showModelSettings = false },
             )
@@ -460,6 +565,7 @@ fun ChatScreen(
                 confirmText = "Regenerate",
                 onConfirm = {
                     regenerateTarget = null
+                    scrollController.onSend()
                     viewModel.regenerate(target)
                 },
                 onDismiss = { regenerateTarget = null },
@@ -545,12 +651,12 @@ private fun ChatTopBar(onMenu: () -> Unit, onNewChat: () -> Unit) {
 
 @Composable
 private fun MessageList(
-    messages: List<MessageEntity>,
-    listState: androidx.compose.foundation.lazy.LazyListState,
-    streamingActive: Boolean,
-    streaming: com.knox.app.vm.StreamingState,
+    controller: ChatScrollController,
+    rows: List<ChatRow>,
+    streaming: StreamingState,
+    streamingSnapshot: StateFlow<StreamingSnapshot>,
     workspace: java.io.File?,
-    compactionStream: com.knox.app.vm.CompactionStream?,
+    compactionStream: CompactionStream?,
     showEmpty: Boolean,
     noProviders: Boolean,
     editingMessageId: Long?,
@@ -559,99 +665,61 @@ private fun MessageList(
     onCopy: (String) -> Unit,
     onSelect: (String) -> Unit,
     onShare: (String) -> Unit,
-    onStartEdit: (MessageEntity) -> Unit,
+    onStartEdit: (ChatRow.User) -> Unit,
     onCancelEdit: () -> Unit,
-    onSendEdit: (MessageEntity, String) -> Unit,
+    onSendEdit: (ChatRow.User, String) -> Unit,
     onRegenerate: (Long, Boolean) -> Unit,
-    onRetryCompaction: (MessageEntity) -> Unit,
+    onRetryCompaction: (Long, String) -> Unit,
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
     onOpenLocalModels: () -> Unit,
 ) {
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            info.totalItemsCount == 0 ||
-                (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 1
-        }
+    val lastTurnKey = remember(rows) {
+        rows.lastOrNull { it is ChatRow.Turn }?.key
     }
-
-    LaunchedEffect(messages.size, streamingActive) {
-        if (atBottom) {
-            val count = listState.layoutInfo.totalItemsCount
-            if (count > 0) listState.animateScrollToItem(count - 1)
-        }
-    }
-    LaunchedEffect(streaming.connecting, streaming.loadingModel) {
-        if (atBottom && streamingActive) {
-            val count = listState.layoutInfo.totalItemsCount
-            if (count > 0) listState.scrollToItem(count - 1)
-        }
-    }
-    LaunchedEffect(streaming.content, streaming.reasoning) {
-        if (atBottom && streamingActive) {
-            val count = listState.layoutInfo.totalItemsCount
-            if (count > 0) listState.scrollToItem(count - 1)
-        }
-    }
-    LaunchedEffect(compactionStream?.text) {
-        if (atBottom && compactionStream != null) {
-            val count = listState.layoutInfo.totalItemsCount
-            if (count > 0) listState.scrollToItem(count - 1)
-        }
-    }
-
-    val rows = remember(messages) { buildChatRows(messages) }
-    val lastTurn = rows.lastOrNull { it is ChatRow.Turn } as? ChatRow.Turn
 
     LazyColumn(
-        state = listState,
+        state = controller.listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         if (showEmpty) {
-            item {
+            item(key = "empty", contentType = 5) {
                 Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
                     EmptyState(noProviders = noProviders, onAddProvider = onOpenProviders)
                 }
             }
         }
         items(
-            rows,
-            key = { row ->
-                when (row) {
-                    is ChatRow.User -> "u_${row.message.id}"
-                    is ChatRow.Turn -> "t_${row.messages.firstOrNull()?.id ?: 0L}"
-                    is ChatRow.Compaction -> "c_${row.message.id}"
-                }
-            },
+            items = rows,
+            key = { it.key },
+            contentType = { it.contentType },
         ) { row ->
             when (row) {
                 is ChatRow.User -> UserMessageRow(
-                    message = row.message,
-                    editing = editingMessageId == row.message.id,
-                    onCopy = { onCopy(row.message.content) },
-                    onSelect = { onSelect(row.message.content) },
-                    onShare = { onShare(row.message.content) },
-                    onStartEdit = { onStartEdit(row.message) },
+                    message = row,
+                    editing = editingMessageId == row.id,
+                    onCopy = { onCopy(row.content) },
+                    onSelect = { onSelect(row.content) },
+                    onShare = { onShare(row.content) },
+                    onStartEdit = { onStartEdit(row) },
                     onCancelEdit = onCancelEdit,
-                    onSendEdit = { text -> onSendEdit(row.message, text) },
+                    onSendEdit = { text -> onSendEdit(row, text) },
                 )
 
                 is ChatRow.Turn -> {
-                    val firstId = row.messages.firstOrNull { it.kind == null }?.id
-                        ?: row.messages.firstOrNull()?.id
+                    val isLast = row.key == lastTurnKey
                     AiTurnRow(
-                        entries = row.messages,
+                        row = row,
                         workspace = workspace,
-                        actionsVisible = !streamingActive,
-                        isLastTurn = row == lastTurn,
+                        actionsVisible = !streaming.active,
+                        isLastTurn = isLast,
                         onCopy = onCopy,
                         onSelect = onSelect,
                         onShare = onShare,
                         onRegenerate = {
-                            if (firstId != null) onRegenerate(firstId, row == lastTurn)
+                            row.firstId?.let { id -> onRegenerate(id, isLast) }
                         },
                         onCopyCode = onCopy,
                         onOpenFile = onOpenFile,
@@ -662,29 +730,81 @@ private fun MessageList(
                 }
 
                 is ChatRow.Compaction -> CompactionMessageBlock(
-                    message = row.message,
+                    row = row,
                     streamingText = compactionStream
-                        ?.takeIf { it.messageId == row.message.id }
+                        ?.takeIf { it.messageId == row.id }
                         ?.text,
                     onCopyCode = onCopy,
-                    onRetry = { onRetryCompaction(row.message) },
+                    onRetry = { onRetryCompaction(row.id, row.content) },
                 )
             }
         }
-        if (streamingActive && (
-                streaming.content.isNotBlank() ||
-                    streaming.reasoning.isNotBlank() ||
-                    streaming.loadingModel != null ||
-                    streaming.connecting
-                )
-        ) {
-            item(key = "streaming") {
+        if (streaming.active && streaming.messageId != null) {
+            item(key = "streaming:${streaming.messageId}", contentType = 3) {
                 StreamingMessageRow(
                     state = streaming,
+                    streamingSnapshot = streamingSnapshot,
                     onCopyCode = onCopy,
                 )
             }
         }
+        item(key = CHAT_BOTTOM_ANCHOR_KEY, contentType = 4) {
+            Spacer(Modifier.fillMaxWidth().height(1.dp))
+        }
+    }
+}
+
+@Composable
+private fun ScrollToBottomButton(
+    visible: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KnoxTheme.colors
+    val light = colors.background.luminance() > 0.5f
+    val fill = if (light) Color.White else Color(0xFF262626)
+    val borderColor = if (light) Color(0xFFD0D0D0) else Color(0xFF333333)
+    val iconTint = if (light) colors.textPrimary else Color.White
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val alpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(durationMillis = if (visible) 150 else 100),
+        label = "scrollToBottomAlpha",
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.8f,
+        animationSpec = tween(durationMillis = if (visible) 150 else 100),
+        label = "scrollToBottomScale",
+    )
+    Box(
+        modifier
+            .size(40.dp)
+            .graphicsLayer {
+                alpha = alpha * (if (pressed && visible) 0.8f else 1f)
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(fill)
+            .border(1.dp, borderColor, CircleShape)
+            .then(
+                if (visible) {
+                    Modifier
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = onClick,
+                        )
+                        .semantics { contentDescription = "Scroll to bottom" }
+                } else {
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        KnoxIcon(Icons.Outlined.ArrowDownward, null, Modifier.size(20.dp), iconTint)
     }
 }
 

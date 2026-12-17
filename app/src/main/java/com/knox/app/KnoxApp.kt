@@ -89,7 +89,7 @@ class AppContainer(context: Context) {
             downloadClient,
         )
     val providerRepository: ProviderRepository =
-        ProviderRepository(database.providerDao(), database.modelDao(), crypto, chatApi)
+        ProviderRepository(database, database.providerDao(), database.modelDao(), crypto, chatApi)
     val chatRepository: ChatRepository =
         ChatRepository(
             database.chatDao(),

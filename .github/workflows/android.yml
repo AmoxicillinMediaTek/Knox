@@ -120,8 +120,89 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      - name: Set up signing
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          KS_B64: ${{ secrets.KNOX_KEYSTORE_BASE64 }}
+          KS_PW: ${{ secrets.KNOX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KNOX_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.KNOX_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == "pull_request" ]]; then
+            if [[ -z "$KS_B64" || -z "$KS_PW" || -z "$KEY_ALIAS" || -z "$KEY_PW" ]]; then
+              echo "::warning::Signing secrets are unavailable for this pull request; building with the default debug key."
+              exit 0
+            fi
+          else
+            missing=()
+            [[ -n "$KS_B64" ]] || missing+=("KNOX_KEYSTORE_BASE64")
+            [[ -n "$KS_PW" ]] || missing+=("KNOX_KEYSTORE_PASSWORD")
+            [[ -n "$KEY_ALIAS" ]] || missing+=("KNOX_KEY_ALIAS")
+            [[ -n "$KEY_PW" ]] || missing+=("KNOX_KEY_PASSWORD")
+            if (( ${#missing[@]} > 0 )); then
+              echo "::error::Missing signing secret(s): ${missing[*]}"
+              exit 1
+            fi
+          fi
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/knox.jks"
+          {
+            echo "KNOX_KEYSTORE_PATH=$RUNNER_TEMP/knox.jks"
+            echo "KNOX_KEYSTORE_PASSWORD=$KS_PW"
+            echo "KNOX_KEY_ALIAS=$KEY_ALIAS"
+            echo "KNOX_KEY_PASSWORD=$KEY_PW"
+          } >> "$GITHUB_ENV"
+
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
+
+      - name: Verify signing certificate
+        if: env.KNOX_KEYSTORE_PATH != ''
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ vars.KNOX_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+          APKSIGNER=""
+          AAPT=""
+          if [[ -d "$SDK_ROOT/build-tools" ]]; then
+            while IFS= read -r dir; do
+              [[ -x "$dir/apksigner" ]] && APKSIGNER="$dir/apksigner"
+              [[ -x "$dir/aapt" ]] && AAPT="$dir/aapt"
+            done < <(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V)
+          fi
+          if [[ -z "$APKSIGNER" ]]; then
+            echo "::error::apksigner not found in the Android SDK build-tools"
+            exit 1
+          fi
+          APK="$(ls app/build/outputs/apk/debug/*.apk | head -n 1)"
+          CERT_OUTPUT="$("$APKSIGNER" verify --print-certs "$APK")"
+          ACTUAL_SHA="$(echo "$CERT_OUTPUT" | awk -F': ' '/SHA-256 digest/{print $2; exit}')"
+          BADGING=""
+          if [[ -n "$AAPT" ]]; then
+            BADGING="$("$AAPT" dump badging "$APK" | head -n 1)"
+          fi
+          VERSION_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+          VERSION_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+          {
+            echo "### Knox build"
+            echo ""
+            echo "- certificate SHA-256: \`$ACTUAL_SHA\`"
+            echo "- versionCode: \`${VERSION_CODE:-unknown}\`"
+            echo "- versionName: \`${VERSION_NAME:-unknown}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$EXPECTED_SHA" ]]; then
+            EXPECTED_NORM="$(echo "$EXPECTED_SHA" | tr -d ':' | tr 'a-z' 'A-Z')"
+            ACTUAL_NORM="$(echo "$ACTUAL_SHA" | tr -d ':' | tr 'a-z' 'A-Z')"
+            if [[ "$EXPECTED_NORM" != "$ACTUAL_NORM" ]]; then
+              echo "::error::APK certificate SHA-256 does not match KNOX_CERT_SHA256"
+              echo "expected: $EXPECTED_NORM"
+              echo "actual:   $ACTUAL_NORM"
+              exit 1
+            fi
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

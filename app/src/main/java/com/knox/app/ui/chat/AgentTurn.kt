@@ -71,6 +71,7 @@ import com.knox.app.data.context.ContextEstimator
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.export.KnoxJson
+import com.knox.app.data.export.attachments
 import com.knox.app.tools.FileDiff
 import com.knox.app.tools.LineDiff
 import com.knox.app.ui.components.KText
@@ -101,33 +102,129 @@ import java.util.Locale
 
 /* ------------------------------------------------------------- grouping */
 
-sealed interface ChatRow {
-    data class User(val message: MessageEntity) : ChatRow
-    data class Turn(val messages: List<MessageEntity>) : ChatRow
-    data class Compaction(val message: MessageEntity) : ChatRow
-}
-
-fun buildChatRows(messages: List<MessageEntity>): List<ChatRow> {
+/**
+ * Maps stored entities into immutable render models. Runs off the main thread
+ * from the ViewModel; the streaming row is hidden here while it is live.
+ */
+internal fun buildChatRows(
+    messages: List<MessageEntity>,
+    hiddenAssistantId: Long? = null,
+): List<ChatRow> {
     val rows = mutableListOf<ChatRow>()
     var current: MutableList<MessageEntity>? = null
+
+    fun flushTurn() {
+        val list = current ?: return
+        current = null
+        val assistant = list.filter { it.roleEnum == Role.ASSISTANT }
+        val entries = assistant.map { message ->
+            val calls = parseToolCalls(message.toolCallsJson)
+            val steps = calls.map { call ->
+                val result = list.firstOrNull {
+                    it.roleEnum == Role.TOOL && it.toolCallId == call.id
+                }
+                buildToolStep(call, result)
+            }
+            AssistantEntryUi(
+                id = message.id,
+                reasoning = message.reasoning,
+                thinkingMs = message.thinkingMs,
+                content = message.content,
+                steps = steps,
+                notice = message.turnNotice(),
+                errorKind = message.errorKind,
+            )
+        }
+        if (entries.isEmpty()) return
+        val joined = assistant
+            .map { it.content }
+            .filter { it.isNotBlank() }
+            .joinToString("\n\n")
+        rows.add(
+            ChatRow.Turn(
+                firstId = list.firstOrNull { it.kind == null }?.id ?: list.firstOrNull()?.id,
+                entries = entries,
+                joinedAnswer = joined,
+                paths = presentedPaths(list).distinct(),
+            ),
+        )
+    }
+
     for (message in messages) {
         if (message.kind == "compaction") {
-            current?.let { rows.add(ChatRow.Turn(it.toList())) }
-            current = null
-            rows.add(ChatRow.Compaction(message))
+            flushTurn()
+            rows.add(
+                ChatRow.Compaction(
+                    id = message.id,
+                    content = message.content,
+                    state = message.compactionState ?: "done",
+                    tokensBefore = message.tokensBefore,
+                    completionTokens = message.completionTokens,
+                    notice = message.turnNotice(),
+                    errorMessage = message.errorMessage,
+                    errorDetails = message.errorDetails,
+                ),
+            )
+            continue
+        }
+        if (hiddenAssistantId != null &&
+            message.roleEnum == Role.ASSISTANT &&
+            message.id == hiddenAssistantId
+        ) {
             continue
         }
         if (message.roleEnum == Role.USER) {
-            current?.let { rows.add(ChatRow.Turn(it.toList())) }
-            current = null
-            rows.add(ChatRow.User(message))
+            flushTurn()
+            rows.add(
+                ChatRow.User(
+                    id = message.id,
+                    content = message.content,
+                    orderIndex = message.orderIndex,
+                    attachments = message.attachments(),
+                ),
+            )
         } else {
             val list = current ?: mutableListOf<MessageEntity>().also { current = it }
             list.add(message)
         }
     }
-    current?.let { rows.add(ChatRow.Turn(it.toList())) }
+    flushTurn()
     return rows
+}
+
+private fun buildToolStep(call: ToolCallInfo, result: MessageEntity?): ToolStepUi {
+    val status = result?.toolStatus ?: "running"
+    val running = status == "running"
+    val output = result?.content.orEmpty()
+    val diff = if (status == "ok") diffForRow(call, result) else null
+    val webSearch = if (call.name == "web_search" && status != "error") {
+        parseWebSearchOutput(output)
+    } else {
+        null
+    }
+    val webFetch = if (call.name == "web_fetch" && status != "error") {
+        parseWebFetchOutput(output)
+    } else {
+        null
+    }
+    val command = parseArgs(call.arguments)?.get("command").asString() ?: call.arguments
+    val alpineMissing = call.name == "bash" && status != "running" &&
+        output.contains("Alpine Linux is not installed")
+    return ToolStepUi(
+        callId = call.id,
+        name = call.name,
+        command = command,
+        status = status,
+        running = running,
+        label = toolLabel(call, status),
+        path = toolPath(call),
+        diff = diff,
+        webSearch = webSearch,
+        webFetch = webFetch,
+        argsDescription = describeArgs(call),
+        output = output,
+        alpineMissing = alpineMissing,
+    )
 }
 
 /* --------------------------------------------------------------- tools */
@@ -169,8 +266,8 @@ fun presentedPaths(messages: List<MessageEntity>): List<String> {
 /* ------------------------------------------------------------- turn UI */
 
 @Composable
-fun AiTurnRow(
-    entries: List<MessageEntity>,
+internal fun AiTurnRow(
+    row: ChatRow.Turn,
     workspace: File?,
     actionsVisible: Boolean,
     isLastTurn: Boolean,
@@ -184,45 +281,37 @@ fun AiTurnRow(
     onOpenThirdPartyProviders: () -> Unit,
     onOpenLocalModels: () -> Unit,
 ) {
-    val joinedAnswer = mutableListOf<String>()
     Column(Modifier.fillMaxWidth()) {
-        entries.forEach { message ->
-            if (message.roleEnum != Role.ASSISTANT) return@forEach
-            if (message.kind == "compaction") return@forEach
-            if (!message.reasoning.isNullOrBlank()) {
+        row.entries.forEach { entry ->
+            if (!entry.reasoning.isNullOrBlank()) {
                 ThinkingAccordion(
-                    reasoning = message.reasoning,
-                    thinkingMs = message.thinkingMs,
+                    reasoning = entry.reasoning,
+                    thinkingMs = entry.thinkingMs,
                     thinking = false,
                     streaming = false,
                     onCopyCode = onCopyCode,
                 )
                 Spacer(Modifier.height(10.dp))
             }
-            if (message.content.isNotBlank()) {
-                MarkdownText(message.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
-                joinedAnswer.add(message.content)
+            if (entry.content.isNotBlank()) {
+                MarkdownText(entry.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
             }
-            val calls = parseToolCalls(message.toolCallsJson)
-            if (calls.isNotEmpty() && message.content.isNotBlank()) {
+            if (entry.steps.isNotEmpty() && entry.content.isNotBlank()) {
                 Spacer(Modifier.height(8.dp))
             }
-            calls.forEach { call ->
-                val result = entries.firstOrNull { it.toolCallId == call.id }
-                ToolStepRow(call = call, result = result, onDownloadAlpine = onDownloadAlpine)
+            entry.steps.forEach { step ->
+                ToolStepRow(step = step, onDownloadAlpine = onDownloadAlpine)
                 Spacer(Modifier.height(8.dp))
             }
         }
 
         // Stored generation notices sit inside the turn, after its rows.
-        entries.forEach { message ->
-            if (message.roleEnum != Role.ASSISTANT) return@forEach
-            if (message.kind == "compaction") return@forEach
-            val notice = message.turnNotice() ?: return@forEach
+        row.entries.forEach { entry ->
+            val notice = entry.notice ?: return@forEach
             Spacer(Modifier.height(10.dp))
             val canRetry = isLastTurn && notice.severity == TurnNoticeSeverity.ERROR
-            val needsProviders = message.errorKind in setOf("http_401", "http_403", "http_404")
-            val needsLocalModels = message.errorKind?.startsWith("context_overflow") == true
+            val needsProviders = entry.errorKind in setOf("http_401", "http_403", "http_404")
+            val needsLocalModels = entry.errorKind?.startsWith("context_overflow") == true
             val noticeActions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
                 if (canRetry) {
                     TurnNoticeAction("Retry", onRegenerate)
@@ -244,7 +333,7 @@ fun AiTurnRow(
             }
         }
 
-        val answer = joinedAnswer.joinToString("\n\n")
+        val answer = row.joinedAnswer
         if (actionsVisible) {
             MessageActions(
                 onCopy = { onCopy(answer) },
@@ -256,10 +345,9 @@ fun AiTurnRow(
             )
         }
 
-        val paths = presentedPaths(entries).distinct()
-        if (paths.isNotEmpty() && workspace != null) {
+        if (row.paths.isNotEmpty() && workspace != null) {
             Spacer(Modifier.height(12.dp))
-            paths.forEach { path ->
+            row.paths.forEach { path ->
                 FileCard(workspace = workspace, path = path, onOpen = { onOpenFile(path) })
                 Spacer(Modifier.height(8.dp))
             }
@@ -270,23 +358,23 @@ fun AiTurnRow(
 /* -------------------------------------------------------- compaction row */
 
 @Composable
-fun CompactionMessageBlock(
-    message: MessageEntity,
+internal fun CompactionMessageBlock(
+    row: ChatRow.Compaction,
     streamingText: String?,
     onCopyCode: (String) -> Unit,
     onRetry: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
-    val state = message.compactionState ?: "done"
+    val state = row.state
 
     if (state == "failed") {
-        val notice = message.turnNotice()
+        val notice = row.notice
             ?: TurnNoticeData(
                 TurnNoticeSeverity.ERROR,
                 "Could not compact the context.",
-                message.errorMessage.orEmpty(),
-                message.errorDetails,
+                row.errorMessage.orEmpty(),
+                row.errorDetails,
             )
         TurnNotice(
             severity = notice.severity,
@@ -300,8 +388,8 @@ fun CompactionMessageBlock(
     }
 
     val running = state == "running"
-    var expanded by remember(message.id) { mutableStateOf(running) }
-    var userToggled by remember(message.id) { mutableStateOf(false) }
+    var expanded by remember(row.id) { mutableStateOf(running) }
+    var userToggled by remember(row.id) { mutableStateOf(false) }
     LaunchedEffect(running) {
         if (!userToggled) expanded = running
     }
@@ -324,9 +412,9 @@ fun CompactionMessageBlock(
                         color = colors.textSecondary,
                         style = KnoxTheme.typography.secondary,
                     )
-                    val before = message.tokensBefore ?: 0L
-                    val after = message.completionTokens?.toLong()
-                        ?: ContextEstimator.estimateText(message.content)
+                    val before = row.tokensBefore ?: 0L
+                    val after = row.completionTokens?.toLong()
+                        ?: ContextEstimator.estimateText(row.content)
                     Spacer(Modifier.height(2.dp))
                     KText(
                         "${ContextEstimator.formatTokens(before)} → " +
@@ -357,7 +445,7 @@ fun CompactionMessageBlock(
                     color = colors.textSecondary,
                     style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
                 )
-                val summary = streamingText ?: message.content
+                val summary = streamingText ?: row.content
                 if (summary.isNotBlank()) {
                     Spacer(Modifier.height(10.dp))
                     MarkdownText(
@@ -368,13 +456,13 @@ fun CompactionMessageBlock(
                         onCopyCode = onCopyCode,
                     )
                 }
-                if (!running && message.content.isNotBlank()) {
+                if (!running && row.content.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
                     Row(
                         Modifier
                             .clip(RoundedCornerShape(50))
                             .clickable {
-                                context.copyToClipboard(message.content)
+                                context.copyToClipboard(row.content)
                                 context.toast("Copied")
                             }
                             .padding(6.dp),
@@ -406,18 +494,13 @@ private fun compactionMarkdownStyle(): MarkdownStyle {
 }
 
 @Composable
-private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAlpine: () -> Unit) {
+private fun ToolStepRow(step: ToolStepUi, onDownloadAlpine: () -> Unit) {
     val colors = KnoxTheme.colors
-    val status = result?.toolStatus ?: "running"
-    val running = status == "running"
-    var expanded by remember { mutableStateOf(running) }
+    val status = step.status
+    val running = step.running
+    var expanded by remember(step.callId) { mutableStateOf(running) }
 
-    LaunchedEffect(status) { expanded = running }
-
-    val diff = remember(call.id, result?.toolStatus, result?.toolMetaJson) {
-        if (status == "ok") diffForRow(call, result) else null
-    }
-    val path = toolPath(call)
+    LaunchedEffect(status, running) { expanded = running }
 
     Column(Modifier.fillMaxWidth().animateContentSize()) {
         Row(
@@ -428,16 +511,17 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
                 .padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            KnoxIcon(toolIcon(call.name), null, Modifier.size(18.dp), colors.textSecondary)
+            KnoxIcon(toolIcon(step.name), null, Modifier.size(18.dp), colors.textSecondary)
             Spacer(Modifier.width(8.dp))
             KText(
-                toolLabel(call, status),
+                step.label,
                 color = colors.textSecondary,
                 style = KnoxTheme.typography.secondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            val diff = step.diff
             if (diff != null && !running) {
                 Spacer(Modifier.width(6.dp))
                 DiffStats(diff)
@@ -460,28 +544,16 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
         }
 
         if (expanded) {
-            val webSearch = if (call.name == "web_search" && status != "error") {
-                parseWebSearchOutput(result?.content.orEmpty())
-            } else {
-                null
-            }
-            val webFetch = if (call.name == "web_fetch" && status != "error") {
-                parseWebFetchOutput(result?.content.orEmpty())
-            } else {
-                null
-            }
             when {
-                webFetch != null -> WebFetchBody(webFetch)
-                webSearch != null -> WebSearchBody(webSearch)
-                call.name == "bash" && status != "error" && status != "cancelled" ->
-                    BashConsole(call = call, result = result, running = running)
-                (call.name == "write" || call.name == "edit") && diff != null ->
-                    DiffBody(path = path, diff = diff)
-                else -> RawToolBody(call = call, result = result)
+                step.webFetch != null -> WebFetchBody(step.webFetch)
+                step.webSearch != null -> WebSearchBody(step.webSearch)
+                step.name == "bash" && status != "error" && status != "cancelled" ->
+                    BashConsole(command = step.command, output = step.output, running = running)
+                (step.name == "write" || step.name == "edit") && step.diff != null ->
+                    DiffBody(path = step.path, diff = step.diff)
+                else -> RawToolBody(argsDescription = step.argsDescription, output = step.output)
             }
-            val alpineMissing = call.name == "bash" && status != "running" &&
-                result?.content?.contains("Alpine Linux is not installed") == true
-            if (alpineMissing) {
+            if (step.alpineMissing) {
                 Spacer(Modifier.height(8.dp))
                 KnoxButton("Download Alpine", onDownloadAlpine, filled = false)
             }
@@ -490,7 +562,7 @@ private fun ToolStepRow(call: ToolCallInfo, result: MessageEntity?, onDownloadAl
 }
 
 @Composable
-private fun RawToolBody(call: ToolCallInfo, result: MessageEntity?) {
+private fun RawToolBody(argsDescription: String, output: String) {
     val colors = KnoxTheme.colors
     Column(
         Modifier
@@ -502,10 +574,9 @@ private fun RawToolBody(call: ToolCallInfo, result: MessageEntity?) {
             .padding(10.dp),
     ) {
         BasicText(
-            text = describeArgs(call),
+            text = argsDescription,
             style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = colors.textSecondary),
         )
-        val output = result?.content.orEmpty()
         if (output.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             BasicText(
@@ -581,7 +652,7 @@ private fun diffForRow(call: ToolCallInfo, result: MessageEntity?): FileDiff? {
  * a user drag away from the bottom turns follow off and shows a jump button.
  */
 @Composable
-private fun BashConsole(call: ToolCallInfo, result: MessageEntity?, running: Boolean) {
+private fun BashConsole(command: String, output: String, running: Boolean) {
     val colors = KnoxTheme.colors
     val vertical = rememberScrollState()
     val horizontal = rememberScrollState()
@@ -617,9 +688,6 @@ private fun BashConsole(call: ToolCallInfo, result: MessageEntity?, running: Boo
             }
         }
     }
-
-    val command = parseArgs(call.arguments)?.get("command").asString() ?: call.arguments
-    val output = result?.content.orEmpty()
 
     Box(Modifier.fillMaxWidth()) {
         Box(
@@ -684,17 +752,8 @@ private fun BashConsole(call: ToolCallInfo, result: MessageEntity?, running: Boo
 
 /* ------------------------------------------------------------- web search */
 
-private data class WebSearchItem(val title: String, val url: String, val snippet: String)
-
-private data class WebSearchView(
-    val abstractText: String,
-    val sourceUrl: String,
-    val note: String,
-    val results: List<WebSearchItem>,
-)
-
 /** Parses the stored web_search JSON, or returns null for errors and bad JSON. */
-private fun parseWebSearchOutput(text: String): WebSearchView? {
+private fun parseWebSearchOutput(text: String): ToolWebSearchUi? {
     if (text.isBlank()) return null
     val obj = runCatching { KnoxJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
     if (obj.containsKey("error")) return null
@@ -705,9 +764,9 @@ private fun parseWebSearchOutput(text: String): WebSearchView? {
         val title = item["title"].asString().orEmpty().trim()
         val url = item["url"].asString().orEmpty().trim()
         if (title.isEmpty() || url.isEmpty()) return@mapNotNull null
-        WebSearchItem(title, url, item["snippet"].asString().orEmpty().trim())
+        ToolWebSearchItemUi(title, url, item["snippet"].asString().orEmpty().trim())
     } ?: emptyList()
-    return WebSearchView(
+    return ToolWebSearchUi(
         abstractText = obj["abstract"].asString().orEmpty().trim(),
         sourceUrl = obj["source_url"].asString().orEmpty().trim(),
         note = obj["note"].asString().orEmpty().trim(),
@@ -716,7 +775,7 @@ private fun parseWebSearchOutput(text: String): WebSearchView? {
 }
 
 @Composable
-private fun WebSearchBody(view: WebSearchView) {
+private fun WebSearchBody(view: ToolWebSearchUi) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
     Column(
@@ -828,26 +887,14 @@ private fun openWebUrl(context: Context, url: String) {
 
 /* -------------------------------------------------------------- web fetch */
 
-private data class WebFetchView(
-    val title: String,
-    val url: String,
-    val statusCode: Int,
-    val contentType: String,
-    val content: String,
-    val startIndex: Int,
-    val totalChars: Int,
-    val truncated: Boolean,
-    val note: String,
-)
-
 /** Parses the stored web_fetch JSON, or returns null for errors and bad JSON. */
-private fun parseWebFetchOutput(text: String): WebFetchView? {
+private fun parseWebFetchOutput(text: String): ToolWebFetchUi? {
     if (text.isBlank()) return null
     val obj = runCatching { KnoxJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
     if (obj.containsKey("error")) return null
     if (obj["tool"].asString() != "web_fetch") return null
     val url = obj["final_url"].asString() ?: obj["url"].asString().orEmpty()
-    return WebFetchView(
+    return ToolWebFetchUi(
         title = obj["title"].asString().orEmpty().trim(),
         url = url,
         statusCode = obj["status_code"].asString()?.toIntOrNull() ?: 0,
@@ -861,7 +908,7 @@ private fun parseWebFetchOutput(text: String): WebFetchView? {
 }
 
 @Composable
-private fun WebFetchBody(view: WebFetchView) {
+private fun WebFetchBody(view: ToolWebFetchUi) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
     Column(Modifier.fillMaxWidth()) {

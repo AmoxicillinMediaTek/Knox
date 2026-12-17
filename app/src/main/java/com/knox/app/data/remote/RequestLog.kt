@@ -146,18 +146,31 @@ object RequestLog {
     fun recordLine(line: String) {
         synchronized(lock) {
             val round = current ?: return
-            val cut = line.take(MAX_LINE)
+            val cut = if (line.length > MAX_LINE) line.substring(0, MAX_LINE) else line
             round.lastLines.addLast(cut)
             while (round.lastLines.size > MAX_LAST_LINES) round.lastLines.removeFirst()
-            val lower = line.lowercase()
-            val finishReason = lower.contains("\"finish_reason\"") &&
-                !lower.contains("\"finish_reason\":null") &&
-                !lower.contains("\"finish_reason\": null")
-            if (lower.contains("\"tool_calls\"") || lower.contains("\"function_call\"") || finishReason) {
+            val finishReason = containsIgnoreCase(line, "\"finish_reason\"") &&
+                !containsIgnoreCase(line, "\"finish_reason\":null") &&
+                !containsIgnoreCase(line, "\"finish_reason\": null")
+            if (containsIgnoreCase(line, "\"tool_calls\"") ||
+                containsIgnoreCase(line, "\"function_call\"") ||
+                finishReason
+            ) {
                 round.interesting.addLast(cut)
                 while (round.interesting.size > MAX_INTERESTING_LINES) round.interesting.removeFirst()
             }
         }
+    }
+
+    private fun containsIgnoreCase(text: String, needle: String): Boolean {
+        if (needle.isEmpty()) return true
+        val max = text.length - needle.length
+        var i = 0
+        while (i <= max) {
+            if (text.regionMatches(i, needle, 0, needle.length, ignoreCase = true)) return true
+            i++
+        }
+        return false
     }
 
     fun noteFinishReason(reason: String) {
