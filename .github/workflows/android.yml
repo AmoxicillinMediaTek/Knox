@@ -179,23 +179,30 @@ jobs:
           fi
           APK="$(ls app/build/outputs/apk/debug/*.apk | head -n 1)"
           CERT_OUTPUT="$("$APKSIGNER" verify --print-certs "$APK")"
-          ACTUAL_SHA="$(echo "$CERT_OUTPUT" | awk -F': ' '/SHA-256 digest/{print $2; exit}')"
+          # build-tools 37 prints "V3.0 Signer: certificate SHA-256 digest: ...",
+          # older ones print "Signer #1 certificate SHA-256 digest: ...".
+          ACTUAL_SHA="$(printf '%s\n' "$CERT_OUTPUT" | sed -n -E 's/.*SHA-256 digest:[[:space:]]*//p' | head -n 1)"
+          RUN_NUMBER="${GITHUB_RUN_NUMBER:-0}"
+          VERSION_CODE="$((1000 + RUN_NUMBER))"
+          VERSION_NAME="1.0.$RUN_NUMBER"
           BADGING=""
           if [[ -n "$AAPT" ]]; then
             BADGING="$("$AAPT" dump badging "$APK" | head -n 1)"
+            PARSED_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+            PARSED_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+            [[ -n "$PARSED_CODE" ]] && VERSION_CODE="$PARSED_CODE"
+            [[ -n "$PARSED_NAME" ]] && VERSION_NAME="$PARSED_NAME"
           fi
-          VERSION_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
-          VERSION_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
           {
             echo "### Knox build"
             echo ""
             echo "- certificate SHA-256: \`$ACTUAL_SHA\`"
-            echo "- versionCode: \`${VERSION_CODE:-unknown}\`"
-            echo "- versionName: \`${VERSION_NAME:-unknown}\`"
+            echo "- versionCode: \`$VERSION_CODE\`"
+            echo "- versionName: \`$VERSION_NAME\`"
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ -n "$EXPECTED_SHA" ]]; then
-            EXPECTED_NORM="$(echo "$EXPECTED_SHA" | tr -d ':' | tr 'a-z' 'A-Z')"
-            ACTUAL_NORM="$(echo "$ACTUAL_SHA" | tr -d ':' | tr 'a-z' 'A-Z')"
+            EXPECTED_NORM="$(printf '%s' "$EXPECTED_SHA" | tr -d '[:space:]:' | tr 'a-z' 'A-Z')"
+            ACTUAL_NORM="$(printf '%s' "$ACTUAL_SHA" | tr -d '[:space:]:' | tr 'a-z' 'A-Z')"
             if [[ "$EXPECTED_NORM" != "$ACTUAL_NORM" ]]; then
               echo "::error::APK certificate SHA-256 does not match KNOX_CERT_SHA256"
               echo "expected: $EXPECTED_NORM"
