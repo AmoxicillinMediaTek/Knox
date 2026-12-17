@@ -124,6 +124,10 @@ data class AppSettings(
     val llamaThreads: Int = 0,
     val llamaIdleMinutes: Int = 10,
     val dotprodFailed: Boolean = false,
+    /** File viewer editor text size in sp. */
+    val editorFontSize: Float = 14f,
+    /** File viewer soft-wrap preference. */
+    val editorWordWrap: Boolean = false,
 ) {
     val hasActiveModel: Boolean get() = (activeProviderId > 0L || activeProviderId == LOCAL_PROVIDER_ID) && activeModelId.isNotBlank()
 
@@ -162,6 +166,8 @@ class SettingsRepository(private val context: Context) {
         val llamaThreads = intPreferencesKey("llama_threads")
         val llamaIdleMinutes = intPreferencesKey("llama_idle_minutes")
         val dotprodFailed = booleanPreferencesKey("llama_dotprod_failed")
+        val editorFontSize = floatPreferencesKey("editor_font_size")
+        val editorWordWrap = booleanPreferencesKey("editor_word_wrap")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -182,6 +188,8 @@ class SettingsRepository(private val context: Context) {
             llamaThreads = prefs[Keys.llamaThreads] ?: 0,
             llamaIdleMinutes = prefs[Keys.llamaIdleMinutes] ?: 10,
             dotprodFailed = prefs[Keys.dotprodFailed] ?: false,
+            editorFontSize = (prefs[Keys.editorFontSize] ?: 14f).coerceIn(10f, 28f),
+            editorWordWrap = prefs[Keys.editorWordWrap] ?: false,
         )
     }
 
@@ -234,6 +242,12 @@ class SettingsRepository(private val context: Context) {
     suspend fun setLlamaThreads(value: Int) = context.settingsDataStore.edit { it[Keys.llamaThreads] = value.coerceAtLeast(0) }
     suspend fun setLlamaIdleMinutes(value: Int) = context.settingsDataStore.edit { it[Keys.llamaIdleMinutes] = value.coerceAtLeast(0) }
     suspend fun setDotprodFailed(value: Boolean) = context.settingsDataStore.edit { it[Keys.dotprodFailed] = value }
+
+    suspend fun setEditorFontSize(value: Float) =
+        context.settingsDataStore.edit { it[Keys.editorFontSize] = value.coerceIn(10f, 28f) }
+
+    suspend fun setEditorWordWrap(value: Boolean) =
+        context.settingsDataStore.edit { it[Keys.editorWordWrap] = value }
 
     suspend fun getAlpineProotConfig(): String =
         context.settingsDataStore.data.first()[Keys.alpineProotConfig] ?: "NORMAL"

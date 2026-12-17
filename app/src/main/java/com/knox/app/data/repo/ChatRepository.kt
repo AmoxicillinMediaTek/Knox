@@ -6,6 +6,7 @@ import com.knox.app.data.db.ChatDao
 import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageDao
 import com.knox.app.data.db.MessageEntity
+import com.knox.app.data.db.MessageListRow
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.db.isCarrier
@@ -29,11 +30,14 @@ import com.knox.app.data.remote.RequestLog
 import com.knox.app.data.remote.StreamEvent
 import com.knox.app.data.remote.ToolCallAccumulator
 import com.knox.app.data.remote.Usage
+import com.knox.app.tools.LineDiff
 import com.knox.app.tools.toolDefinitions
 import com.knox.app.workspace.WorkspaceManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonElement
@@ -89,6 +93,10 @@ class ChatRepository(
         if (query.isBlank()) chatDao.observeAll() else chatDao.observeSearch(query)
 
     fun observeMessages(chatId: Long): Flow<List<MessageEntity>> = messageDao.observeByChat(chatId)
+
+    /** The lightweight chat list projection without the heavy diff JSON payloads. */
+    fun observeMessagesForUi(chatId: Long): Flow<List<MessageListRow>> =
+        messageDao.observeByChatForUi(chatId)
 
     /** Inserts a new chat with a temporary title and its workspace folder. */
     suspend fun createChatWithTitle(title: String): Long {
@@ -333,7 +341,35 @@ class ChatRepository(
         content: String,
         status: String,
         meta: String? = null,
-    ) = messageDao.updateTool(id, content, status, meta)
+    ) {
+        messageDao.updateTool(id, content, status, meta)
+        if (meta != null) {
+            val summary = withContext(Dispatchers.Default) {
+                runCatching {
+                    LineDiff.decode(meta)?.let { LineDiff.summarize(it) }
+                }.getOrNull()
+            }
+            if (summary != null) messageDao.updateToolMetaSummary(id, summary)
+        }
+    }
+
+    /** Heavy diff payload, loaded only when a tool row is expanded. */
+    suspend fun getToolMeta(id: Long): String? = messageDao.getToolMeta(id)
+
+    /**
+     * Computes and stores the header summary for an old row that has a meta
+     * payload from before summaries existed. Returns the summary when present.
+     */
+    suspend fun ensureToolMetaSummary(id: Long): String? {
+        val meta = messageDao.getToolMeta(id) ?: return null
+        val summary = withContext(Dispatchers.Default) {
+            runCatching {
+                LineDiff.decode(meta)?.let { LineDiff.summarize(it) }
+            }.getOrNull()
+        } ?: return null
+        messageDao.updateToolMetaSummary(id, summary)
+        return summary
+    }
 
     suspend fun truncateFrom(chatId: Long, orderIndex: Int) = messageDao.deleteFrom(chatId, orderIndex)
 
@@ -584,6 +620,39 @@ class ChatRepository(
         )
     }
 
+    /**
+     * The UI list projection has no diff payload; the request body never uses
+     * it, so rows are promoted to a light entity view before building.
+     */
+    suspend fun buildDryRunBodyForUi(history: List<MessageListRow>, params: ChatRequestParams): String =
+        buildDryRunBody(history.map { it.toRequestEntity() }, params)
+
+    private fun MessageListRow.toRequestEntity(): MessageEntity = MessageEntity(
+        id = id,
+        chatId = chatId,
+        role = role,
+        content = content,
+        reasoning = reasoning,
+        thinkingMs = thinkingMs,
+        attachmentsJson = attachmentsJson,
+        createdAt = createdAt,
+        orderIndex = orderIndex,
+        toolCallsJson = toolCallsJson,
+        toolCallId = toolCallId,
+        toolName = toolName,
+        toolArgsJson = toolArgsJson,
+        toolStatus = toolStatus,
+        kind = kind,
+        compactionState = compactionState,
+        tokensBefore = tokensBefore,
+        promptTokens = promptTokens,
+        completionTokens = completionTokens,
+        errorKind = errorKind,
+        errorMessage = errorMessage,
+        errorDetails = errorDetails,
+        toolMetaJson = null,
+        toolMetaSummary = toolMetaSummary,
+    )
     /** Builds the inline failure (title is derived from kind in the UI). */
     fun describeFailure(params: ChatRequestParams, error: Throwable): TurnFailure {
         val apiKey = runCatching { providerRepository.apiKeyOf(params.provider) }.getOrDefault("")

@@ -65,6 +65,42 @@ data class MessageEntity(
     val errorDetails: String? = null,
     /** UI-only write/edit diff JSON; never sent to a provider or estimator. */
     val toolMetaJson: String? = null,
+    /** Header-only summary of [toolMetaJson] so collapsed rows decode nothing. */
+    val toolMetaSummary: String? = null,
+) {
+    val roleEnum: Role get() = Role.from(role)
+}
+
+/**
+ * The chat message list without the heavy [MessageEntity.toolMetaJson] payload.
+ * Mapped by Room from an explicit column list; [hasMeta] tells the UI whether a
+ * diff can be loaded lazily for this row.
+ */
+data class MessageListRow(
+    val id: Long,
+    val chatId: Long,
+    val role: String,
+    val content: String,
+    val reasoning: String?,
+    val thinkingMs: Long?,
+    val attachmentsJson: String?,
+    val createdAt: Long,
+    val orderIndex: Int,
+    val toolCallsJson: String?,
+    val toolCallId: String?,
+    val toolName: String?,
+    val toolArgsJson: String?,
+    val toolStatus: String?,
+    val kind: String?,
+    val compactionState: String?,
+    val tokensBefore: Long?,
+    val promptTokens: Int?,
+    val completionTokens: Int?,
+    val errorKind: String?,
+    val errorMessage: String?,
+    val errorDetails: String?,
+    val toolMetaSummary: String?,
+    val hasMeta: Boolean,
 ) {
     val roleEnum: Role get() = Role.from(role)
 }
@@ -80,6 +116,14 @@ fun MessageEntity.isCarrier(): Boolean =
         reasoning.isNullOrBlank() &&
         toolCallsJson.isNullOrBlank() &&
         toolMetaJson.isNullOrBlank()
+
+/** Same rule as [MessageEntity.isCarrier] for the lightweight list row. */
+fun MessageListRow.isCarrier(): Boolean =
+    roleEnum == Role.ASSISTANT &&
+        content.isBlank() &&
+        reasoning.isNullOrBlank() &&
+        toolCallsJson.isNullOrBlank() &&
+        !hasMeta
 
 @Entity(tableName = "providers")
 data class ProviderEntity(

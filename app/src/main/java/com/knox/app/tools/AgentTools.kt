@@ -2,6 +2,7 @@ package com.knox.app.tools
 
 import com.knox.app.data.remote.ToolCallAccumulator
 import com.knox.app.util.FileTypes
+import com.knox.app.workspace.WorkspaceFiles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -20,6 +21,7 @@ import java.io.File
  * names.
  */
 class AgentTools(
+    private val chatId: Long,
     private val workspaceRoot: File,
     private val shell: BashExecutor,
     private val json: Json,
@@ -165,7 +167,7 @@ class AgentTools(
         return ToolResult(if (result.exitCode == 0 && !result.timedOut) "ok" else "error", capOutput(text))
     }
 
-    private fun read(path: String, offsetArg: Int?, limitArg: Int?): ToolResult {
+    private suspend fun read(path: String, offsetArg: Int?, limitArg: Int?): ToolResult {
         val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
         if (!file.exists() || !file.isFile) return error("File not found: $path")
         if (file.length() > MAX_READ_HARD_LIMIT) return error("File is too large to read (max 200 KB): $path")
@@ -186,7 +188,7 @@ class AgentTools(
         return ToolResult("ok", text)
     }
 
-    private fun write(path: String, content: String): ToolResult {
+    private suspend fun write(path: String, content: String): ToolResult {
         val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
         if (file.isDirectory) return error("Path is a directory: $path")
         val bytes = content.toByteArray(Charsets.UTF_8)
@@ -200,21 +202,24 @@ class AgentTools(
         return try {
             file.parentFile?.mkdirs()
             file.writeBytes(bytes)
-            val diff = when {
-                !existed -> LineDiff.write(null, content)
-                oldBytes == null -> LineDiff.skipped()
-                else -> {
-                    val oldText = readDiffableText(oldBytes)
-                    if (oldText == null) LineDiff.skipped() else LineDiff.write(oldText, content)
+            val meta = withContext(Dispatchers.Default) {
+                val diff = when {
+                    !existed -> LineDiff.write(null, content)
+                    oldBytes == null -> LineDiff.skipped()
+                    else -> {
+                        val oldText = readDiffableText(oldBytes)
+                        if (oldText == null) LineDiff.skipped() else LineDiff.write(oldText, content)
+                    }
                 }
+                encodeMeta(diff)
             }
-            ToolResult("ok", "Wrote $path (${bytes.size} bytes)", meta = encodeMeta(diff))
+            ToolResult("ok", "Wrote $path (${bytes.size} bytes)", meta = meta)
         } catch (t: Throwable) {
             error("Could not write file: ${t.message}")
         }
     }
 
-    private fun edit(path: String, oldText: String, newText: String, replaceAll: Boolean): ToolResult {
+    private suspend fun edit(path: String, oldText: String, newText: String, replaceAll: Boolean): ToolResult {
         if (oldText.isEmpty()) return ToolResult("error", "Missing required argument 'oldText'.", argsError = true)
         val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
         if (!file.exists() || !file.isFile) return error("File not found: $path")
@@ -238,11 +243,14 @@ class AgentTools(
         }
         return try {
             file.writeText(updated)
-            val diff = if (skipDiff) LineDiff.skipped() else LineDiff.edit(text, updated)
+            val meta = withContext(Dispatchers.Default) {
+                val diff = if (skipDiff) LineDiff.skipped() else LineDiff.edit(text, updated)
+                encodeMeta(diff)
+            }
             ToolResult(
                 "ok",
                 if (replaceAll) "Replaced $count occurrences in $path" else "Edited $path",
-                meta = encodeMeta(diff),
+                meta = meta,
             )
         } catch (t: Throwable) {
             error("Could not write file: ${t.message}")
@@ -252,7 +260,7 @@ class AgentTools(
     private fun encodeMeta(diff: FileDiff): String? =
         runCatching { LineDiff.encode(diff) }.getOrNull()
 
-    private fun presentFiles(paths: List<String>): ToolResult {
+    private suspend fun presentFiles(paths: List<String>): ToolResult {
         val lines = mutableListOf<String>()
         for (path in paths) {
             val file = resolveSafeFile(path) ?: return error("Path is outside the workspace: $path")
@@ -262,24 +270,17 @@ class AgentTools(
         return ToolResult("ok", lines.joinToString("\n") { "Presented: $it" })
     }
 
-    /** Resolves a path to a canonical file inside the workspace, or null. */
-    fun resolveSafeFile(rawPath: String): File? {
-        val path = rawPath.trim()
-        if (path.isEmpty()) return null
-        val relative = when {
-            path == "/workspace" -> ""
-            path.startsWith("/workspace/") -> path.removePrefix("/workspace/")
-            path.startsWith("/") -> return null
-            else -> path
-        }
-        if (relative.isEmpty()) return workspaceRoot
-        return try {
-            val root = workspaceRoot.canonicalFile
-            val target = File(workspaceRoot, relative).canonicalFile
-            if (target.path == root.path || target.path.startsWith(root.path + File.separator)) target else null
-        } catch (t: Throwable) {
-            null
-        }
+    /** Resolves a path to a canonical file inside the chat workspace, or null. */
+    suspend fun resolveSafeFile(rawPath: String): File? =
+        WorkspaceFiles.resolve(chatId, rawPath)
+            ?.takeIf { insideWorkspace(workspaceRoot, it) }
+
+    private fun insideWorkspace(workspace: File, target: File): Boolean = try {
+        val rootPath = workspace.canonicalFile.path
+        val targetPath = target.canonicalFile.path
+        targetPath == rootPath || targetPath.startsWith(rootPath + File.separator)
+    } catch (_: Throwable) {
+        false
     }
 
     private fun isBinary(bytes: ByteArray): Boolean {

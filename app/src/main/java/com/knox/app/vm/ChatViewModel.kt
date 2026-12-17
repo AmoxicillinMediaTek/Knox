@@ -9,6 +9,7 @@ import com.knox.app.data.context.ContextEstimator
 import com.knox.app.data.context.ContextUsage
 import com.knox.app.data.db.ChatEntity
 import com.knox.app.data.db.MessageEntity
+import com.knox.app.data.db.MessageListRow
 import com.knox.app.data.db.ModelEntity
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.db.LocalModelEntity
@@ -74,7 +75,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
-import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -152,15 +152,11 @@ class ChatViewModel(
     private val _activeChatId = MutableStateFlow<Long?>(null)
     val activeChatId: StateFlow<Long?> = _activeChatId.asStateFlow()
 
-    val messages: StateFlow<List<MessageEntity>> = _activeChatId
+    val messages: StateFlow<List<MessageListRow>> = _activeChatId
         .flatMapLatest { id ->
-            if (id == null || id <= 0L) flowOf(emptyList()) else chatRepository.observeMessages(id)
+            if (id == null || id <= 0L) flowOf(emptyList()) else chatRepository.observeMessagesForUi(id)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
-
-    val workspace: StateFlow<File?> = _activeChatId
-        .map { id -> if (id != null && id > 0L) chatRepository.workspaceFor(id) else null }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val _streaming = MutableStateFlow(StreamingState())
     val streaming: StateFlow<StreamingState> = _streaming.asStateFlow()
@@ -168,6 +164,23 @@ class ChatViewModel(
     /** Text snapshot of the active streaming message, published at most every 80 ms. */
     private val _streamingSnapshot = MutableStateFlow(StreamingSnapshot())
     val streamingSnapshot: StateFlow<StreamingSnapshot> = _streamingSnapshot.asStateFlow()
+
+    /** The one live activity indicator of the turn (never persisted). */
+    private val _turnActivity = MutableStateFlow<TurnActivity>(TurnActivity.Idle)
+    val turnActivity: StateFlow<TurnActivity> = _turnActivity.asStateFlow()
+
+    /**
+     * Tool calls whose arguments are still streaming (or that are handed off to
+     * their stored running row). Only a short preview is kept here.
+     */
+    private val _liveTools = MutableStateFlow<List<LiveToolUi>>(emptyList())
+    val liveTools: StateFlow<List<LiveToolUi>> = _liveTools.asStateFlow()
+
+    /** True when an active answer pause is long enough to show a quiet hint. */
+    private val _stalled = MutableStateFlow(false)
+    val stalled: StateFlow<Boolean> = _stalled.asStateFlow()
+
+    private var lastLivePreviewAt = 0L
 
     /** Immutable render rows mapped once off the main thread. */
     val chatRows: StateFlow<List<ChatRow>> = combine(
@@ -282,7 +295,7 @@ class ChatViewModel(
             }
             val setting = current.settingFor(provider.id, current.activeModelId)
             val params = buildParams(provider, model, activeLocal, setting, enableTools = true) ?: return null
-            val body = chatRepository.buildDryRunBody(list, params)
+            val body = chatRepository.buildDryRunBodyForUi(list, params)
             buildContextUsage(
                 list,
                 body,
@@ -309,7 +322,7 @@ class ChatViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private data class ContextInputs(
-        val messages: List<MessageEntity>,
+        val messages: List<MessageListRow>,
         val settings: AppSettings,
         val models: List<ModelEntity>,
         val localModels: List<LocalModelEntity>,
@@ -328,12 +341,107 @@ class ChatViewModel(
         streamJob?.cancel()
         compactionJob?.cancel()
         _activeChatId.value = if (id != null && id > 0L) id else null
+        resetTurnUi()
     }
 
     fun newChat() {
         streamJob?.cancel()
         compactionJob?.cancel()
         _activeChatId.value = null
+        resetTurnUi()
+    }
+
+    private fun resetTurnUi() {
+        _turnActivity.value = TurnActivity.Idle
+        _stalled.value = false
+        _liveTools.value = emptyList()
+        lastLivePreviewAt = 0L
+    }
+
+    /** Stop: preparing/running rows become quiet cancelled rows, skeletons go. */
+    private fun cancelLiveTools() {
+        _liveTools.update { list ->
+            list.map { tool ->
+                if (tool.cancelled) tool else tool.copy(
+                    status = "cancelled",
+                    startedAt = 0L,
+                    skeletonPaths = emptyList(),
+                )
+            }
+        }
+    }
+
+    private fun buildLiveTool(
+        callId: String,
+        name: String,
+        rawArguments: String,
+        status: String,
+        startedAt: Long,
+        argChars: Int = rawArguments.length,
+    ): LiveToolUi {
+        val hasPath = name == "write" || name == "edit" || name == "read"
+        val preview = when (name) {
+            "bash" -> partialToolCommand(rawArguments)
+            "web_search" -> partialSearchQuery(rawArguments)
+            "web_fetch" -> partialFetchUrl(rawArguments)
+            "write", "edit", "read", "present_files", "" -> ""
+            else -> rawArguments.replace('\n', ' ').trim().take(300)
+        }
+        return LiveToolUi(
+            callId = callId,
+            name = name,
+            status = status,
+            path = if (hasPath) partialToolPath(rawArguments) else null,
+            argChars = argChars,
+            preview = preview,
+            startedAt = startedAt,
+            skeletonPaths = if (name == "present_files") partialPresentPaths(rawArguments) else emptyList(),
+        )
+    }
+
+    /**
+     * Publishes streams of tool arguments at most once every 200 ms. Only a
+     * path, a character count or a short preview reaches the UI; a write/edit
+     * body is never rendered while it streams.
+     */
+    private fun publishLivePreviews(accumulator: ToolCallAccumulator, force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastLivePreviewAt < 200L) return
+        lastLivePreviewAt = now
+        val previews = accumulator.previewCalls()
+        if (previews.isEmpty()) return
+        val previous = _liveTools.value.associateBy { it.callId }
+        val items = previews.map { call ->
+            val old = previous[call.stableId]
+            buildLiveTool(
+                callId = call.stableId,
+                name = call.name,
+                rawArguments = call.rawArguments,
+                status = old?.status ?: "preparing",
+                startedAt = old?.startedAt ?: 0L,
+                argChars = call.argChars,
+            )
+        }
+        _liveTools.value = items
+        if (_turnActivity.value is TurnActivity.RunningTool) return
+        val active = items.lastOrNull { it.name.isNotBlank() } ?: items.last()
+        _turnActivity.value = TurnActivity.PreparingTool(active.callId, active.displayName)
+    }
+
+    /** Running is set before any suspend DB/tool work, so the row never blinks out. */
+    private fun markLiveRunning(call: ToolCall, startedAt: Long) {
+        val item = buildLiveTool(call.id, call.name, call.arguments, "running", startedAt)
+        _liveTools.update { list ->
+            // Only the call that is starting now may animate. A finished
+            // previous call is already represented by its stored row.
+            val withoutOtherRunning = list.filter { it.callId == call.id || it.status != "running" }
+            if (withoutOtherRunning.any { it.callId == call.id }) {
+                withoutOtherRunning.map { if (it.callId == call.id) item else it }
+            } else {
+                withoutOtherRunning + item
+            }
+        }
+        _turnActivity.value = TurnActivity.RunningTool(call.id, call.name, startedAt)
     }
 
     fun send(text: String, attachments: List<StoredAttachment>) {
@@ -426,6 +534,7 @@ class ChatViewModel(
         streamJob?.cancel()
         stopRequested = false
         stoppedToolName = null
+        resetTurnUi()
         streamJob = viewModelScope.launch { runAssistant(chatId) }
     }
 
@@ -442,6 +551,9 @@ class ChatViewModel(
         if (job == null || !job.isActive || stopRequested) return
         stopRequested = true
         _streaming.value = _streaming.value.copy(connecting = false)
+        _stalled.value = false
+        _turnActivity.value = TurnActivity.Idle
+        cancelLiveTools()
         job.cancel()
     }
 
@@ -498,7 +610,7 @@ class ChatViewModel(
             _streaming.value = StreamingState()
             return
         }
-        val tools = AgentTools(workspace, shell, KnoxJson, webSearchClient, webFetchClient)
+        val tools = AgentTools(chatId, workspace, shell, KnoxJson, webSearchClient, webFetchClient)
 
         RequestLog.beginTurn()
         var rounds = 0
@@ -587,6 +699,12 @@ class ChatViewModel(
         } finally {
             RequestLog.finishTurn(finalState)
             _streaming.value = StreamingState()
+            _streamingSnapshot.value = StreamingSnapshot()
+            _stalled.value = false
+            _turnActivity.value = TurnActivity.Idle
+            // Stop keeps its cancelled in-memory rows until the next turn so a
+            // never-started preparing call still explains itself.
+            _liveTools.update { list -> list.filter { it.cancelled } }
             stopRequested = false
             stoppedToolName = null
         }
@@ -607,6 +725,14 @@ class ChatViewModel(
 
         // Calls that were emitted but never started have no row yet. Give each
         // a cancelled row so no tool row can keep spinning after the stop.
+        turn.filter { it.roleEnum == Role.TOOL && it.toolStatus == "running" }
+            .forEach { tool ->
+                chatRepository.updateToolMessage(
+                    tool.id,
+                    "Cancelled by user",
+                    "cancelled",
+                )
+            }
         val toolCallIds = turn.filter { it.roleEnum == Role.TOOL }
             .mapNotNull { it.toolCallId }
             .toSet()
@@ -700,9 +826,13 @@ class ChatViewModel(
     ): RoundData = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         RequestLog.beginRound(roundNumber)
+        resetTurnUi()
         val loadingModel = params.localModel
             ?.takeIf { !llama.isRunningModel(it.id) }
             ?.displayName
+        _turnActivity.value = TurnActivity.Connecting(
+            loadingModel?.let { "Loading $it..." } ?: "Loading...",
+        )
         val messageId = chatRepository.addAssistantMessage(
             chatId = chatId,
             content = "",
@@ -746,9 +876,23 @@ class ChatViewModel(
                 runCatching { persistSessionProgress(session) }
             }
         }
+        // A quiet hint only when nothing else on screen is animating and the
+        // provider has sent no event for 1.5 s.
+        val stallJob = launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(250)
+                val waiting = _streaming.value.active &&
+                    !_streaming.value.connecting &&
+                    _turnActivity.value is TurnActivity.Idle &&
+                    System.currentTimeMillis() - session.lastEventAtValue > 1_500L
+                _stalled.value = waiting
+            }
+        }
 
         try {
             chatRepository.streamReply(chatId, params).collect { event ->
+                session.touch()
+                _stalled.value = false
                 when (event) {
                     is StreamEvent.Delta -> {
                         val signal = !event.reasoning.isNullOrEmpty() ||
@@ -782,7 +926,17 @@ class ChatViewModel(
                             usage = it
                             RequestLog.noteUsage(it)
                         }
-                        event.toolCalls.forEach { accumulator.accept(it) }
+                        if (event.toolCalls.isNotEmpty()) {
+                            event.toolCalls.forEach { accumulator.accept(it) }
+                            publishLivePreviews(
+                                accumulator,
+                                force = _liveTools.value.isEmpty(),
+                            )
+                        } else if (signal && _liveTools.value.isEmpty() &&
+                            _turnActivity.value is TurnActivity.Connecting
+                        ) {
+                            _turnActivity.value = TurnActivity.Idle
+                        }
                     }
 
                     StreamEvent.Completed -> Unit
@@ -796,15 +950,19 @@ class ChatViewModel(
             session.finish()
             flusher.cancel()
             writer.cancel()
+            stallJob.cancel()
             withContext(NonCancellable) {
                 runCatching { flusher.join() }
                 runCatching { writer.join() }
+                runCatching { stallJob.join() }
                 val final = session.finish()
                 runCatching { finalizeRow(session, final, toolCallsJson = null, usage = usage) }
                 activeSession = null
             }
             _streaming.value = StreamingState()
             _streamingSnapshot.value = StreamingSnapshot()
+            _stalled.value = false
+            _turnActivity.value = TurnActivity.Idle
             throw ce
         } catch (t: Exception) {
             Log.e(TAG, "Stream round failed", t)
@@ -814,8 +972,12 @@ class ChatViewModel(
         session.finish()
         flusher.cancel()
         writer.cancel()
+        stallJob.cancel()
         runCatching { flusher.join() }
         runCatching { writer.join() }
+        runCatching { stallJob.join() }
+        _stalled.value = false
+        if (accumulator.previewCalls().isNotEmpty()) publishLivePreviews(accumulator, force = true)
         val final = session.finish()
         val finalized = accumulator.finalize()
         if (accumulator.droppedWithoutName.isNotEmpty()) {
@@ -861,6 +1023,29 @@ class ChatViewModel(
         // Keep the turn active while tools run; only this round's text is cleared.
         _streaming.value = StreamingState(active = true)
         _streamingSnapshot.value = StreamingSnapshot()
+        if (toolCalls.isNotEmpty()) {
+            val previous = _liveTools.value.associateBy { it.callId }
+            _liveTools.value = toolCalls.map { call ->
+                val old = previous[call.id]
+                buildLiveTool(
+                    callId = call.id,
+                    name = call.name,
+                    rawArguments = call.arguments,
+                    status = old?.status ?: "preparing",
+                    startedAt = old?.startedAt ?: 0L,
+                )
+            }
+            if (_turnActivity.value !is TurnActivity.RunningTool) {
+                val first = toolCalls.first()
+                _turnActivity.value = TurnActivity.PreparingTool(
+                    first.id,
+                    first.name.ifBlank { "tool" },
+                )
+            }
+        } else {
+            _liveTools.value = emptyList()
+            _turnActivity.value = TurnActivity.Idle
+        }
 
         RoundData(
             messageId = messageId,
@@ -883,6 +1068,10 @@ class ChatViewModel(
         var failure: TurnFailure? = null
         val cachedResults = mutableMapOf<String, AgentTools.ToolResult>()
         for (call in calls) {
+            // The phase changes before the first suspend call so the preparing
+            // row is replaced by its running row without a frame of nothing.
+            val startedAt = SystemClock.elapsedRealtime()
+            markLiveRunning(call, startedAt)
             val messageId = chatRepository.addToolMessage(
                 chatId = chatId,
                 callId = call.id,
@@ -955,6 +1144,10 @@ class ChatViewModel(
                 updater.cancel()
             }
         }
+        // Every tool of this round is done; the next request is connecting.
+        // Stored running rows take over; keep only cancelled in-memory rows.
+        _liveTools.update { list -> list.filter { it.cancelled } }
+        _turnActivity.value = TurnActivity.Connecting("Loading...")
         return ToolRunResult(allArgsFailed = allArgsError, failure = failure)
     }
 
@@ -1030,6 +1223,7 @@ class ChatViewModel(
                 streamJob?.cancel()
                 compactionJob?.cancel()
                 _activeChatId.value = null
+                resetTurnUi()
             }
             chatRepository.deleteChat(id)
         }
@@ -1042,6 +1236,7 @@ class ChatViewModel(
                 streamJob?.cancel()
                 compactionJob?.cancel()
                 _activeChatId.value = null
+                resetTurnUi()
             }
             chatRepository.deleteChats(ids)
         }
@@ -1195,6 +1390,7 @@ class ChatViewModel(
     ) {
         val chatId = _activeChatId.value?.takeIf { it > 0L } ?: return
         if (starting || streamJob?.isActive == true || compactionJob?.isActive == true) return
+        resetTurnUi()
         val current = settings.value
         val local = activeLocalModel()
         val provider = if (local != null) {
@@ -1355,7 +1551,7 @@ class ChatViewModel(
     // -------------------------------------------------------------- context
 
     private fun buildContextUsage(
-        messages: List<MessageEntity>,
+        messages: List<MessageListRow>,
         bodyJson: String,
         model: ModelEntity?,
         override: Int?,

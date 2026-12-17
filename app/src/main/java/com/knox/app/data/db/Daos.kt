@@ -59,6 +59,27 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY orderIndex ASC")
     fun observeByChat(chatId: Long): Flow<List<MessageEntity>>
 
+    /**
+     * The chat list projection: every column except the heavy toolMetaJson,
+     * plus a [MessageListRow.hasMeta] flag. Keeps diff payloads out of the list.
+     */
+    @Query(
+        """
+        SELECT id, chatId, role, content, reasoning, thinkingMs, attachmentsJson, createdAt, orderIndex,
+            toolCallsJson, toolCallId, toolName, toolArgsJson, toolStatus, kind, compactionState,
+            tokensBefore, promptTokens, completionTokens, errorKind, errorMessage, errorDetails,
+            toolMetaSummary, (toolMetaJson IS NOT NULL AND toolMetaJson != '') AS hasMeta
+        FROM messages WHERE chatId = :chatId ORDER BY orderIndex ASC
+        """,
+    )
+    fun observeByChatForUi(chatId: Long): Flow<List<MessageListRow>>
+
+    @Query("SELECT toolMetaJson FROM messages WHERE id = :id")
+    suspend fun getToolMeta(id: Long): String?
+
+    @Query("UPDATE messages SET toolMetaSummary = :summary WHERE id = :id")
+    suspend fun updateToolMetaSummary(id: Long, summary: String?)
+
     @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY orderIndex ASC")
     suspend fun getByChat(chatId: Long): List<MessageEntity>
 

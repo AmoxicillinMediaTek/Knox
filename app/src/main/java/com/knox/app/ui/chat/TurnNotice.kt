@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knox.app.data.db.MessageEntity
+import com.knox.app.data.db.MessageListRow
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxIcon
@@ -63,7 +64,17 @@ data class TurnNoticeData(
 )
 
 /** Builds the inline notice for a stored assistant/compaction row. */
-fun MessageEntity.turnNotice(): TurnNoticeData? {
+fun MessageEntity.turnNotice(): TurnNoticeData? =
+    buildTurnNotice(errorKind, errorDetails, errorMessage)
+
+fun MessageListRow.turnNotice(): TurnNoticeData? =
+    buildTurnNotice(errorKind, errorDetails, errorMessage)
+
+private fun buildTurnNotice(
+    errorKind: String?,
+    errorDetails: String?,
+    errorMessage: String?,
+): TurnNoticeData? {
     val kind = errorKind ?: return null
     // A dropped connection stores details; a user Stop does not.
     val interrupted = kind == "interrupted" && errorDetails.isNullOrBlank()

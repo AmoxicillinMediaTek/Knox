@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ModelEntity::class,
         LocalModelEntity::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -109,6 +109,13 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds the tiny diff header summary so collapsed rows never read the JSON payload. */
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN toolMetaSummary TEXT")
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
@@ -120,6 +127,7 @@ abstract class KnoxDatabase : RoomDatabase() {
             MIGRATION_4_5,
             MIGRATION_5_6,
             MIGRATION_6_7,
+            MIGRATION_7_8,
         ).build()
     }
 }

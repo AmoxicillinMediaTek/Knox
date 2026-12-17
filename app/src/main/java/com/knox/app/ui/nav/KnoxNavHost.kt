@@ -1,5 +1,6 @@
 package com.knox.app.ui.nav
 
+import android.net.Uri
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.tween
@@ -10,15 +11,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.lifecycle.Lifecycle
 import androidx.navigation.NavController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.knox.app.AppContainer
 import com.knox.app.ui.chat.ChatScreen
 import com.knox.app.ui.settings.AlpineScreen
@@ -32,6 +36,7 @@ import com.knox.app.ui.settings.ProvidersScreen
 import com.knox.app.ui.settings.SettingsScreen
 import com.knox.app.ui.settings.ThirdPartyProvidersScreen
 import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.viewer.FileViewerScreen
 
 private const val FADE_MS = 150
 private const val TAG = "KnoxNav"
@@ -85,6 +90,16 @@ fun KnoxNavHost(
         drawerState.close(scope)
     }
 
+    // A stable callback keeps every file card and diff Open button from being
+    // re-created on unrelated recompositions.
+    val openViewer: (Long, String) -> Unit = remember(navController) {
+        { chatId, path ->
+            navController.navigate("file/$chatId/${Uri.encode(path)}") {
+                launchSingleTop = true
+            }
+        }
+    }
+
     NavHost(
         navController = navController,
         startDestination = ROUTE_CHAT,
@@ -115,6 +130,24 @@ fun KnoxNavHost(
                         launchSingleTop = true
                     }
                 },
+                onOpenFile = openViewer,
+            )
+        }
+        composable(
+            route = "file/{chatId}/{path}",
+            arguments = listOf(
+                navArgument("chatId") { type = NavType.LongType },
+                navArgument("path") { type = NavType.StringType },
+            ),
+        ) { entry ->
+            val chatId = entry.arguments?.getLong("chatId") ?: 0L
+            val encodedPath = entry.arguments?.getString("path").orEmpty()
+            val path = runCatching { Uri.decode(encodedPath) }.getOrDefault(encodedPath)
+            FileViewerScreen(
+                container = container,
+                chatId = chatId,
+                path = path,
+                onBack = { safePop(navController) },
             )
         }
         composable(ROUTE_SETTINGS) {

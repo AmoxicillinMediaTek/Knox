@@ -68,7 +68,6 @@ import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxIcon
-import com.knox.app.ui.components.LoadingRow
 import com.knox.app.ui.components.ShimmerText
 import com.knox.app.ui.markdown.IncrementalMarkdownSplitter
 import com.knox.app.ui.markdown.MarkdownBlockView
@@ -195,12 +194,6 @@ fun StreamingMessageRow(
                 streaming = true,
                 onCopyCode = onCopyCode,
             )
-        } else if (reasoning.isBlank()) {
-            val loading = state.loadingModel
-            when {
-                loading != null -> LoadingRow("Loading $loading...")
-                state.connecting -> LoadingRow()
-            }
         }
     }
 }

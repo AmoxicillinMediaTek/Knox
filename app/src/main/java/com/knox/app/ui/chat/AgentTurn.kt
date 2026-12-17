@@ -3,13 +3,15 @@ package com.knox.app.ui.chat
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.animateContentSize
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -44,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -51,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
@@ -58,20 +62,26 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knox.app.data.context.ContextEstimator
-import com.knox.app.data.db.MessageEntity
+import com.knox.app.data.db.MessageListRow
 import com.knox.app.data.db.Role
 import com.knox.app.data.export.KnoxJson
 import com.knox.app.data.export.attachments
+import com.knox.app.tools.DiffSummary
 import com.knox.app.tools.FileDiff
 import com.knox.app.tools.LineDiff
 import com.knox.app.ui.components.KText
@@ -87,9 +97,13 @@ import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.ui.theme.scaledSp
 import com.knox.app.util.FileKind
 import com.knox.app.util.FileTypes
+import com.knox.app.util.SniffKind
 import com.knox.app.util.copyToClipboard
 import com.knox.app.util.toast
+import com.knox.app.vm.partialPresentPaths
+import com.knox.app.workspace.WorkspaceFiles
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -97,8 +111,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
-import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /* ------------------------------------------------------------- grouping */
 
@@ -107,11 +121,11 @@ import java.util.Locale
  * from the ViewModel; the streaming row is hidden here while it is live.
  */
 internal fun buildChatRows(
-    messages: List<MessageEntity>,
+    messages: List<MessageListRow>,
     hiddenAssistantId: Long? = null,
 ): List<ChatRow> {
     val rows = mutableListOf<ChatRow>()
-    var current: MutableList<MessageEntity>? = null
+    var current: MutableList<MessageListRow>? = null
 
     fun flushTurn() {
         val list = current ?: return
@@ -184,7 +198,7 @@ internal fun buildChatRows(
                 ),
             )
         } else {
-            val list = current ?: mutableListOf<MessageEntity>().also { current = it }
+            val list = current ?: mutableListOf<MessageListRow>().also { current = it }
             list.add(message)
         }
     }
@@ -192,11 +206,11 @@ internal fun buildChatRows(
     return rows
 }
 
-private fun buildToolStep(call: ToolCallInfo, result: MessageEntity?): ToolStepUi {
+private fun buildToolStep(call: ToolCallInfo, result: MessageListRow?): ToolStepUi {
     val status = result?.toolStatus ?: "running"
     val running = status == "running"
     val output = result?.content.orEmpty()
-    val diff = if (status == "ok") diffForRow(call, result) else null
+    val summary = result?.toolMetaSummary?.let { LineDiff.parseSummary(it) }
     val webSearch = if (call.name == "web_search" && status != "error") {
         parseWebSearchOutput(output)
     } else {
@@ -218,7 +232,12 @@ private fun buildToolStep(call: ToolCallInfo, result: MessageEntity?): ToolStepU
         running = running,
         label = toolLabel(call, status),
         path = toolPath(call),
-        diff = diff,
+        messageId = result?.id,
+        hasMeta = result?.hasMeta == true,
+        diffSummary = summary,
+        argsJson = call.arguments,
+        startedAt = result?.createdAt,
+        presentPaths = if (call.name == "present_files") partialPresentPaths(call.arguments) else emptyList(),
         webSearch = webSearch,
         webFetch = webFetch,
         argsDescription = describeArgs(call),
@@ -254,13 +273,13 @@ private fun JsonElement?.asString(): String? {
     return if (primitive is kotlinx.serialization.json.JsonNull) null else primitive.content
 }
 
-fun presentedPaths(messages: List<MessageEntity>): List<String> {
+fun presentedPaths(messages: List<MessageListRow>): List<String> {
     return messages
-        .filter { it.roleEnum == Role.TOOL && it.toolName == "present_files" && it.toolStatus == "ok" }
-        .flatMap { message ->
-            val args = parseArgs(message.toolArgsJson.orEmpty())
-            (args?.get("paths") as? kotlinx.serialization.json.JsonArray)?.mapNotNull { it.asString() } ?: emptyList()
+        .filter {
+            it.roleEnum == Role.TOOL && it.toolName == "present_files" &&
+                it.toolStatus != "running" && it.toolStatus != "cancelled"
         }
+        .flatMap { message -> partialPresentPaths(message.toolArgsJson.orEmpty()) }
 }
 
 /* ------------------------------------------------------------- turn UI */
@@ -268,7 +287,7 @@ fun presentedPaths(messages: List<MessageEntity>): List<String> {
 @Composable
 internal fun AiTurnRow(
     row: ChatRow.Turn,
-    workspace: File?,
+    chatId: Long,
     actionsVisible: Boolean,
     isLastTurn: Boolean,
     thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState,
@@ -281,6 +300,8 @@ internal fun AiTurnRow(
     onDownloadAlpine: () -> Unit,
     onOpenThirdPartyProviders: () -> Unit,
     onOpenLocalModels: () -> Unit,
+    loadToolMeta: suspend (Long) -> String?,
+    ensureMetaSummary: suspend (Long) -> String?,
 ) {
     Column(Modifier.fillMaxWidth()) {
         row.entries.forEach { entry ->
@@ -302,7 +323,14 @@ internal fun AiTurnRow(
                 Spacer(Modifier.height(8.dp))
             }
             entry.steps.forEach { step ->
-                ToolStepRow(step = step, onDownloadAlpine = onDownloadAlpine)
+                ToolStepRow(
+                    step = step,
+                    chatId = chatId,
+                    onDownloadAlpine = onDownloadAlpine,
+                    onOpenFile = onOpenFile,
+                    loadToolMeta = loadToolMeta,
+                    ensureMetaSummary = ensureMetaSummary,
+                )
                 Spacer(Modifier.height(8.dp))
             }
         }
@@ -336,6 +364,13 @@ internal fun AiTurnRow(
         }
 
         val answer = row.joinedAnswer
+        val skeletonPaths = row.entries
+            .flatMap { entry ->
+                entry.steps
+                    .filter { it.name == "present_files" && it.running }
+                    .flatMap { it.presentPaths }
+            }
+            .distinct()
         if (actionsVisible) {
             MessageActions(
                 onCopy = { onCopy(answer) },
@@ -347,11 +382,19 @@ internal fun AiTurnRow(
             )
         }
 
-        if (row.paths.isNotEmpty() && workspace != null) {
-            Spacer(Modifier.height(12.dp))
-            row.paths.forEach { path ->
-                FileCard(workspace = workspace, path = path, onOpen = { onOpenFile(path) })
-                Spacer(Modifier.height(8.dp))
+        if (row.paths.isNotEmpty() || skeletonPaths.isNotEmpty()) {
+            if (chatId > 0L) {
+                Spacer(Modifier.height(12.dp))
+                row.paths.forEach { path ->
+                    FileCard(chatId = chatId, path = path, onOpen = { onOpenFile(path) })
+                    Spacer(Modifier.height(8.dp))
+                }
+                skeletonPaths
+                    .filter { it !in row.paths }
+                    .forEach { path ->
+                        FileSkeletonCard(path)
+                        Spacer(Modifier.height(8.dp))
+                    }
             }
         }
     }
@@ -496,15 +539,70 @@ private fun compactionMarkdownStyle(): MarkdownStyle {
 }
 
 @Composable
-private fun ToolStepRow(step: ToolStepUi, onDownloadAlpine: () -> Unit) {
+private fun ToolStepRow(
+    step: ToolStepUi,
+    chatId: Long,
+    onDownloadAlpine: () -> Unit,
+    onOpenFile: (String) -> Unit,
+    loadToolMeta: suspend (Long) -> String?,
+    ensureMetaSummary: suspend (Long) -> String?,
+) {
     val colors = KnoxTheme.colors
     val status = step.status
     val running = step.running
     var expanded by remember(step.callId) { mutableStateOf(running) }
+    var summary by remember(step.callId) { mutableStateOf(step.diffSummary) }
+    var expandedDiff by remember(step.callId) { mutableStateOf<FileDiff?>(null) }
+    var diffLoading by remember(step.callId) { mutableStateOf(false) }
 
     LaunchedEffect(status, running) { expanded = running }
 
-    Column(Modifier.fillMaxWidth().animateContentSize()) {
+    // Old rows carry the heavy JSON but no header summary; compute it once off
+    // the main thread and write it back so this never runs again.
+    LaunchedEffect(step.callId, step.diffSummary, step.hasMeta, step.messageId) {
+        if (step.diffSummary != null) {
+            summary = step.diffSummary
+        } else if (step.hasMeta && step.messageId != null) {
+            val computed = runCatching { ensureMetaSummary(step.messageId) }.getOrNull()
+            computed?.let { summary = LineDiff.parseSummary(it) }
+        }
+    }
+
+    LaunchedEffect(expanded, step.hasMeta, step.messageId) {
+        if (expanded && step.hasMeta && step.messageId != null &&
+            expandedDiff == null && !diffLoading
+        ) {
+            diffLoading = true
+            try {
+                val json = withContext(Dispatchers.IO) {
+                    runCatching { loadToolMeta(step.messageId) }.getOrNull()
+                }
+                expandedDiff = withContext(Dispatchers.Default) { LineDiff.decode(json) }
+            } finally {
+                diffLoading = false
+            }
+        }
+    }
+
+    val startedAt = step.startedAt
+    val elapsedSeconds by produceState(
+        initialValue = -1L,
+        running,
+        startedAt,
+    ) {
+        if (!running || startedAt == null) {
+            value = -1L
+            return@produceState
+        }
+        val startedElapsed = SystemClock.elapsedRealtime() -
+            (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+        while (true) {
+            value = ((SystemClock.elapsedRealtime() - startedElapsed) / 1_000L)
+            delay(250L)
+        }
+    }
+
+    Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -523,10 +621,19 @@ private fun ToolStepRow(step: ToolStepUi, onDownloadAlpine: () -> Unit) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            val diff = step.diff
-            if (diff != null && !running) {
+            if (running && elapsedSeconds >= 2L) {
                 Spacer(Modifier.width(6.dp))
-                DiffStats(diff)
+                KText(
+                    "${elapsedSeconds}s",
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f)),
+                )
+            }
+            if (!running) {
+                summary?.let { stats ->
+                    Spacer(Modifier.width(6.dp))
+                    DiffStats(stats)
+                }
             }
             Spacer(Modifier.width(6.dp))
             when {
@@ -545,14 +652,31 @@ private fun ToolStepRow(step: ToolStepUi, onDownloadAlpine: () -> Unit) {
             )
         }
 
-        if (expanded) {
+        ExpandableToolBody(expanded = expanded) {
             when {
                 step.webFetch != null -> WebFetchBody(step.webFetch)
                 step.webSearch != null -> WebSearchBody(step.webSearch)
                 step.name == "bash" && status != "error" && status != "cancelled" ->
                     BashConsole(command = step.command, output = step.output, running = running)
-                (step.name == "write" || step.name == "edit") && step.diff != null ->
-                    DiffBody(path = step.path, diff = step.diff)
+                (step.name == "write" || step.name == "edit") && (step.hasMeta || expandedDiff != null) -> {
+                    val diff = expandedDiff
+                    when {
+                        diff != null -> DiffBody(
+                            chatId = chatId,
+                            path = step.path,
+                            diff = diff,
+                            messageId = step.messageId,
+                            onOpenFile = onOpenFile,
+                        )
+                        diffLoading -> Box(
+                            Modifier.fillMaxWidth().height(48.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            KnoxSpinner(size = 18.dp, color = colors.textSecondary)
+                        }
+                        else -> RawToolBody(argsDescription = step.argsDescription, output = step.output)
+                    }
+                }
                 else -> RawToolBody(argsDescription = step.argsDescription, output = step.output)
             }
             if (step.alpineMissing) {
@@ -560,6 +684,47 @@ private fun ToolStepRow(step: ToolStepUi, onDownloadAlpine: () -> Unit) {
                 KnoxButton("Download Alpine", onDownloadAlpine, filled = false)
             }
         }
+    }
+}
+
+/**
+ * Height animation that measures the heavy body exactly once at its final
+ * size, then only clamps the visible height during the transition. The body is
+ * composed only while expanding/open/collapsing, never for a collapsed row.
+ */
+@Composable
+private fun ExpandableToolBody(
+    expanded: Boolean,
+    content: @Composable () -> Unit,
+) {
+    var retained by remember { mutableStateOf(expanded) }
+    LaunchedEffect(expanded) {
+        if (expanded) retained = true
+    }
+    val fraction by animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        animationSpec = tween(durationMillis = if (expanded) 180 else 150),
+        finishedListener = { if (!expanded) retained = false },
+        label = "toolBodyHeight",
+    )
+    if (!retained) return
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clipToBounds()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(
+                    constraints.copy(maxHeight = Constraints.Infinity),
+                )
+                val visibleHeight = (placeable.height * fraction)
+                    .roundToInt()
+                    .coerceIn(0, placeable.height)
+                layout(placeable.width, visibleHeight) {
+                    placeable.placeRelative(0, 0)
+                }
+            },
+    ) {
+        content()
     }
 }
 
@@ -590,9 +755,22 @@ private fun RawToolBody(argsDescription: String, output: String) {
 }
 
 @Composable
-private fun DiffBody(path: String, diff: FileDiff) {
+private fun DiffBody(
+    chatId: Long,
+    path: String,
+    diff: FileDiff,
+    messageId: Long?,
+    onOpenFile: (String) -> Unit,
+) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
+    var fileExists by remember(chatId, path) { mutableStateOf(false) }
+    LaunchedEffect(chatId, path) {
+        fileExists = chatId > 0L && withContext(Dispatchers.IO) {
+            val file = WorkspaceFiles.resolve(chatId, path)
+            file != null && file.isFile
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             KText(
@@ -603,6 +781,25 @@ private fun DiffBody(path: String, diff: FileDiff) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (fileExists) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(colors.accent)
+                        .clickable { onOpenFile(path) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    KText(
+                        "Open",
+                        color = colors.onAccent,
+                        style = KnoxTheme.typography.small.copy(
+                            fontSize = scaledSp(12f),
+                            fontWeight = FontWeight.Bold,
+                        ),
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+            }
             Box(
                 Modifier
                     .size(32.dp)
@@ -626,28 +823,16 @@ private fun DiffBody(path: String, diff: FileDiff) {
         }
         if (diff.hunks.any { it.lines.isNotEmpty() }) {
             Spacer(Modifier.height(8.dp))
-            DiffView(diff)
+            DiffView(
+                diff = diff,
+                cacheKey = messageId ?: diff.hashCode().toLong(),
+            )
         }
     }
 }
 
 private fun toolPath(call: ToolCallInfo): String =
     parseArgs(call.arguments)?.get("path").asString()?.takeIf { it.isNotBlank() } ?: call.name
-
-/** Stored diff first; old rows fall back to the tool arguments. */
-private fun diffForRow(call: ToolCallInfo, result: MessageEntity?): FileDiff? {
-    LineDiff.decode(result?.toolMetaJson)?.let { return it }
-    val args = parseArgs(call.arguments) ?: return null
-    return when (call.name) {
-        "write" -> args.get("content").asString()?.let { LineDiff.fromWriteArgs(it) }
-        "edit" -> {
-            val oldText = (args.get("oldText") ?: args.get("old_text")).asString()
-            val newText = (args.get("newText") ?: args.get("new_text")).asString()
-            if (oldText == null || newText == null) null else LineDiff.fromEditArgs(oldText, newText)
-        }
-        else -> null
-    }
-}
 
 /**
  * Bash output block. While the command runs it follows the end of the output;
@@ -999,7 +1184,14 @@ private fun toolLabel(call: ToolCallInfo, status: String): String {
     val args = parseArgs(call.arguments)
     val path = args?.get("path").asString()
     return when (call.name) {
-        "bash" -> "Ran: " + (args?.get("command").asString() ?: call.arguments).replace('\n', ' ').take(60)
+        "bash" -> {
+            val command = (args?.get("command").asString() ?: call.arguments).replace('\n', ' ').take(60)
+            when (status) {
+                "running" -> "Running: $command"
+                "cancelled" -> "Cancelled: $command"
+                else -> "Ran: $command"
+            }
+        }
         "web_search" -> {
             val query = (args?.get("query") ?: args?.get("q") ?: args?.get("search_query"))
                 .asString()
@@ -1022,10 +1214,26 @@ private fun toolLabel(call: ToolCallInfo, status: String): String {
                 else -> "Fetched: " + middleEllipsis(fetchTitle(url), 64)
             }
         }
-        "write" -> "Wrote ${path ?: "file"}"
-        "read" -> "Read ${path ?: "file"}"
-        "edit" -> "Edited ${path ?: "file"}"
-        "present_files" -> "Presented files"
+        "write" -> when (status) {
+            "running" -> "Writing ${path ?: "file"}"
+            "cancelled" -> "Cancelled: ${path ?: "file"}"
+            else -> "Wrote ${path ?: "file"}"
+        }
+        "read" -> when (status) {
+            "running" -> "Reading ${path ?: "file"}"
+            "cancelled" -> "Cancelled: ${path ?: "file"}"
+            else -> "Read ${path ?: "file"}"
+        }
+        "edit" -> when (status) {
+            "running" -> "Editing ${path ?: "file"}"
+            "cancelled" -> "Cancelled: ${path ?: "file"}"
+            else -> "Edited ${path ?: "file"}"
+        }
+        "present_files" -> when (status) {
+            "running" -> "Presenting files"
+            "cancelled" -> "Cancelled"
+            else -> "Presented files"
+        }
         else -> call.name
     }
 }
@@ -1064,24 +1272,28 @@ private fun fetchTitle(url: String): String {
 
 /* --------------------------------------------------------- file cards */
 
-private data class FileCardInfo(val name: String, val length: Long)
+private data class FileCardInfo(val name: String, val length: Long, val kind: FileKind)
 
 @Composable
-private fun FileCard(workspace: File, path: String, onOpen: () -> Unit) {
+private fun FileCard(chatId: Long, path: String, onOpen: () -> Unit) {
     val colors = KnoxTheme.colors
-    var info by remember(path) { mutableStateOf<FileCardInfo?>(null) }
-    var checked by remember(path) { mutableStateOf(false) }
+    var info by remember(chatId, path) { mutableStateOf<FileCardInfo?>(null) }
+    var checked by remember(chatId, path) { mutableStateOf(false) }
 
-    LaunchedEffect(path) {
-        info = withContext(Dispatchers.IO) {
-            val file = resolveInWorkspace(workspace, path)
-            if (file != null && file.isFile) FileCardInfo(file.name, file.length()) else null
+    LaunchedEffect(chatId, path) {
+        // A negative answer is never cached for long: re-check every two
+        // seconds while this card is visible and the file has not appeared.
+        while (true) {
+            val loaded = withContext(Dispatchers.IO) { loadFileCardInfo(chatId, path) }
+            info = loaded
+            checked = true
+            if (loaded != null) return@LaunchedEffect
+            delay(2_000L)
         }
-        checked = true
     }
 
     val name = info?.name ?: path.substringAfterLast('/')
-    val kind = FileTypes.kind(name)
+    val kind = info?.kind ?: FileTypes.kind(name)
 
     Row(
         Modifier
@@ -1090,7 +1302,7 @@ private fun FileCard(workspace: File, path: String, onOpen: () -> Unit) {
             .clip(RoundedCornerShape(16.dp))
             .background(colors.surface)
             .border(1.dp, colors.border, RoundedCornerShape(16.dp))
-            .clickable(enabled = info != null) { onOpen() }
+            .clickable { onOpen() }
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1120,6 +1332,63 @@ private fun FileCard(workspace: File, path: String, onOpen: () -> Unit) {
     }
 }
 
+private suspend fun loadFileCardInfo(chatId: Long, path: String): FileCardInfo? {
+    val file = WorkspaceFiles.resolve(chatId, path)
+    if (file == null || !file.isFile) return null
+    val name = file.name
+    val sniff = FileTypes.sniff(file)
+    val byName = FileTypes.kind(name)
+    val kind = when {
+        sniff.kind == SniffKind.IMAGE -> FileKind.IMAGE
+        byName == FileKind.GENERIC && sniff.kind == SniffKind.TEXT -> FileKind.TEXT
+        else -> byName
+    }
+    return FileCardInfo(name, file.length(), kind)
+}
+
+/** Same footprint and look as a file card, while present_files is still running. */
+@Composable
+internal fun FileSkeletonCard(path: String) {
+    val colors = KnoxTheme.colors
+    val name = path.substringAfterLast('/').ifBlank { path }
+    val ext = FileTypes.extension(name).uppercase(Locale.US)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.border, RoundedCornerShape(16.dp))
+            .padding(12.dp)
+            .semantics {
+                liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
+                contentDescription = "Preparing file $name"
+            },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(colors.settingsCard),
+            contentAlignment = Alignment.Center,
+        ) {
+            KnoxIcon(fileKindIcon(FileTypes.kind(name)), null, Modifier.size(22.dp), colors.textSecondary)
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            ShimmerText(
+                text = middleEllipsis(name, 26),
+                style = KnoxTheme.typography.body,
+                color = colors.textSecondary,
+            )
+            Spacer(Modifier.height(2.dp))
+            ShimmerText(
+                text = if (ext.isBlank()) "File" else "$ext · …",
+                style = KnoxTheme.typography.small,
+                color = colors.textSecondary,
+            )
+        }
+        KnoxIcon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp).rotate(-90f), colors.textSecondary)
+    }
+}
+
 private fun fileKindIcon(kind: FileKind): ImageVector = when (kind) {
     FileKind.CODE, FileKind.TEXT -> Icons.Outlined.Description
     FileKind.IMAGE -> Icons.Outlined.Image
@@ -1138,15 +1407,4 @@ private fun middleEllipsis(name: String, max: Int = 34): String {
     val head = (max - 1) / 2
     val tail = max - 1 - head
     return name.take(head) + "…" + name.takeLast(tail)
-}
-
-fun resolveInWorkspace(workspace: File, path: String): File? {
-    val relative = path.removePrefix("/workspace/").trimStart('/')
-    return try {
-        val root = workspace.canonicalFile
-        val target = File(workspace, relative).canonicalFile
-        if (target.path == root.path || target.path.startsWith(root.path + File.separator)) target else null
-    } catch (t: Throwable) {
-        null
-    }
 }

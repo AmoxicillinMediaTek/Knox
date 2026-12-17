@@ -40,10 +40,24 @@ data class FileDiff(
     val truncated: Int = 0,
 )
 
+/** Header-only summary of a diff, stored next to the JSON for collapsed rows. */
+data class DiffSummary(
+    val kind: DiffKind,
+    val added: Int,
+    val removed: Int,
+    val note: String? = null,
+)
+
 object LineDiff {
 
     const val MAX_LINES = 5_000
-    const val MAX_EDITS = 2_000
+
+    /**
+     * Myers' trace is kept only up to this edit distance. Above it the caller
+     * falls back to the prefix/suffix comparison, so memory stays bounded on
+     * large or very different files.
+     */
+    const val MAX_EDITS = 500
     const val MAX_LINE_CHARS = 500
     const val MAX_DIFF_LINES = 400
     const val MAX_OLD_BYTES = 200 * 1024
@@ -74,6 +88,34 @@ object LineDiff {
 
     fun skipped(): FileDiff =
         FileDiff(DiffKind.SKIPPED, 0, 0, emptyList(), "Diff not shown: large or binary file")
+
+    /** Compact header summary written together with the diff JSON. */
+    fun summarize(diff: FileDiff): String {
+        val root = JSONObject()
+        root.put("k", diff.kind.name.lowercase())
+        root.put("a", diff.added)
+        root.put("r", diff.removed)
+        diff.note?.takeIf { it.isNotBlank() }?.let { root.put("n", it) }
+        return root.toString()
+    }
+
+    fun parseSummary(json: String?): DiffSummary? {
+        if (json.isNullOrBlank()) return null
+        val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
+        val kind = when (root.optString("k")) {
+            "new" -> DiffKind.NEW
+            "modified" -> DiffKind.MODIFIED
+            "unchanged" -> DiffKind.UNCHANGED
+            "skipped" -> DiffKind.SKIPPED
+            else -> return null
+        }
+        return DiffSummary(
+            kind = kind,
+            added = root.optInt("a"),
+            removed = root.optInt("r"),
+            note = root.optString("n").takeIf { it.isNotBlank() },
+        )
+    }
 
     /**
      * Fallback for rows stored before toolMetaJson existed: edit arguments have

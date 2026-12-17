@@ -29,6 +29,7 @@ import com.knox.app.vm.ChatViewModel
 import com.knox.app.vm.LocalModelsViewModel
 import com.knox.app.vm.ProvidersViewModel
 import com.knox.app.vm.SettingsViewModel
+import com.knox.app.workspace.WorkspaceFiles
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +103,7 @@ class AppContainer(context: Context) {
         )
 
     init {
+        WorkspaceFiles.init(workspaceManager, database.chatDao())
         // A compaction cannot survive the process; show it as failed on start.
         appScope.launch { database.messageDao().failRunningCompactions() }
         appScope.launch {

@@ -16,6 +16,7 @@ coroutines = "1.11.0"
 materialIcons = "1.7.8"
 commonsCompress = "1.28.0"
 jsoup = "1.24.1"
+soraEditor = "0.23.6"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -38,6 +39,9 @@ kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 commons-compress = { group = "org.apache.commons", name = "commons-compress", version.ref = "commonsCompress" }
 jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
+sora-editor-bom = { group = "io.github.Rosemoe.sora-editor", name = "bom", version.ref = "soraEditor" }
+sora-editor = { group = "io.github.Rosemoe.sora-editor", name = "editor" }
+sora-editor-language-textmate = { group = "io.github.Rosemoe.sora-editor", name = "language-textmate" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

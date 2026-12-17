@@ -180,6 +180,24 @@ libraries so commands can run inside Alpine without root:
   - `proot-android-armv7a.tar.gz`: `3b91c7200adf60c5a61707cf1c7540f3fd16cc97357bb17fea3f4b38819142cb`
   - `proot-android-x86_64.tar.gz`: `f7ecbd4ee1041eefc2d843aa9c080a583fd6c3bb010b3bb7b7522ba05e06bf95`
 
+### sora-editor and TextMate assets
+
+The full-screen file viewer uses **sora-editor** `0.23.6`
+(`io.github.Rosemoe.sora-editor`, modules `editor` and `language-textmate`),
+licensed under **LGPL-2.1**. Its license text is bundled at
+`app/src/main/assets/textmate/LICENSE-sora-editor.txt`. The TextMate grammars
+and the dark/light themes in that folder come from the sora-editor demo assets
+and remain under their respective upstream licenses:
+
+- Grammars (derived from the VS Code grammars, MIT): `kotlin`, `java`,
+  `python`, `javascript`, `html`, `xml`, `markdown`, `lua`.
+- Themes: `darcula`, `quietlight`, `abyss`, `solarized_dark` (as shipped in the
+  sora-editor demo assets).
+
+Grammars and themes that were not present in those demo assets are not bundled;
+unknown files open as plain text. The viewer uses no Material Components or
+Material 3 widgets.
+
 ### llama.cpp
 
 On-device models run on **llama.cpp** (`ggml-org/llama.cpp`, MIT). The

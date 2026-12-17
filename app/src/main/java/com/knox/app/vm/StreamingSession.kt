@@ -51,14 +51,22 @@ class StreamingSession(
     private var lastContent = ""
     private var lastReasoning: String? = null
     private var lastThinkingMs: Long? = null
+    private var lastEventAt = System.currentTimeMillis()
 
     val answerStartedFlag: Boolean get() = synchronized(lock) { answerStarted }
     val thinkingMsValue: Long? get() = synchronized(lock) { thinkingMs }
+    val lastEventAtValue: Long get() = synchronized(lock) { lastEventAt }
+
+    /** Marks any SSE event so the UI can tell a slow pause from a stall. */
+    fun touch() {
+        synchronized(lock) { lastEventAt = System.currentTimeMillis() }
+    }
 
     /** Returns true when [hasOutput] flipped from false to true. */
     fun addReasoningDelta(text: String): Boolean = synchronized(lock) {
         if (closed || text.isEmpty()) return false
         parser.addReasoningDelta(text)
+        lastEventAt = System.currentTimeMillis()
         version++
         val flipped = !hasOutput
         hasOutput = true
@@ -69,6 +77,7 @@ class StreamingSession(
     fun addContentDelta(text: String): Boolean = synchronized(lock) {
         if (closed || text.isEmpty()) return false
         parser.addContentDelta(text)
+        lastEventAt = System.currentTimeMillis()
         version++
         if (!answerStarted && parser.hasAnswerText) {
             answerStarted = true

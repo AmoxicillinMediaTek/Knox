@@ -2,7 +2,7 @@ package com.knox.app.ui.chat
 
 import androidx.compose.runtime.Immutable
 import com.knox.app.data.export.StoredAttachment
-import com.knox.app.tools.FileDiff
+import com.knox.app.tools.DiffSummary
 
 @Immutable
 data class ToolWebSearchItemUi(
@@ -41,7 +41,15 @@ data class ToolStepUi(
     val running: Boolean,
     val label: String,
     val path: String,
-    val diff: FileDiff?,
+    /** Stored result row id, used to load the diff payload lazily when expanded. */
+    val messageId: Long?,
+    val hasMeta: Boolean,
+    val diffSummary: DiffSummary?,
+    val argsJson: String,
+    /** Stored result row creation time (epoch ms); running elapsed starts here. */
+    val startedAt: Long?,
+    /** Paths named by a present_files call, for skeleton cards while it runs. */
+    val presentPaths: List<String>,
     val webSearch: ToolWebSearchUi?,
     val webFetch: ToolWebFetchUi?,
     val argsDescription: String,

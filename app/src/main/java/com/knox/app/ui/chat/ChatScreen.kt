@@ -100,8 +100,10 @@ import com.knox.app.util.shareText
 import com.knox.app.util.toast
 import com.knox.app.vm.ChatViewModel
 import com.knox.app.vm.CompactionStream
+import com.knox.app.vm.LiveToolUi
 import com.knox.app.vm.StreamingSnapshot
 import com.knox.app.vm.StreamingState
+import com.knox.app.vm.TurnActivity
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -123,6 +125,7 @@ fun ChatScreen(
     onOpenProviders: () -> Unit,
     onOpenThirdPartyProviders: () -> Unit,
     onOpenLocalModels: () -> Unit,
+    onOpenFile: (chatId: Long, path: String) -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
@@ -138,12 +141,30 @@ fun ChatScreen(
     val allLocalModels by viewModel.localModels.collectAsStateWithLifecycle()
     val localModels = if (settings.localModelsEnabled) allLocalModels else emptyList()
     val streaming by viewModel.streaming.collectAsStateWithLifecycle()
+    val turnActivity by viewModel.turnActivity.collectAsStateWithLifecycle()
+    val liveTools by viewModel.liveTools.collectAsStateWithLifecycle()
+    val stalled by viewModel.stalled.collectAsStateWithLifecycle()
     val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
-    val workspace by viewModel.workspace.collectAsStateWithLifecycle()
     val compactionStream by viewModel.compactionStream.collectAsStateWithLifecycle()
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
     val memoryWarning by viewModel.memoryWarning.collectAsStateWithLifecycle()
     val hasSomethingToCompact by viewModel.hasSomethingToCompact.collectAsStateWithLifecycle()
+
+    val loadToolMeta: suspend (Long) -> String? = remember(container.chatRepository) {
+        { id -> container.chatRepository.getToolMeta(id) }
+    }
+    val ensureMetaSummary: suspend (Long) -> String? = remember(container.chatRepository) {
+        { id -> container.chatRepository.ensureToolMetaSummary(id) }
+    }
+    val openFileFromChat: (String) -> Unit = remember(activeChatId, onOpenFile) {
+        { path ->
+            val id = activeChatId
+            if (id != null && id > 0L) onOpenFile(id, path)
+        }
+    }
+    val installAlpine: () -> Unit = remember(container.alpineManager) {
+        { container.alpineManager.install() }
+    }
 
     var input by rememberSaveable { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
@@ -155,7 +176,6 @@ fun ChatScreen(
     var menuChat by remember { mutableStateOf<ChatEntity?>(null) }
     var renameChat by remember { mutableStateOf<ChatEntity?>(null) }
     var deleteChatTarget by remember { mutableStateOf<ChatEntity?>(null) }
-    var filePreviewPath by remember { mutableStateOf<String?>(null) }
     var regenerateTarget by remember { mutableStateOf<Long?>(null) }
 
     val listState = rememberLazyListState()
@@ -347,7 +367,6 @@ fun ChatScreen(
             menuChat = null
             renameChat = null
             deleteChatTarget = null
-            filePreviewPath = null
             regenerateTarget = null
         }
     }
@@ -380,7 +399,10 @@ fun ChatScreen(
                         rows = rows,
                         streaming = streaming,
                         streamingSnapshot = viewModel.streamingSnapshot,
-                        workspace = workspace,
+                        chatId = activeChatId ?: 0L,
+                        turnActivity = turnActivity,
+                        liveTools = liveTools,
+                        stalled = stalled,
                         compactionStream = compactionStream,
                         showEmpty = rows.isEmpty() && !streaming.active,
                         noProviders = (providers.isEmpty() || !settings.thirdPartyEnabled) &&
@@ -403,10 +425,12 @@ fun ChatScreen(
                             if (isLast) viewModel.regenerate(firstId) else regenerateTarget = firstId
                         },
                         onRetryCompaction = { id, content -> viewModel.retryCompaction(id, content) },
-                        onOpenFile = { filePreviewPath = it },
-                        onDownloadAlpine = { container.alpineManager.install() },
+                        onOpenFile = openFileFromChat,
+                        onDownloadAlpine = installAlpine,
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
+                        loadToolMeta = loadToolMeta,
+                        ensureMetaSummary = ensureMetaSummary,
                     )
                     ScrollToBottomButton(
                         visible = showScrollToBottom,
@@ -587,13 +611,6 @@ fun ChatScreen(
             )
         }
 
-        val preview = filePreviewPath?.let { path -> workspace?.let { it to path } }
-        KnoxOverlayHost(preview) { payload ->
-            val ws = payload.first
-            val path = payload.second
-            FilePreviewSheet(workspace = ws, path = path, onDismiss = { filePreviewPath = null })
-        }
-
         KnoxOverlayHost(menuChat) { chat ->
             KnoxDialog(onDismiss = { menuChat = null }) {
                 KText(chat.title, style = KnoxTheme.typography.row, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -660,7 +677,10 @@ private fun MessageList(
     rows: List<ChatRow>,
     streaming: StreamingState,
     streamingSnapshot: StateFlow<StreamingSnapshot>,
-    workspace: java.io.File?,
+    chatId: Long,
+    turnActivity: TurnActivity,
+    liveTools: List<LiveToolUi>,
+    stalled: Boolean,
     compactionStream: CompactionStream?,
     showEmpty: Boolean,
     noProviders: Boolean,
@@ -679,10 +699,32 @@ private fun MessageList(
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
     onOpenLocalModels: () -> Unit,
+    loadToolMeta: suspend (Long) -> String?,
+    ensureMetaSummary: suspend (Long) -> String?,
 ) {
     val lastTurnKey = remember(rows) {
         rows.lastOrNull { it is ChatRow.Turn }?.key
     }
+    val storedSteps = remember(rows) {
+        rows.asSequence()
+            .filterIsInstance<ChatRow.Turn>()
+            .flatMap { it.entries.asSequence() }
+            .flatMap { it.steps.asSequence() }
+            .toList()
+    }
+    val storedCallIds = remember(storedSteps) { storedSteps.map { it.callId }.toSet() }
+    val storedRunning = storedSteps.any { it.running }
+    val visibleLiveTools = remember(liveTools, storedCallIds, storedRunning) {
+        val visible = liveTools.filter { it.callId !in storedCallIds }
+        // Only one live indicator at a time: cancelled rows stay visible as
+        // quiet history, and while a stored row is already spinning the live
+        // preparing rows wait for their turn.
+        val active = if (storedRunning) null else visible.lastOrNull { !it.cancelled }
+        visible.filter { it.cancelled || it === active }
+    }
+    val showActivity = turnActivity is TurnActivity.Connecting ||
+        visibleLiveTools.isNotEmpty() ||
+        stalled
 
     LazyColumn(
         state = controller.listState,
@@ -718,7 +760,7 @@ private fun MessageList(
                     val isLast = row.key == lastTurnKey
                     AiTurnRow(
                         row = row,
-                        workspace = workspace,
+                        chatId = chatId,
                         actionsVisible = !streaming.active,
                         isLastTurn = isLast,
                         thinkingStateFor = thinkingStateFor,
@@ -733,6 +775,8 @@ private fun MessageList(
                         onDownloadAlpine = onDownloadAlpine,
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
+                        loadToolMeta = loadToolMeta,
+                        ensureMetaSummary = ensureMetaSummary,
                     )
                 }
 
@@ -753,6 +797,15 @@ private fun MessageList(
                     streamingSnapshot = streamingSnapshot,
                     thinkingStateFor = thinkingStateFor,
                     onCopyCode = onCopy,
+                )
+            }
+        }
+        if (showActivity) {
+            item(key = "turn-activity", contentType = 6) {
+                TurnActivitySection(
+                    activity = turnActivity,
+                    liveTools = visibleLiveTools,
+                    stalled = stalled,
                 )
             }
         }

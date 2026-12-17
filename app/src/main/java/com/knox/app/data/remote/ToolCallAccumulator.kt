@@ -44,6 +44,10 @@ class ToolCallAccumulator {
         private val args = StringBuilder()
 
         val rawArguments: String get() = args.toString()
+        val argLength: Int get() = args.length
+
+        internal fun preview(limit: Int): String =
+            if (args.length <= limit) args.toString() else args.substring(0, limit)
 
         internal fun appendArguments(fragment: String) {
             args.append(fragment)
@@ -111,6 +115,29 @@ class ToolCallAccumulator {
         }
         lastTouched = target
     }
+
+    /** Lightweight snapshot of in-progress calls for live UI indicators. */
+    fun previewCalls(): List<PreviewCall> = calls.map { call ->
+        val limit = when (call.name) {
+            "write", "edit" -> 8_000
+            "present_files" -> 8_000
+            else -> 512
+        }
+        PreviewCall(
+            stableId = call.stableId,
+            name = call.name,
+            rawArguments = call.preview(limit),
+            argChars = call.argLength,
+        )
+    }
+
+    data class PreviewCall(
+        val stableId: String,
+        val name: String,
+        val rawArguments: String,
+        /** Full argument length, even when [rawArguments] is a short preview. */
+        val argChars: Int,
+    )
 
     fun finalize(): List<FinalizedCall> {
         droppedWithoutName.clear()
