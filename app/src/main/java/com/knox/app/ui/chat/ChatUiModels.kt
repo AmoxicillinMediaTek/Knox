@@ -5,14 +5,14 @@ import com.knox.app.data.export.StoredAttachment
 import com.knox.app.tools.FileDiff
 
 @Immutable
-internal data class ToolWebSearchItemUi(
+data class ToolWebSearchItemUi(
     val title: String,
     val url: String,
     val snippet: String,
 )
 
 @Immutable
-internal data class ToolWebSearchUi(
+data class ToolWebSearchUi(
     val abstractText: String,
     val sourceUrl: String,
     val note: String,
@@ -20,7 +20,7 @@ internal data class ToolWebSearchUi(
 )
 
 @Immutable
-internal data class ToolWebFetchUi(
+data class ToolWebFetchUi(
     val title: String,
     val url: String,
     val statusCode: Int,
@@ -33,7 +33,7 @@ internal data class ToolWebFetchUi(
 )
 
 @Immutable
-internal data class ToolStepUi(
+data class ToolStepUi(
     val callId: String,
     val name: String,
     val command: String,
@@ -50,7 +50,7 @@ internal data class ToolStepUi(
 )
 
 @Immutable
-internal data class AssistantEntryUi(
+data class AssistantEntryUi(
     val id: Long,
     val reasoning: String?,
     val thinkingMs: Long?,

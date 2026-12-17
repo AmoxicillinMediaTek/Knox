@@ -767,12 +767,12 @@ private fun ScrollToBottomButton(
     val iconTint = if (light) colors.textPrimary else Color.White
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val alpha by animateFloatAsState(
+    val fade by animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
         animationSpec = tween(durationMillis = if (visible) 150 else 100),
         label = "scrollToBottomAlpha",
     )
-    val scale by animateFloatAsState(
+    val zoom by animateFloatAsState(
         targetValue = if (visible) 1f else 0.8f,
         animationSpec = tween(durationMillis = if (visible) 150 else 100),
         label = "scrollToBottomScale",
@@ -781,9 +781,9 @@ private fun ScrollToBottomButton(
         modifier
             .size(40.dp)
             .graphicsLayer {
-                alpha = alpha * (if (pressed && visible) 0.8f else 1f)
-                scaleX = scale
-                scaleY = scale
+                alpha = fade * (if (pressed && visible) 0.8f else 1f)
+                scaleX = zoom
+                scaleY = zoom
             }
             .clip(CircleShape)
             .background(fill)

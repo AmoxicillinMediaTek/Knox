@@ -114,7 +114,7 @@ internal class ChatScrollController(
             ?: return Float.MAX_VALUE
         val anchor = info.visibleItemsInfo.lastOrNull { it.key == CHAT_BOTTOM_ANCHOR_KEY }
         val contentEnd = lastReal.offset + lastReal.size + spacingPx +
-            (anchor?.size ?: anchorHeightPx)
+            (anchor?.size?.toFloat() ?: anchorHeightPx)
         val viewportEnd = info.viewportEndOffset - info.afterContentPadding
         return (viewportEnd - contentEnd).coerceAtLeast(0f)
     }

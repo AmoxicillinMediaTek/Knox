@@ -359,7 +359,7 @@ private fun LazyListState.distanceFromBottomPx(spacingPx: Float, anchorPx: Float
     val lastReal = info.visibleItemsInfo.lastOrNull { it.key != THINKING_ANCHOR_KEY }
         ?: return Float.MAX_VALUE
     val anchor = info.visibleItemsInfo.lastOrNull { it.key == THINKING_ANCHOR_KEY }
-    val contentEnd = lastReal.offset + lastReal.size + spacingPx + (anchor?.size ?: anchorPx)
+    val contentEnd = lastReal.offset + lastReal.size + spacingPx + (anchor?.size?.toFloat() ?: anchorPx)
     val viewportEnd = info.viewportEndOffset - info.afterContentPadding
     return (viewportEnd - contentEnd).coerceAtLeast(0f)
 }
