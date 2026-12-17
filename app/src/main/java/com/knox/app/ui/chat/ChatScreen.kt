@@ -48,6 +48,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -158,11 +159,14 @@ fun ChatScreen(
     var regenerateTarget by remember { mutableStateOf<Long?>(null) }
 
     val listState = rememberLazyListState()
+    val thinkingStates = remember { mutableStateMapOf<Long, ThinkingAccordionState>() }
+    val thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState = { id, initialExpanded ->
+        thinkingStates[id] ?: ThinkingAccordionState(initialExpanded).also { thinkingStates[id] = it }
+    }
     val density = LocalDensity.current
-    val scrollController = remember(listState, scope, density) {
+    val scrollController = remember(listState, density) {
         ChatScrollController(
             listState = listState,
-            scope = scope,
             spacingPx = with(density) { 16.dp.toPx() },
             anchorHeightPx = with(density) { 1.dp.toPx() },
             dragThresholdPx = with(density) { 24.dp.toPx() },
@@ -382,6 +386,7 @@ fun ChatScreen(
                         noProviders = (providers.isEmpty() || !settings.thirdPartyEnabled) &&
                             localModels.none { it.status == "ready" },
                         editingMessageId = editingMessage?.id,
+                        thinkingStateFor = thinkingStateFor,
                         onOpenProviders = onOpenProviders,
                         onCopy = copyText,
                         onSelect = { selectText = it },
@@ -660,6 +665,7 @@ private fun MessageList(
     showEmpty: Boolean,
     noProviders: Boolean,
     editingMessageId: Long?,
+    thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState,
     onOpenProviders: () -> Unit,
     onOpenThirdPartyProviders: () -> Unit,
     onCopy: (String) -> Unit,
@@ -715,6 +721,7 @@ private fun MessageList(
                         workspace = workspace,
                         actionsVisible = !streaming.active,
                         isLastTurn = isLast,
+                        thinkingStateFor = thinkingStateFor,
                         onCopy = onCopy,
                         onSelect = onSelect,
                         onShare = onShare,
@@ -744,6 +751,7 @@ private fun MessageList(
                 StreamingMessageRow(
                     state = streaming,
                     streamingSnapshot = streamingSnapshot,
+                    thinkingStateFor = thinkingStateFor,
                     onCopyCode = onCopy,
                 )
             }

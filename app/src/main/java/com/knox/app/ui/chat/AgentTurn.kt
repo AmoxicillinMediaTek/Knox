@@ -45,8 +45,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,7 +90,7 @@ import com.knox.app.util.FileTypes
 import com.knox.app.util.copyToClipboard
 import com.knox.app.util.toast
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonArray
@@ -271,6 +271,7 @@ internal fun AiTurnRow(
     workspace: File?,
     actionsVisible: Boolean,
     isLastTurn: Boolean,
+    thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState,
     onCopy: (String) -> Unit,
     onSelect: (String) -> Unit,
     onShare: (String) -> Unit,
@@ -285,6 +286,7 @@ internal fun AiTurnRow(
         row.entries.forEach { entry ->
             if (!entry.reasoning.isNullOrBlank()) {
                 ThinkingAccordion(
+                    state = thinkingStateFor(entry.id, false),
                     reasoning = entry.reasoning,
                     thinkingMs = entry.thinkingMs,
                     thinking = false,
@@ -656,7 +658,6 @@ private fun BashConsole(command: String, output: String, running: Boolean) {
     val colors = KnoxTheme.colors
     val vertical = rememberScrollState()
     val horizontal = rememberScrollState()
-    val scope = rememberCoroutineScope()
     var follow by remember { mutableStateOf(true) }
     var dragging by remember { mutableStateOf(false) }
     val threshold = with(LocalDensity.current) { 24.dp.toPx() }
@@ -679,14 +680,19 @@ private fun BashConsole(command: String, output: String, running: Boolean) {
             }
         }
     }
+    // The only code that scrolls this block. The jump button only turns follow
+    // on; this effect then scrolls to the new end once.
     LaunchedEffect(vertical, horizontal, follow, running) {
         if (!follow) return@LaunchedEffect
-        snapshotFlow { vertical.maxValue }.collect { max ->
-            if (max > 0) {
+        snapshotFlow { vertical.maxValue }
+            .conflate()
+            .collect { max ->
+                if (max <= 0 || vertical.isScrollInProgress) return@collect
+                withFrameNanos { }
+                if (vertical.isScrollInProgress) return@collect
                 vertical.scrollTo(max)
                 horizontal.scrollTo(0)
             }
-        }
     }
 
     Box(Modifier.fillMaxWidth()) {
@@ -736,11 +742,7 @@ private fun BashConsole(command: String, output: String, running: Boolean) {
                     .background(Color(0xFF262626))
                     .border(1.dp, Color(0xFF333333), RoundedCornerShape(50))
                     .clickable {
-                        scope.launch {
-                            follow = true
-                            vertical.scrollTo(vertical.maxValue)
-                            horizontal.scrollTo(0)
-                        }
+                        follow = true
                     },
                 contentAlignment = Alignment.Center,
             ) {
