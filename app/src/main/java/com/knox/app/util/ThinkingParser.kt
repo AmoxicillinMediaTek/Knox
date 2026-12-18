@@ -61,20 +61,36 @@ class ThinkingParser {
 
     fun reasoningText(): String {
         val raw = if (nativeReasoning.isNotEmpty()) nativeReasoning.toString() else inlineReasoning.toString()
-        return if (raw.contains(" thinking", ignoreCase = true) || raw.contains("</think>", ignoreCase = true)) {
+        // While streaming, return the prefix-stable raw reasoning. Literal
+        // think tags are cleaned once at finish, so a tag split across deltas
+        // can never rewrite already-emitted text.
+        return if (finished &&
+            (raw.contains(" thinking", ignoreCase = true) || raw.contains("</think>", ignoreCase = true))
+        ) {
             THINK_TAG_REGEX.replace(raw, "")
         } else {
             raw
         }
     }
 
-    fun answerText(): String = answer.toString().trimStart('\n', '\r', ' ', '\t')
+    fun answerText(): String = answer.toString()
 
     private fun appendAnswer(text: CharSequence, start: Int, end: Int) {
         if (end <= start) return
-        answer.append(text, start, end)
+        var from = start
+        if (answer.isEmpty()) {
+            // Start-only cleanup, applied once as the answer begins. Never
+            // trim from the end while text is still streaming.
+            while (from < end) {
+                val c = text[from]
+                if (c != '\n' && c != '\r' && c != ' ' && c != '\t') break
+                from++
+            }
+            if (from >= end) return
+        }
+        answer.append(text, from, end)
         if (!answerVisible) {
-            for (i in start until end) {
+            for (i in from until end) {
                 val c = text[i]
                 if (c != '\n' && c != '\r' && c != ' ' && c != '\t') {
                     answerVisible = true

@@ -102,8 +102,12 @@ class StreamingSession(
     /** Computes changed columns for a periodic Room update; null when unchanged or closed. */
     fun pendingPersist(): StreamingPersist? = synchronized(lock) {
         if (closed) return null
-        val content = parser.answerText().trim()
-        val reasoning = parser.reasoningText().trim().ifBlank { null }
+        // Streaming text is prefix-stable: only the start of the whole text
+        // is cleaned, never its end while the stream is still growing.
+        val content = parser.answerText()
+        val reasoning = parser.reasoningText()
+            .trimStart('\n', '\r', ' ', '\t')
+            .ifBlank { null }
         val thinking = thinkingMs
         val contentChanged = content != lastContent
         val reasoningChanged = reasoning != lastReasoning

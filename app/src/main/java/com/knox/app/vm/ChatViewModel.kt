@@ -164,6 +164,28 @@ class ChatViewModel(
     /** Text snapshot of the active streaming message, published at most every 80 ms. */
     private val _streamingSnapshot = MutableStateFlow(StreamingSnapshot())
     val streamingSnapshot: StateFlow<StreamingSnapshot> = _streamingSnapshot.asStateFlow()
+    private val streamingSnapshotLock = Any()
+
+    /**
+     * Overlay guard: for the same message the live snapshot only moves
+     * forward (version and text length); a stale shorter copy is ignored.
+     * Clearing (messageId null) is always applied.
+     */
+    private fun publishStreamingSnapshot(snapshot: StreamingSnapshot) {
+        synchronized(streamingSnapshotLock) {
+            val current = _streamingSnapshot.value
+            val id = snapshot.messageId
+            if (id != null && id == current.messageId) {
+                if (snapshot.version < current.version) return
+                if (snapshot.reasoning.length < current.reasoning.length ||
+                    snapshot.answer.length < current.answer.length
+                ) {
+                    return
+                }
+            }
+            _streamingSnapshot.value = snapshot
+        }
+    }
 
     /** The one live activity indicator of the turn (never persisted). */
     private val _turnActivity = MutableStateFlow<TurnActivity>(TurnActivity.Idle)
@@ -698,8 +720,8 @@ class ChatViewModel(
             }
         } finally {
             RequestLog.finishTurn(finalState)
+            publishStreamingSnapshot(StreamingSnapshot())
             _streaming.value = StreamingState()
-            _streamingSnapshot.value = StreamingSnapshot()
             _stalled.value = false
             _turnActivity.value = TurnActivity.Idle
             // Stop keeps its cancelled in-memory rows until the next turn so a
@@ -841,7 +863,7 @@ class ChatViewModel(
         )
         val session = StreamingSession(messageId, startedAt)
         activeSession = session
-        _streamingSnapshot.value = StreamingSnapshot(messageId = messageId)
+        publishStreamingSnapshot(StreamingSnapshot(messageId = messageId))
         _streaming.value = StreamingState(
             active = true,
             startedAt = startedAt,
@@ -865,7 +887,7 @@ class ChatViewModel(
                 val snapshot = session.snapshotIfNewer(published)
                 if (snapshot != null) {
                     published = snapshot.version
-                    _streamingSnapshot.value = snapshot
+                    publishStreamingSnapshot(snapshot)
                 }
                 delay(80)
             }
@@ -959,8 +981,8 @@ class ChatViewModel(
                 runCatching { finalizeRow(session, final, toolCallsJson = null, usage = usage) }
                 activeSession = null
             }
+            publishStreamingSnapshot(StreamingSnapshot())
             _streaming.value = StreamingState()
-            _streamingSnapshot.value = StreamingSnapshot()
             _stalled.value = false
             _turnActivity.value = TurnActivity.Idle
             throw ce
@@ -1020,9 +1042,11 @@ class ChatViewModel(
         withContext(NonCancellable) {
             finalizeRow(session, final, toolCallsJson, usage)
         }
-        // Keep the turn active while tools run; only this round's text is cleared.
+        // Keep the turn active while tools run; only this round's text is
+        // cleared. Clear the overlay before exposing the stored DB row so a
+        // shorter partial copy can never replace the live snapshot.
+        publishStreamingSnapshot(StreamingSnapshot())
         _streaming.value = StreamingState(active = true)
-        _streamingSnapshot.value = StreamingSnapshot()
         if (toolCalls.isNotEmpty()) {
             val previous = _liveTools.value.associateBy { it.callId }
             _liveTools.value = toolCalls.map { call ->

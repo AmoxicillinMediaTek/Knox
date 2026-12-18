@@ -1,176 +1,237 @@
 package com.knox.app.ui.markdown
 
+import android.util.Log
+import androidx.compose.runtime.Immutable
+
 /**
- * Pure, incremental Markdown block splitter. Blocks are separated at blank
- * lines outside fences and at block-type transitions; a open fence, table,
- * list or paragraph is never split. The last (still growing) block is always
- * returned as the final item; completed blocks keep their exact source text so
- * a block-text cache can reuse their parsed result.
+ * One top-level markdown block with a stable, monotonically increasing id.
+ * Finished blocks never change text or id; only the last (open) block may grow
+ * while text streams in.
+ */
+@Immutable
+data class MarkdownBlock(
+    val id: Int,
+    val source: String,
+    val open: Boolean,
+)
+
+/**
+ * Pure, incremental Markdown block splitter.
  *
- * Passing text whose prefix changed rescans from the start.
+ * Block boundaries only move forward:
+ * - Blank lines never finish a block immediately. The next non-blank line
+ *   decides whether it continues the block (list item, indented continuation,
+ *   table row) or starts a new one.
+ * - Finished blocks are immutable and keep their id.
+ * - An open fence stays one block until its closing fence line arrives.
+ * - The last block is open while streaming; its source grows prefix-stably.
+ *
+ * Input is expected to be prefix-stable. If a new text does not start with the
+ * previous one, a warning is logged once and the splitter rescans from scratch
+ * with fresh ids (never reusing finished ids).
  */
 class IncrementalMarkdownSplitter {
     private var source = ""
-    private var partialTail = ""
-    private val stable = mutableListOf<String>()
-    private val builder = StringBuilder()
-    private var kind = KIND_NONE
+    private var nextId = 0
+    private var loggedNonPrefix = false
 
-    fun update(markdown: String): List<String> {
+    private val finished = mutableListOf<MarkdownBlock>()
+    private var openId = -1
+    private var openKind = KIND_NONE
+    private val openBuilder = StringBuilder()
+    private val pendingBlank = StringBuilder()
+    private val partialLine = StringBuilder()
+    private var fenceLines = 0
+
+    fun update(markdown: String, streaming: Boolean = true): List<MarkdownBlock> {
         if (markdown != source) {
-            if (markdown.startsWith(source)) {
-                val delta = markdown.substring(source.length)
+            val previous = source
+            if (previous.isNotEmpty() && !markdown.startsWith(previous)) {
+                if (!loggedNonPrefix) {
+                    loggedNonPrefix = true
+                    Log.w(
+                        TAG,
+                        "Streaming markdown is not prefix-stable " +
+                            "(old=${previous.length}, new=${markdown.length}); rescanning",
+                    )
+                }
+                resetBlocks()
                 source = markdown
-                processDelta(delta)
+                appendDelta(markdown)
             } else {
-                reset()
+                val delta = markdown.substring(previous.length)
                 source = markdown
-                processDelta(markdown)
+                appendDelta(delta)
             }
         }
-        return currentBlocks()
+        return currentBlocks(streaming)
     }
 
-    private fun reset() {
-        stable.clear()
-        builder.setLength(0)
-        partialTail = ""
-        kind = KIND_NONE
+    private fun resetBlocks() {
+        finished.clear()
+        openId = -1
+        openKind = KIND_NONE
+        openBuilder.setLength(0)
+        pendingBlank.setLength(0)
+        partialLine.setLength(0)
+        fenceLines = 0
     }
 
-    private fun processDelta(delta: String) {
-        if (delta.isEmpty()) return
-        val combined = partialTail + delta
-        var start = 0
-        var newline = combined.indexOf('\n', start)
-        while (newline >= 0) {
-            var line = combined.substring(start, newline)
-            if (line.endsWith("\r")) line = line.dropLast(1)
-            processLine(line)
-            start = newline + 1
-            newline = combined.indexOf('\n', start)
+    private fun appendDelta(delta: String) {
+        for (i in delta.indices) {
+            val ch = delta[i]
+            if (ch == '\n') {
+                val line = partialLine.toString()
+                partialLine.setLength(0)
+                processCompletedLine(line)
+            } else {
+                partialLine.append(ch)
+                if (openId == -1 && ch != ' ' && ch != '\t' && ch != '\r') {
+                    openId = nextId++
+                    openKind = KIND_NONE
+                    openBuilder.setLength(0)
+                    pendingBlank.setLength(0)
+                    fenceLines = 0
+                }
+            }
         }
-        partialTail = combined.substring(start)
     }
 
-    private fun processLine(line: String) {
-        val trimmed = line.trim()
-        if (kind == KIND_FENCE) {
-            appendLine(line)
-            if (trimmed.startsWith("```")) emit()
+    private fun processCompletedLine(rawLine: String) {
+        val trimmed = rawLine.trim()
+        val lineWithNewline = rawLine + "\n"
+        if (openId != -1 && openKind == KIND_FENCE) {
+            openBuilder.append(lineWithNewline)
+            fenceLines++
+            if (fenceLines > 1 && isClosingFence(trimmed)) finishOpen()
             return
         }
         if (trimmed.isEmpty()) {
-            if (kind != KIND_NONE) emit()
+            // Keep blank lines pending until the next non-blank line decides
+            // whether the open block continues.
+            if (openId != -1) pendingBlank.append(lineWithNewline)
             return
         }
-        if (kind == KIND_NONE) {
-            startBlock(line, trimmed)
+        if (openId == -1) {
+            startNewBlock(trimmed, lineWithNewline)
             return
         }
-        when (kind) {
-            KIND_BULLET -> {
-                if (bulletRegex.matches(trimmed)) appendLine(line) else restartWith(line, trimmed)
+        if (openKind == KIND_NONE) {
+            classifyAndAppendFirst(trimmed, lineWithNewline)
+            return
+        }
+        val hadBlank = pendingBlank.isNotEmpty()
+        if (shouldContinue(openKind, rawLine, trimmed, hadBlank)) {
+            if (hadBlank) {
+                openBuilder.append(pendingBlank)
+                pendingBlank.setLength(0)
             }
-
-            KIND_ORDERED -> {
-                if (orderedRegex.matches(trimmed)) appendLine(line) else restartWith(line, trimmed)
-            }
-
-            KIND_QUOTE -> {
-                if (trimmed.startsWith(">")) appendLine(line) else restartWith(line, trimmed)
-            }
-
-            KIND_PIPE_FIRST -> {
-                when {
-                    isTableSeparator(trimmed) -> {
-                        appendLine(line)
-                        kind = KIND_TABLE
-                    }
-
-                    isSpecialStart(trimmed) -> restartWith(line, trimmed)
-                    else -> {
-                        appendLine(line)
-                        kind = KIND_PARAGRAPH
-                    }
-                }
-            }
-
-            KIND_TABLE -> {
-                if (trimmed.contains('|')) appendLine(line) else restartWith(line, trimmed)
-            }
-
-            KIND_PARAGRAPH -> {
-                if (isSpecialStart(trimmed)) restartWith(line, trimmed) else appendLine(line)
-            }
-
-            else -> appendLine(line)
+            openBuilder.append(lineWithNewline)
+            transitionAfterAppend(trimmed)
+        } else {
+            finishOpen()
+            startNewBlock(trimmed, lineWithNewline)
         }
     }
 
-    private fun restartWith(line: String, trimmed: String) {
-        emit()
-        startBlock(line, trimmed)
+    private fun startNewBlock(trimmed: String, lineWithNewline: String) {
+        if (openId == -1) openId = nextId++
+        openKind = KIND_NONE
+        openBuilder.setLength(0)
+        pendingBlank.setLength(0)
+        fenceLines = 0
+        classifyAndAppendFirst(trimmed, lineWithNewline)
     }
 
-    private fun startBlock(line: String, trimmed: String) {
+    private fun classifyAndAppendFirst(trimmed: String, lineWithNewline: String) {
+        openBuilder.append(lineWithNewline)
         when {
             trimmed.startsWith("```") -> {
-                appendLine(line)
-                kind = KIND_FENCE
+                openKind = KIND_FENCE
+                fenceLines = 1
             }
 
             ruleRegex.matches(trimmed) || headingRegex.matches(trimmed) -> {
-                builder.append(line)
-                emit()
+                openKind = KIND_SINGLE
+                finishOpen()
             }
 
-            bulletRegex.matches(trimmed) -> {
-                appendLine(line)
-                kind = KIND_BULLET
-            }
-
-            orderedRegex.matches(trimmed) -> {
-                appendLine(line)
-                kind = KIND_ORDERED
-            }
-
-            trimmed.startsWith(">") -> {
-                appendLine(line)
-                kind = KIND_QUOTE
-            }
-
-            trimmed.contains('|') -> {
-                appendLine(line)
-                kind = KIND_PIPE_FIRST
-            }
-
-            else -> {
-                appendLine(line)
-                kind = KIND_PARAGRAPH
-            }
+            bulletRegex.matches(trimmed) -> openKind = KIND_BULLET
+            orderedRegex.matches(trimmed) -> openKind = KIND_ORDERED
+            trimmed.startsWith(">") -> openKind = KIND_QUOTE
+            trimmed.contains('|') -> openKind = KIND_PIPE_FIRST
+            else -> openKind = KIND_PARAGRAPH
         }
     }
 
-    private fun appendLine(line: String) {
-        builder.append(line).append('\n')
+    private fun shouldContinue(
+        kind: Int,
+        rawLine: String,
+        trimmed: String,
+        hadBlank: Boolean,
+    ): Boolean = when (kind) {
+        KIND_BULLET -> bulletRegex.matches(trimmed) || isIndented(rawLine)
+        KIND_ORDERED -> orderedRegex.matches(trimmed) || isIndented(rawLine)
+        KIND_QUOTE -> trimmed.startsWith(">") || isIndented(rawLine)
+        KIND_TABLE -> trimmed.contains('|')
+        KIND_PIPE_FIRST -> when {
+            isTableSeparator(trimmed) -> true
+            isSpecialStart(trimmed) -> false
+            hadBlank -> trimmed.contains('|') || isIndented(rawLine)
+            else -> true
+        }
+
+        KIND_PARAGRAPH -> when {
+            isIndented(rawLine) -> true
+            isSpecialStart(trimmed) -> false
+            hadBlank -> false
+            else -> true
+        }
+
+        else -> false
     }
 
-    private fun emit() {
-        val text = builder.toString().trimEnd('\n')
-        if (text.isNotEmpty()) stable.add(text)
-        builder.setLength(0)
-        kind = KIND_NONE
+    private fun transitionAfterAppend(trimmed: String) {
+        if (openKind == KIND_PIPE_FIRST) {
+            openKind = if (isTableSeparator(trimmed)) KIND_TABLE else KIND_PARAGRAPH
+        }
     }
 
-    private fun currentBlocks(): List<String> {
-        val open = (builder.toString() + partialTail).trimEnd('\n')
-        if (open.isEmpty()) return stable.toList()
-        val result = ArrayList<String>(stable.size + 1)
-        result.addAll(stable)
-        result.add(open)
+    private fun finishOpen() {
+        if (openId == -1) return
+        val text = openBuilder.toString()
+        if (text.isNotEmpty()) {
+            finished.add(MarkdownBlock(openId, text, open = false))
+        }
+        openId = -1
+        openKind = KIND_NONE
+        openBuilder.setLength(0)
+        pendingBlank.setLength(0)
+        fenceLines = 0
+    }
+
+    private fun currentBlocks(streaming: Boolean): List<MarkdownBlock> {
+        val result = ArrayList<MarkdownBlock>(finished.size + 1)
+        result.addAll(finished)
+        if (openId != -1) {
+            val includePartial = partialLine.isNotEmpty() &&
+                (openKind == KIND_FENCE || partialLine.any { !it.isWhitespace() })
+            val sourceText = buildString {
+                append(openBuilder)
+                if (includePartial) {
+                    if (pendingBlank.isNotEmpty()) append(pendingBlank)
+                    append(partialLine)
+                }
+            }
+            if (sourceText.isNotEmpty()) {
+                result.add(MarkdownBlock(openId, sourceText, open = streaming))
+            }
+        }
         return result
     }
+
+    private fun isIndented(rawLine: String): Boolean =
+        rawLine.isNotEmpty() && (rawLine[0] == ' ' || rawLine[0] == '\t')
 
     private fun isSpecialStart(trimmed: String): Boolean =
         trimmed.startsWith("```") ||
@@ -179,6 +240,9 @@ class IncrementalMarkdownSplitter {
             bulletRegex.matches(trimmed) ||
             orderedRegex.matches(trimmed) ||
             trimmed.startsWith(">")
+
+    private fun isClosingFence(trimmed: String): Boolean =
+        trimmed.length >= 3 && trimmed.all { it == '`' }
 
     private fun isTableSeparator(line: String): Boolean {
         val cells = splitTableRow(line)
@@ -193,6 +257,7 @@ class IncrementalMarkdownSplitter {
     }
 
     private companion object {
+        const val TAG = "IncrementalMarkdown"
         const val KIND_NONE = 0
         const val KIND_FENCE = 1
         const val KIND_BULLET = 2
@@ -201,6 +266,7 @@ class IncrementalMarkdownSplitter {
         const val KIND_PIPE_FIRST = 5
         const val KIND_TABLE = 6
         const val KIND_PARAGRAPH = 7
+        const val KIND_SINGLE = 8
 
         val headingRegex = Regex("^(#{1,6})\\s+(.*)$")
         val bulletRegex = Regex("^([-*+])\\s+(.*)$")

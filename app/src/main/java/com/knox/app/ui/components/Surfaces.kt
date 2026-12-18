@@ -1,7 +1,6 @@
 package com.knox.app.ui.components
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -9,8 +8,6 @@ import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -62,11 +59,13 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -75,6 +74,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
@@ -553,13 +553,50 @@ fun KnoxAccordion(
                 colors.textSecondary,
             )
         }
-        AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically(tween(200)),
-            exit = shrinkVertically(tween(200)),
-        ) {
+        AccordionBodyAnimation(expanded = expanded) {
             Column { body() }
         }
+    }
+}
+
+/**
+ * Measures the accordion body at its final size and animates only the visible
+ * clipped height. Streaming content growth is never height-animated, and the
+ * body is never remeasured with a smaller constraint mid-animation.
+ */
+@Composable
+private fun AccordionBodyAnimation(
+    expanded: Boolean,
+    content: @Composable () -> Unit,
+) {
+    var retained by remember { mutableStateOf(expanded) }
+    LaunchedEffect(expanded) {
+        if (expanded) retained = true
+    }
+    val fraction by animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        animationSpec = tween(200),
+        finishedListener = { if (!expanded) retained = false },
+        label = "accordionBodyHeight",
+    )
+    if (!retained) return
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .clipToBounds()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(
+                    constraints.copy(maxHeight = Constraints.Infinity),
+                )
+                val visibleHeight = (placeable.height * fraction)
+                    .roundToInt()
+                    .coerceIn(0, placeable.height)
+                layout(placeable.width, visibleHeight) {
+                    placeable.placeRelative(0, 0)
+                }
+            },
+    ) {
+        content()
     }
 }
 

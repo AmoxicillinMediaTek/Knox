@@ -18,11 +18,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Edit
@@ -32,9 +32,7 @@ import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,22 +44,22 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.knox.app.data.db.MessageEntity
 import com.knox.app.ui.components.KText
@@ -70,13 +68,13 @@ import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.ShimmerText
 import com.knox.app.ui.markdown.IncrementalMarkdownSplitter
+import com.knox.app.ui.markdown.MarkdownBlock
 import com.knox.app.ui.markdown.MarkdownBlockView
 import com.knox.app.ui.markdown.MarkdownStyle
 import com.knox.app.ui.markdown.MarkdownText
 import com.knox.app.ui.markdown.answerMarkdownStyle
 import com.knox.app.ui.markdown.reasoningMarkdownStyle
 import com.knox.app.ui.theme.KnoxTheme
-import com.knox.app.ui.theme.scaledSp
 import com.knox.app.util.ThinkingParser
 import com.knox.app.util.formatSeconds
 import com.knox.app.vm.StreamingSnapshot
@@ -168,13 +166,17 @@ fun StreamingMessageRow(
 ) {
     // Only the one active streaming row collects the 80 ms snapshot flow.
     val snapshot by streamingSnapshot.collectAsStateWithLifecycle()
-    val active = snapshot.takeIf { state.messageId == null || it.messageId == state.messageId }
+    // The streaming snapshot is the authoritative overlay over the stored
+    // partial row: ignore lower versions and never shrink the text.
+    val overlayGuard = remember(state.messageId) { StreamingOverlayGuard() }
+    val active = overlayGuard.accept(snapshot, state.messageId)
     val reasoning = active?.reasoning.orEmpty()
     val answer = active?.answer.orEmpty()
     val fallbackThinkingState = remember { ThinkingAccordionState(initialExpanded = !state.answerStarted) }
     val thinkingState = state.messageId
         ?.let { id -> thinkingStateFor(id, !state.answerStarted) }
         ?: fallbackThinkingState
+    val tailKey = (state.messageId ?: 0L) to state.startedAt
     Column(Modifier.fillMaxWidth()) {
         if (reasoning.isNotBlank()) {
             ThinkingAccordion(
@@ -183,6 +185,7 @@ fun StreamingMessageRow(
                 thinkingMs = state.thinkingMs,
                 thinking = !state.answerStarted,
                 streaming = state.active,
+                tailKey = tailKey,
                 onCopyCode = onCopyCode,
             )
             Spacer(Modifier.height(10.dp))
@@ -206,8 +209,47 @@ fun StreamingMessageRow(
 class ThinkingAccordionState(initialExpanded: Boolean) {
     var expanded by mutableStateOf(initialExpanded)
     var userToggled by mutableStateOf(false)
-    /** True if the body was open on the last streaming frame. */
-    var openWhileStreaming by mutableStateOf(false)
+}
+
+/**
+ * Version + length guard for the streaming overlay. A stored Room copy can
+ * arrive later with older text; the live snapshot always wins while streaming.
+ */
+private class StreamingOverlayGuard {
+    private var messageId: Long? = null
+    private var version = -1L
+    private var reasoning = ""
+    private var answer = ""
+    private var lastAccepted: StreamingSnapshot? = null
+
+    fun accept(incoming: StreamingSnapshot, expectedId: Long?): StreamingSnapshot? {
+        if (incoming.messageId == null) {
+            if (expectedId == null) {
+                messageId = null
+                version = -1L
+                reasoning = ""
+                answer = ""
+                lastAccepted = null
+                return null
+            }
+            return lastAccepted
+        }
+        if (expectedId == null || incoming.messageId != expectedId) return lastAccepted
+        if (messageId == expectedId) {
+            if (incoming.version < version) return lastAccepted
+            if (incoming.reasoning.length < reasoning.length ||
+                incoming.answer.length < answer.length
+            ) {
+                return lastAccepted
+            }
+        }
+        messageId = incoming.messageId
+        version = incoming.version
+        reasoning = incoming.reasoning
+        answer = incoming.answer
+        lastAccepted = incoming
+        return incoming
+    }
 }
 
 @Composable
@@ -218,17 +260,12 @@ fun ThinkingAccordion(
     thinking: Boolean,
     streaming: Boolean,
     onCopyCode: (String) -> Unit,
+    tailKey: Any = 0L,
 ) {
     val colors = KnoxTheme.colors
 
     LaunchedEffect(thinking) {
         if (!state.userToggled) state.expanded = thinking
-    }
-
-    // Remember whether the body was open while text was still arriving. The
-    // finished viewer is allowed to start at the end only in that case.
-    SideEffect {
-        if (streaming) state.openWhileStreaming = state.expanded
     }
 
     KnoxAccordion(
@@ -251,48 +288,43 @@ fun ThinkingAccordion(
             }
         },
     ) {
-        val splitter = remember { IncrementalMarkdownSplitter() }
-        val blocks = remember(reasoning) {
-            if (reasoning.isEmpty()) emptyList() else splitter.update(reasoning)
-        }
+        // Mode A (streaming tail) is only the automatic streaming view. Once
+        // the stream ends, or the user expands the accordion manually, mode B
+        // renders the full block markdown with the shared renderer.
+        val fullMode = !streaming || state.userToggled
         ThinkingBody(
             streaming = streaming,
-            blocks = blocks,
-            startAtEnd = !streaming && state.openWhileStreaming,
+            fullMode = fullMode,
+            reasoning = reasoning,
+            tailKey = tailKey,
             onCopyCode = onCopyCode,
         )
     }
 }
 
-private const val THINKING_CHAR_BUDGET = 4_000
-private const val THINKING_BLOCK_BUDGET = 12
-private const val THINKING_MONO_LIMIT = 6_000
 private const val THINKING_TOP_FADE_DP = 24
 
-private data class ThinkingTail(
-    /** Absolute block indices to render, oldest first. Empty for the mono tail. */
-    val blockIndices: List<Int>,
-    /** Non-null when the open block alone is too large for markdown. */
-    val monoTail: String?,
-)
-
 /**
- * The reasoning body. While streaming it is a non-scrolling tail view: the
- * content is measured and pinned to the bottom edge, so the chat list stays the
- * only scrollable surface. When finished it becomes a normal LazyColumn whose
- * initial position is chosen once at creation and never changed afterwards.
+ * The thinking body has two modes:
+ * - Mode A: one bottom-aligned Text of a pure styled AnnotatedString tail,
+ *   measured once per flush with a monotonic locked height.
+ * - Mode B: full block markdown via the shared incremental renderer, starting
+ *   at the top with stable block ids and no empty initial frames.
  */
 @Composable
 private fun ThinkingBody(
     streaming: Boolean,
-    blocks: List<String>,
-    startAtEnd: Boolean,
+    fullMode: Boolean,
+    reasoning: String,
+    tailKey: Any,
     onCopyCode: (String) -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val style = reasoningMarkdownStyle()
-    val maxHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.4f)
-        .coerceIn(160.dp, 300.dp)
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val maxHeight = remember(screenHeightDp) {
+        (screenHeightDp.dp * 0.4f).coerceIn(160.dp, 300.dp)
+    }
 
     Box(
         Modifier
@@ -308,24 +340,32 @@ private fun ThinkingBody(
     ) {
         Box(Modifier.fillMaxWidth().padding(start = 14.dp)) {
             Crossfade(
-                targetState = streaming,
+                targetState = fullMode,
                 animationSpec = tween(150),
                 label = "thinkingMode",
-            ) { isStreaming ->
-                if (isStreaming) {
-                    ThinkingTailView(
+            ) { full ->
+                if (full) {
+                    val splitter = remember { IncrementalMarkdownSplitter() }
+                    val blocks = remember(reasoning, streaming) {
+                        if (reasoning.isEmpty()) {
+                            emptyList()
+                        } else {
+                            splitter.update(reasoning, streaming = streaming)
+                        }
+                    }
+                    ThinkingHistory(
                         blocks = blocks,
                         style = style,
                         maxHeight = maxHeight,
                         onCopyCode = onCopyCode,
                     )
                 } else {
-                    ThinkingHistory(
-                        blocks = blocks,
+                    ThinkingTailView(
+                        reasoning = reasoning,
+                        streaming = streaming,
                         style = style,
                         maxHeight = maxHeight,
-                        startAtEnd = startAtEnd,
-                        onCopyCode = onCopyCode,
+                        tailKey = tailKey,
                     )
                 }
             }
@@ -333,126 +373,117 @@ private fun ThinkingBody(
     }
 }
 
+private class ThinkingTailHeightLock {
+    var lockedHeight: Int = 0
+    var overflowing: Boolean = false
+}
+
 /**
- * Bottom-aligned tail view for a live stream. It has no scroll state and no
- * gestures: the newest text is always at the bottom edge and the content slides
- * up as it grows. Only the last ~4,000 characters / 12 blocks are composed.
+ * Bottom-aligned streaming tail. The whole tail is one BasicText with a
+ * pre-styled AnnotatedString; the custom Layout measures it once per flush
+ * with maxHeight = Infinity and never shrinks its height while streaming.
  */
 @Composable
 private fun ThinkingTailView(
-    blocks: List<String>,
+    reasoning: String,
+    streaming: Boolean,
     style: MarkdownStyle,
     maxHeight: Dp,
-    onCopyCode: (String) -> Unit,
+    tailKey: Any,
 ) {
-    val tail = remember(blocks) { buildThinkingTail(blocks) }
+    val colors = KnoxTheme.colors
+    val fontScale = KnoxTheme.fontScale
+    val baseTextStyle = remember(fontScale, style) {
+        TextStyle(
+            fontFamily = FontFamily.SansSerif,
+            fontWeight = FontWeight.Normal,
+            fontSize = (style.baseSizeSp * fontScale).sp,
+            color = style.textColor,
+            lineHeight = (22f * fontScale).sp,
+            lineHeightStyle = LineHeightStyle(
+                alignment = LineHeightStyle.Alignment.Center,
+                trim = LineHeightStyle.Trim.None,
+            ),
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+        )
+    }
+    val spec = remember(baseTextStyle, style.textColor, style.mutedColor, style.linkColor) {
+        StreamingThinkingStyler.defaultSpec(
+            baseStyle = baseTextStyle,
+            textColor = style.textColor,
+            codeColor = style.mutedColor,
+            linkColor = style.linkColor,
+        )
+    }
+    val styler = remember(tailKey, spec) { StreamingThinkingStyler(spec) }
+    val annotated = remember(reasoning, styler) { styler.styled(reasoning) }
+    val lock = remember(tailKey, streaming) { ThinkingTailHeightLock() }
     val density = LocalDensity.current
     val maxHeightPx = with(density) { maxHeight.roundToPx() }
     val fadePx = with(density) { THINKING_TOP_FADE_DP.dp.toPx() }
-    var contentHeight by remember { mutableStateOf(0) }
-    var containerHeight by remember { mutableStateOf(0) }
+    val fadeColor = colors.background
 
     Layout(
         content = {
-            val measured = Modifier.onSizeChanged { contentHeight = it.height }
-            val monoTail = tail.monoTail
-            if (monoTail != null) {
-                KText(
-                    monoTail,
-                    modifier = measured,
-                    color = style.textColor,
-                    style = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = scaledSp(style.codeSizeSp),
-                    ),
-                )
-            } else {
-                Column(
-                    measured,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    tail.blockIndices.forEach { index ->
-                        key(index) {
-                            MarkdownBlockView(blocks[index], style, onCopyCode)
-                        }
-                    }
-                }
-            }
+            BasicText(
+                text = annotated,
+                style = baseTextStyle,
+            )
         },
         modifier = Modifier
             .fillMaxWidth()
-            .onSizeChanged { containerHeight = it.height }
             .clipToBounds()
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
             .drawWithContent {
                 drawContent()
-                if (contentHeight > containerHeight && containerHeight > 0) {
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.Transparent,
-                            (fadePx / size.height).coerceIn(0f, 1f) to Color.Black,
-                        ),
-                        blendMode = BlendMode.DstIn,
-                    )
+                if (lock.overflowing && fadePx > 0f) {
+                    val fadeHeight = minOf(fadePx, size.height)
+                    if (fadeHeight > 0f) {
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(fadeColor, Color.Transparent),
+                                startY = 0f,
+                                endY = fadeHeight,
+                            ),
+                            topLeft = Offset.Zero,
+                            size = Size(size.width, fadeHeight),
+                        )
+                    }
                 }
             },
     ) { measurables, constraints ->
-        val content = measurables.first().measure(constraints.copy(maxHeight = Constraints.Infinity))
-        val height = minOf(content.height, maxHeightPx)
+        val content = measurables.first().measure(
+            constraints.copy(maxHeight = Constraints.Infinity),
+        )
+        val height = maxOf(lock.lockedHeight, minOf(content.height, maxHeightPx))
+        lock.lockedHeight = height
+        lock.overflowing = content.height > height
         layout(constraints.maxWidth, height) {
             content.placeRelative(0, height - content.height)
         }
     }
 }
 
-private fun buildThinkingTail(blocks: List<String>): ThinkingTail {
-    if (blocks.isEmpty()) return ThinkingTail(emptyList(), null)
-    val open = blocks.last()
-    if (open.length > THINKING_MONO_LIMIT) {
-        val tail = open.takeLast(THINKING_MONO_LIMIT)
-        val lineStart = tail.indexOf('\n')
-        val text = if (lineStart >= 0) tail.substring(lineStart + 1) else tail
-        return ThinkingTail(emptyList(), text)
-    }
-    var chars = 0
-    val indices = ArrayList<Int>(THINKING_BLOCK_BUDGET)
-    var index = blocks.lastIndex
-    while (index >= 0) {
-        indices.add(index)
-        chars += blocks[index].length
-        if (indices.size >= THINKING_BLOCK_BUDGET || chars >= THINKING_CHAR_BUDGET) break
-        index--
-    }
-    indices.reverse()
-    return ThinkingTail(indices, null)
-}
-
 /**
- * Finished reasoning: a normal scrollable list with default nested scroll. The
- * start position is chosen once when the state is created and never changed by
- * any effect.
+ * Finished reasoning: full block markdown in one scrollable column, always
+ * starting at the top. Block ids come from the shared splitter and every block
+ * renders immediately from the stale-while-revalidate parser.
  */
 @Composable
 private fun ThinkingHistory(
-    blocks: List<String>,
+    blocks: List<MarkdownBlock>,
     style: MarkdownStyle,
     maxHeight: Dp,
-    startAtEnd: Boolean,
     onCopyCode: (String) -> Unit,
 ) {
-    val initialIndex = if (startAtEnd) blocks.lastIndex.coerceAtLeast(0) else 0
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIndex)
-    LazyColumn(
-        state = listState,
-        modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxHeight)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        itemsIndexed(
-            items = blocks,
-            key = { index, _ -> index },
-            contentType = { _, _ -> 0 },
-        ) { index, source ->
-            MarkdownBlockView(source, style, onCopyCode)
+        blocks.forEach { block ->
+            MarkdownBlockView(block, style, onCopyCode)
         }
     }
 }

@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,20 +18,24 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.knox.app.ui.components.KText
@@ -78,9 +81,10 @@ fun reasoningMarkdownStyle(): MarkdownStyle {
     val reasoningColor = Color(0xFF8E8E93)
     return MarkdownStyle(
         textColor = reasoningColor,
-        mutedColor = reasoningColor,
+        mutedColor = Color(0xFF7A7A80),
         baseSizeSp = 15f,
-        headingSizesSp = listOf(17f, 16.5f, 16f, 15.5f),
+        // Thinking headings stay the same size while streaming and in history.
+        headingSizesSp = listOf(15f, 15f, 15f, 15f),
         headingWeight = FontWeight.SemiBold,
         codeTextColor = reasoningColor,
         codeBackground = Color(0xFF1C1C1C),
@@ -88,6 +92,29 @@ fun reasoningMarkdownStyle(): MarkdownStyle {
         linkColor = colors.accent,
     )
 }
+
+/** Fixed line height shared by every block type so open blocks never reflow. */
+private fun MarkdownStyle.fixedLineHeightSp(): Float =
+    if (baseSizeSp >= 16f) 24f else 22f
+
+@Composable
+private fun markdownLineHeightStyle(): LineHeightStyle =
+    LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.None,
+    )
+
+@Composable
+private fun baseTextStyle(style: MarkdownStyle): TextStyle =
+    TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = scaledSp(style.baseSizeSp),
+        color = style.textColor,
+        lineHeight = scaledSp(style.fixedLineHeightSp()),
+        lineHeightStyle = markdownLineHeightStyle(),
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+    )
 
 @Composable
 fun MarkdownText(
@@ -98,53 +125,70 @@ fun MarkdownText(
     onCopyCode: (String) -> Unit = {},
 ) {
     val effective = style ?: answerMarkdownStyle()
-    if (!streaming) {
-        val blocks = remember(markdown) {
-            if (markdown.isEmpty()) emptyList() else parseMarkdown(markdown)
-        }
-        Column(modifier) {
-            blocks.forEachIndexed { index, block ->
-                key(index) {
-                    if (index > 0) Spacer(Modifier.height(10.dp))
-                    RenderMdBlock(block, effective, onCopyCode)
-                }
-            }
-        }
-        return
-    }
     val splitter = remember { IncrementalMarkdownSplitter() }
-    val sources = remember(markdown) { splitter.update(markdown) }
+    val blocks = remember(markdown, streaming) {
+        if (markdown.isEmpty()) emptyList() else splitter.update(markdown, streaming = streaming)
+    }
     Column(modifier) {
-        sources.forEachIndexed { index, source ->
-            key(index) {
+        blocks.forEachIndexed { index, block ->
+            key(block.id) {
                 if (index > 0) Spacer(Modifier.height(10.dp))
-                MarkdownBlockView(source, effective, onCopyCode)
+                MarkdownBlockView(block, effective, onCopyCode)
             }
         }
     }
 }
 
+private const val SYNC_PARSE_LIMIT = 2_000
+
+private class ParsedBlockHolder {
+    var last: List<MdBlock>? = null
+}
+
 /**
- * Renders one block source. Closed blocks come from the block-text LRU cache;
- * a cache miss (the growing last block, or a block seen for the first time) is
- * parsed off the main thread with `produceState` + `Dispatchers.Default`.
+ * Renders one stable top-level block. Parsing is stale-while-revalidate:
+ * small blocks parse synchronously; large open blocks keep their last parsed
+ * result (never null, empty or zero height) while a new parse runs off the
+ * main thread. The previous result is replaced only when the newer parse for
+ * the same source completes.
  */
 @Composable
 internal fun MarkdownBlockView(
-    source: String,
+    block: MarkdownBlock,
     style: MarkdownStyle,
     onCopyCode: (String) -> Unit,
 ) {
+    val source = block.source
+    val holder = remember(block.id) { ParsedBlockHolder() }
     val cached = MarkdownBlockCache.get(source)
-    if (cached != null) {
-        RenderBlocks(cached, style, onCopyCode)
-        return
+    val syncParsed = if (cached == null &&
+        (source.length <= SYNC_PARSE_LIMIT || holder.last == null)
+    ) {
+        MarkdownBlockCache.parseAndCache(source)
+    } else {
+        null
     }
-    val parsed by produceState<List<MdBlock>?>(initialValue = null, key1 = source) {
-        value = withContext(Dispatchers.Default) { MarkdownBlockCache.parseAndCache(source) }
+    val immediate: List<MdBlock>? = cached ?: syncParsed ?: holder.last
+    if (immediate != null) holder.last = immediate
+    var asyncResult by remember(block.id) { mutableStateOf<Pair<String, List<MdBlock>>?>(null) }
+    val fresh = asyncResult?.takeIf { it.first == source }?.second
+    val parsedBlocks = fresh ?: immediate ?: MarkdownBlockCache.parseAndCache(source)
+    val blocks = if (parsedBlocks.isEmpty() && source.isNotEmpty()) {
+        // Never render a zero-height block while a source is non-empty.
+        listOf(MdBlock.Paragraph(source))
+    } else {
+        parsedBlocks
     }
-    val blocks = parsed
-    if (blocks != null) RenderBlocks(blocks, style, onCopyCode)
+    if (cached == null && syncParsed == null) {
+        LaunchedEffect(block.id, source) {
+            val parsed = withContext(Dispatchers.Default) {
+                MarkdownBlockCache.parseAndCache(source)
+            }
+            holder.last = parsed
+            asyncResult = source to parsed
+        }
+    }
+    RenderBlocks(blocks, style, onCopyCode, openBlock = block.open)
 }
 
 @Composable
@@ -152,12 +196,11 @@ private fun RenderBlocks(
     blocks: List<MdBlock>,
     style: MarkdownStyle,
     onCopyCode: (String) -> Unit,
+    openBlock: Boolean,
 ) {
     blocks.forEachIndexed { index, block ->
-        key(index) {
-            if (index > 0) Spacer(Modifier.height(10.dp))
-            RenderMdBlock(block, style, onCopyCode)
-        }
+        if (index > 0) Spacer(Modifier.height(10.dp))
+        RenderMdBlock(block, style, onCopyCode, openBlock)
     }
 }
 
@@ -166,13 +209,22 @@ private fun RenderMdBlock(
     block: MdBlock,
     effective: MarkdownStyle,
     onCopyCode: (String) -> Unit,
+    openBlock: Boolean,
 ) {
     when (block) {
         is MdBlock.Heading -> {
-            val size = effective.headingSizesSp.getOrElse(block.level - 1) { effective.baseSizeSp }
+            val size = if (openBlock) {
+                effective.baseSizeSp
+            } else {
+                effective.headingSizesSp.getOrElse(block.level - 1) { effective.baseSizeSp }
+            }
+            val weight = if (openBlock) FontWeight.SemiBold else effective.headingWeight
             RichInline(
                 text = block.text,
-                style = baseTextStyle(effective).copy(fontSize = scaledSp(size), fontWeight = effective.headingWeight),
+                style = baseTextStyle(effective).copy(
+                    fontSize = scaledSp(size),
+                    fontWeight = weight,
+                ),
                 styleSpec = effective,
             )
         }
@@ -213,7 +265,13 @@ private fun RenderMdBlock(
             }
         }
 
-        is MdBlock.Code -> CodeBlock(block.language, block.code, effective, onCopyCode)
+        is MdBlock.Code -> CodeBlock(
+            language = block.language,
+            code = block.code,
+            style = effective,
+            onCopyCode = onCopyCode,
+            openBlock = openBlock,
+        )
 
         is MdBlock.Quote -> Row(Modifier.fillMaxWidth()) {
             Box(
@@ -244,10 +302,6 @@ private fun RenderMdBlock(
 }
 
 @Composable
-private fun baseTextStyle(style: MarkdownStyle): TextStyle =
-    KnoxTheme.typography.body.copy(fontSize = scaledSp(style.baseSizeSp), color = style.textColor)
-
-@Composable
 private fun RichInline(
     text: String,
     style: TextStyle,
@@ -264,7 +318,27 @@ private fun RichInline(
 }
 
 @Composable
-private fun CodeBlock(language: String, code: String, style: MarkdownStyle, onCopyCode: (String) -> Unit) {
+private fun CodeBlock(
+    language: String,
+    code: String,
+    style: MarkdownStyle,
+    onCopyCode: (String) -> Unit,
+    openBlock: Boolean,
+) {
+    val codeStyle = TextStyle(
+        fontFamily = FontFamily.Monospace,
+        fontSize = scaledSp(if (openBlock) style.baseSizeSp else style.codeSizeSp),
+        color = style.codeTextColor,
+        lineHeight = scaledSp(style.fixedLineHeightSp()),
+        lineHeightStyle = markdownLineHeightStyle(),
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+    )
+    if (openBlock) {
+        // Keep the open block visually stable while the fence is still growing:
+        // no header, frame or background that appears/disappears mid-line.
+        BasicText(text = code, style = codeStyle)
+        return
+    }
     Column(
         Modifier
             .fillMaxWidth()
@@ -300,11 +374,7 @@ private fun CodeBlock(language: String, code: String, style: MarkdownStyle, onCo
         ) {
             BasicText(
                 text = code,
-                style = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = scaledSp(style.codeSizeSp),
-                    color = style.codeTextColor,
-                ),
+                style = codeStyle,
             )
         }
     }
@@ -395,13 +465,15 @@ private fun parseMarkdown(source: String): List<MdBlock> {
                 val language = trimmed.removePrefix("```").trim()
                 val builder = StringBuilder()
                 i++
-                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                var firstLine = true
+                while (i < lines.size && !isClosingFenceLine(lines[i])) {
+                    if (!firstLine) builder.append('\n')
                     builder.append(lines[i])
-                    builder.append("\n")
+                    firstLine = false
                     i++
                 }
                 if (i < lines.size) i++
-                blocks.add(MdBlock.Code(language, builder.toString().trimEnd('\n')))
+                blocks.add(MdBlock.Code(language, builder.toString()))
             }
 
             trimmed.isEmpty() -> i++
@@ -483,6 +555,11 @@ private fun parseMarkdown(source: String): List<MdBlock> {
     return blocks
 }
 
+private fun isClosingFenceLine(line: String): Boolean {
+    val trimmed = line.trim()
+    return trimmed.length >= 3 && trimmed.all { it == '`' }
+}
+
 private fun isTableSeparator(line: String): Boolean {
     val cells = splitTableRow(line)
     return cells.isNotEmpty() && cells.all { separatorCellRegex.matches(it) }
@@ -511,6 +588,17 @@ private fun inlineAnnotated(text: String, style: MarkdownStyle): AnnotatedString
                 }
             }
 
+            text.startsWith("__", index) -> {
+                val end = text.indexOf("__", index + 2)
+                if (end > index) {
+                    builder.styled(SpanStyle(fontWeight = FontWeight.Bold), text.substring(index + 2, end))
+                    index = end + 2
+                } else {
+                    builder.append(text[index])
+                    index++
+                }
+            }
+
             text.startsWith("~~", index) -> {
                 val end = text.indexOf("~~", index + 2)
                 if (end > index) {
@@ -529,7 +617,7 @@ private fun inlineAnnotated(text: String, style: MarkdownStyle): AnnotatedString
                 val end = text.indexOf("`", index + 1)
                 if (end > index) {
                     builder.styled(
-                        SpanStyle(fontFamily = FontFamily.Monospace, background = style.codeBackground),
+                        SpanStyle(fontFamily = FontFamily.Monospace, color = style.mutedColor),
                         text.substring(index + 1, end),
                     )
                     index = end + 1
@@ -541,7 +629,9 @@ private fun inlineAnnotated(text: String, style: MarkdownStyle): AnnotatedString
 
             text.startsWith("[", index) -> {
                 val close = text.indexOf(']', index)
-                val open = if (close in (index + 1) until text.length && close + 1 < text.length && text[close + 1] == '(') {
+                val open = if (close in (index + 1) until text.length &&
+                    close + 1 < text.length && text[close + 1] == '('
+                ) {
                     text.indexOf(')', close)
                 } else {
                     -1
