@@ -106,7 +106,6 @@ internal fun IdeDrawer(
                 .clip(RoundedCornerShape(18.dp))
                 .background(colors.settingsCard)
                 .border(1.dp, colors.border, RoundedCornerShape(18.dp))
-                .clickable { onOpenSwitcher() }
                 .padding(horizontal = 12.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -134,15 +133,6 @@ internal fun IdeDrawer(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            Box(
-                Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .clickable { onOpenSwitcher() },
-                contentAlignment = Alignment.Center,
-            ) {
-                KnoxIcon(Icons.Outlined.KeyboardArrowDown, "Switch project", Modifier.size(18.dp), colors.textSecondary)
             }
         }
 
@@ -393,7 +383,7 @@ private fun TreeRow(
             ),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
+            modifier = Modifier.weight(1f),
         )
         if (row.isDirectory && row.folderHasChanges) {
             Spacer(Modifier.width(5.dp))
@@ -403,7 +393,6 @@ private fun TreeRow(
             Spacer(Modifier.width(4.dp))
             KText("!", color = Color(0xFFFF5C5C), style = TextStyle(fontSize = scaledSp(13f), fontWeight = FontWeight.Bold))
         }
-        Spacer(Modifier.weight(1f))
         Box(
             Modifier
                 .size(40.dp)

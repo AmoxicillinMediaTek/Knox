@@ -644,7 +644,7 @@ private fun CommitRow(
                 style = KnoxTheme.typography.small,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(6.dp))
             KText(
@@ -652,7 +652,6 @@ private fun CommitRow(
                 color = colors.textSecondary,
                 style = KnoxTheme.typography.small.copy(fontSize = scaledSp(11f)),
             )
-            Spacer(Modifier.weight(1f))
             Box(
                 Modifier
                     .size(32.dp)
