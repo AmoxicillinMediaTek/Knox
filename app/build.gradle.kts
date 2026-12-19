@@ -52,13 +52,21 @@ android {
             if (hasKnoxSigning) signingConfig = signingConfigs.getByName("knox")
         }
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // R8 stays off on purpose: it cannot be tested without a device.
+            isMinifyEnabled = false
+            isShrinkResources = false
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            if (hasKnoxSigning) signingConfig = signingConfigs.getByName("knox")
+            // With the keystore the release is signed with the permanent key,
+            // otherwise it falls back to the debug key so it stays installable.
+            signingConfig = if (hasKnoxSigning) {
+                signingConfigs.getByName("knox")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -86,12 +94,16 @@ android {
         }
         jniLibs {
             useLegacyPackaging = true
+            // The bundled proot, loader and llama-server are executables, not
+            // libraries: keep their symbols so packaging never touches them.
+            keepDebugSymbols += "**/*.so"
         }
     }
 
     lint {
-        abortOnError = false
-        checkReleaseBuilds = false
+        // A release build runs lint, and a lint error fails the build.
+        abortOnError = true
+        checkReleaseBuilds = true
     }
 }
 

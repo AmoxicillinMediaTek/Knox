@@ -3,13 +3,31 @@ name: Android CI
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version_name: ${{ steps.apk.outputs.version_name }}
+      version_code: ${{ steps.apk.outputs.version_code }}
+      apk_sha256: ${{ steps.apk.outputs.apk_sha256 }}
+      cert_sha256: ${{ steps.apk.outputs.cert_sha256 }}
     env:
       LLAMA_CPP_TAG: v1.1.1
     steps:
@@ -154,11 +172,11 @@ jobs:
             echo "KNOX_KEY_PASSWORD=$KEY_PW"
           } >> "$GITHUB_ENV"
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Build release APK
+        run: ./gradlew assembleRelease --stacktrace
 
-      - name: Verify signing certificate
-        if: env.KNOX_KEYSTORE_PATH != ''
+      - name: Inspect the release APK
+        id: apk
         shell: bash
         env:
           EXPECTED_SHA: ${{ vars.KNOX_CERT_SHA256 }}
@@ -166,53 +184,167 @@ jobs:
           set -euo pipefail
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
           APKSIGNER=""
-          AAPT=""
+          AAPT2=""
           if [[ -d "$SDK_ROOT/build-tools" ]]; then
             while IFS= read -r dir; do
               [[ -x "$dir/apksigner" ]] && APKSIGNER="$dir/apksigner"
-              [[ -x "$dir/aapt" ]] && AAPT="$dir/aapt"
+              if [[ -z "$AAPT2" && -x "$dir/aapt2" ]]; then
+                AAPT2="$dir/aapt2"
+              fi
+              if [[ -z "$AAPT2" && -x "$dir/aapt" ]]; then
+                AAPT2="$dir/aapt"
+              fi
             done < <(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V)
           fi
           if [[ -z "$APKSIGNER" ]]; then
             echo "::error::apksigner not found in the Android SDK build-tools"
             exit 1
           fi
-          APK="$(ls app/build/outputs/apk/debug/*.apk | head -n 1)"
+          if [[ -z "$AAPT2" ]]; then
+            echo "::error::aapt2 not found in the Android SDK build-tools"
+            exit 1
+          fi
+          APK_DIR="app/build/outputs/apk/release"
+          APK_COUNT="$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | wc -l | tr -d ' ')"
+          if [[ "$APK_COUNT" != "1" ]]; then
+            echo "::error::Expected exactly one release APK in $APK_DIR, found $APK_COUNT"
+            find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' || true
+            exit 1
+          fi
+          APK="$(find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' | awk 'NR==1')"
+          if [[ "$APK" == *unsigned* ]]; then
+            echo "::error::The release APK is not signed: $APK"
+            exit 1
+          fi
+          BADGING="$("$AAPT2" dump badging "$APK")"
+          VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" | awk 'NR==1')"
+          VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p" | awk 'NR==1')"
+          if [[ -z "$VERSION_NAME" || -z "$VERSION_CODE" ]]; then
+            echo "::error::Could not read the version from the APK"
+            exit 1
+          fi
           CERT_OUTPUT="$("$APKSIGNER" verify --print-certs "$APK")"
           # build-tools 37 prints "V3.0 Signer: certificate SHA-256 digest: ...",
           # older ones print "Signer #1 certificate SHA-256 digest: ...".
-          ACTUAL_SHA="$(printf '%s\n' "$CERT_OUTPUT" | sed -n -E 's/.*SHA-256 digest:[[:space:]]*//p' | head -n 1)"
-          RUN_NUMBER="${GITHUB_RUN_NUMBER:-0}"
-          VERSION_CODE="$((1000 + RUN_NUMBER))"
-          VERSION_NAME="1.0.$RUN_NUMBER"
-          BADGING=""
-          if [[ -n "$AAPT" ]]; then
-            BADGING="$("$AAPT" dump badging "$APK" | head -n 1)"
-            PARSED_CODE="$(echo "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
-            PARSED_NAME="$(echo "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
-            [[ -n "$PARSED_CODE" ]] && VERSION_CODE="$PARSED_CODE"
-            [[ -n "$PARSED_NAME" ]] && VERSION_NAME="$PARSED_NAME"
+          CERT_SHA="$(printf '%s\n' "$CERT_OUTPUT" | sed -n -E 's/.*SHA-256 digest:[[:space:]]*//p' | awk 'NR==1')"
+          if [[ -z "$CERT_SHA" ]]; then
+            echo "::error::Could not read the signing certificate from the APK"
+            exit 1
           fi
+          if [[ -n "${KNOX_KEYSTORE_PATH:-}" ]]; then
+            if [[ -z "${EXPECTED_SHA:-}" ]]; then
+              echo "::warning::KNOX_CERT_SHA256 is not set; the certificate was not compared."
+            else
+              EXPECTED_NORM="$(printf '%s' "$EXPECTED_SHA" | tr -d '[:space:]:' | tr 'a-z' 'A-Z')"
+              ACTUAL_NORM="$(printf '%s' "$CERT_SHA" | tr -d '[:space:]:' | tr 'a-z' 'A-Z')"
+              if [[ "$EXPECTED_NORM" != "$ACTUAL_NORM" ]]; then
+                echo "::error::APK certificate SHA-256 does not match KNOX_CERT_SHA256"
+                echo "expected: $EXPECTED_NORM"
+                echo "actual:   $ACTUAL_NORM"
+                exit 1
+              fi
+            fi
+          else
+            echo "::warning::No signing secrets for this build; the APK uses the debug key and the certificate was not compared."
+          fi
+          STAGE="$RUNNER_TEMP/release"
+          mkdir -p "$STAGE"
+          RELEASE_APK="Knox-$VERSION_NAME.apk"
+          cp "$APK" "$STAGE/$RELEASE_APK"
+          ( cd "$STAGE" && sha256sum "$RELEASE_APK" > "$RELEASE_APK.sha256" )
+          APK_SHA="$(cut -d' ' -f1 < "$STAGE/$RELEASE_APK.sha256")"
+          {
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+            echo "apk_sha256=$APK_SHA"
+            echo "cert_sha256=$CERT_SHA"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "### Knox build"
             echo ""
-            echo "- certificate SHA-256: \`$ACTUAL_SHA\`"
-            echo "- versionCode: \`$VERSION_CODE\`"
             echo "- versionName: \`$VERSION_NAME\`"
+            echo "- versionCode: \`$VERSION_CODE\`"
+            echo "- APK SHA-256: \`$APK_SHA\`"
+            echo "- certificate SHA-256: \`$CERT_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [[ -n "$EXPECTED_SHA" ]]; then
-            EXPECTED_NORM="$(printf '%s' "$EXPECTED_SHA" | tr -d '[:space:]:' | tr 'a-z' 'A-Z')"
-            ACTUAL_NORM="$(printf '%s' "$ACTUAL_SHA" | tr -d '[:space:]:' | tr 'a-z' 'A-Z')"
-            if [[ "$EXPECTED_NORM" != "$ACTUAL_NORM" ]]; then
-              echo "::error::APK certificate SHA-256 does not match KNOX_CERT_SHA256"
-              echo "expected: $EXPECTED_NORM"
-              echo "actual:   $ACTUAL_NORM"
-              exit 1
-            fi
-          fi
 
-      - name: Upload APK
+      - name: Upload the release APK
         uses: actions/upload-artifact@v4
         with:
-          name: Knox-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: Knox-release-apk
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download the release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: Knox-release-apk
+          path: ${{ runner.temp }}/release
+
+      - name: Build the release notes
+        shell: bash
+        env:
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          APK_SHA: ${{ needs.build.outputs.apk_sha256 }}
+          CERT_SHA: ${{ needs.build.outputs.cert_sha256 }}
+        run: |
+          set -euo pipefail
+          PREVIOUS_TAG="$(git tag --list 'v*' --sort=-v:refname | awk 'NR==1')"
+          if [[ -n "$PREVIOUS_TAG" ]]; then
+            CHANGES="$(git log --no-merges --pretty='- %s (%h)' "$PREVIOUS_TAG..$GITHUB_SHA" | awk 'NR<=30')"
+          else
+            CHANGES="$(git log --no-merges --pretty='- %s (%h)' -n 10 "$GITHUB_SHA")"
+          fi
+          {
+            echo "### What's changed"
+            echo ""
+            printf '%s\n' "$CHANGES"
+            echo ""
+            echo "### Install"
+            echo ""
+            echo "Open \`Knox-$VERSION_NAME.apk\` on the phone and allow installs from this source. It installs over the previous version and keeps your data."
+            echo ""
+            echo "### Checksums"
+            echo ""
+            echo "- APK SHA-256: \`$APK_SHA\`"
+            echo "- Signing certificate SHA-256: \`$CERT_SHA\`"
+            echo ""
+            echo "Requires Android 8.0 (API 26) or newer. Local models need an arm64 phone."
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Create the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version_name }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          NOTES="$RUNNER_TEMP/notes.md"
+          APK="$RUNNER_TEMP/release/Knox-$VERSION_NAME.apk"
+          SHA_FILE="$RUNNER_TEMP/release/Knox-$VERSION_NAME.apk.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "The release $TAG already exists; only the files are replaced."
+          else
+            gh release create "$TAG" "$APK" "$SHA_FILE" \
+              --title "Knox $VERSION_NAME" \
+              --notes-file "$NOTES" \
+              --target "$GITHUB_SHA" \
+              --latest
+          fi
+          gh release upload "$TAG" "$APK" "$SHA_FILE" --clobber
