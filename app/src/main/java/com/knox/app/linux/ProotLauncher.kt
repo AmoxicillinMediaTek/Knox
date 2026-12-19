@@ -112,6 +112,42 @@ class ProotLauncher(private val context: Context) {
         timeoutSeconds: Int,
         config: ProotConfig,
         onOutput: (String) -> Unit,
+    ): ProotResult = runGuestScript(
+        workspace = workspace,
+        scriptBody = ". /etc/knox-guard.sh\n$command\n",
+        scriptPrefix = "knox-",
+        timeoutSeconds = timeoutSeconds,
+        config = config,
+        onOutput = onOutput,
+    )
+
+    /**
+     * Runs a complete IDE run script (already containing the guard, exports and
+     * the cd guard) through the same guest-path rule and deletes the host script
+     * afterwards. No other file or app data is mounted.
+     */
+    suspend fun runIdeScript(
+        workspace: File,
+        scriptBody: String,
+        timeoutSeconds: Int,
+        config: ProotConfig,
+        onOutput: (String) -> Unit,
+    ): ProotResult = runGuestScript(
+        workspace = workspace,
+        scriptBody = scriptBody,
+        scriptPrefix = "knox-run-",
+        timeoutSeconds = timeoutSeconds,
+        config = config,
+        onOutput = onOutput,
+    )
+
+    private suspend fun runGuestScript(
+        workspace: File,
+        scriptBody: String,
+        scriptPrefix: String,
+        timeoutSeconds: Int,
+        config: ProotConfig,
+        onOutput: (String) -> Unit,
     ): ProotResult = withContext(Dispatchers.IO) {
         val tmpDir = File(rootfs, "tmp").apply { mkdirs() }
         if (!tmpDir.isDirectory || !tmpDir.canWrite()) {
@@ -122,10 +158,10 @@ class ProotLauncher(private val context: Context) {
                 error = "The Alpine /tmp folder is not writable: ${tmpDir.absolutePath}",
             )
         }
-        val name = "knox-${UUID.randomUUID()}.sh"
+        val name = "$scriptPrefix${UUID.randomUUID()}.sh"
         val hostScript = File(tmpDir, name)
         try {
-            hostScript.writeText(". /etc/knox-guard.sh\n$command\n", Charsets.UTF_8)
+            hostScript.writeText(scriptBody, Charsets.UTF_8)
             hostScript.setReadable(true, false)
             runCatching { Os.chmod(hostScript.absolutePath, 420) } // 0644
             if (!hostScript.exists()) {

@@ -8,6 +8,7 @@ import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ProviderRepository
 import com.knox.app.workspace.WorkspaceManager
+import com.knox.app.ide.IdeRunManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +25,7 @@ class SettingsViewModel(
     private val chatRepository: ChatRepository,
     private val providerRepository: ProviderRepository,
     private val workspaceManager: WorkspaceManager,
+    private val ideRunManager: IdeRunManager? = null,
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
@@ -49,6 +51,7 @@ class SettingsViewModel(
 
     fun deleteAllWorkspaces() {
         viewModelScope.launch {
+            ideRunManager?.stopAllChatRuns()
             workspaceManager.deleteAll()
             _events.tryEmit("All workspaces deleted")
         }
@@ -77,6 +80,7 @@ class SettingsViewModel(
 
     fun deleteAllChats() {
         viewModelScope.launch {
+            ideRunManager?.stopAllChatRuns()
             chatRepository.deleteAllChats()
             _events.tryEmit("All chats deleted")
         }

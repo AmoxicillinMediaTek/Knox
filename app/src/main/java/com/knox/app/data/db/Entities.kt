@@ -29,6 +29,32 @@ data class ChatEntity(
     val createdAt: Long,
     val updatedAt: Long,
     @ColumnInfo(defaultValue = "") val workspaceDirName: String = "",
+    /** When set, the chat's workspace is this standalone IDE project folder. */
+    val projectId: Long? = null,
+)
+
+@Entity(tableName = "projects")
+data class ProjectEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val dirName: String,
+    val createdAt: Long,
+    val lastOpenedAt: Long,
+)
+
+@Entity(tableName = "run_configs", indices = [Index("projectKey")])
+data class RunConfigEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val projectKey: String,
+    val name: String,
+    val templateType: String,
+    val command: String,
+    val workingDir: String = ".",
+    val envJson: String = "[]",
+    val timeoutSeconds: Int = 600,
+    val saveAllBeforeRun: Boolean = true,
+    val parseProblems: Boolean = true,
+    val sortOrder: Int = 0,
 )
 
 @Entity(

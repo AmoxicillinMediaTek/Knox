@@ -32,6 +32,7 @@ import com.knox.app.data.remote.ToolCallAccumulator
 import com.knox.app.data.remote.Usage
 import com.knox.app.tools.LineDiff
 import com.knox.app.tools.toolDefinitions
+import com.knox.app.workspace.WorkspaceFiles
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -98,13 +99,26 @@ class ChatRepository(
     fun observeMessagesForUi(chatId: Long): Flow<List<MessageListRow>> =
         messageDao.observeByChatForUi(chatId)
 
-    /** Inserts a new chat with a temporary title and its workspace folder. */
-    suspend fun createChatWithTitle(title: String): Long {
+    /**
+     * Inserts a new chat with a temporary title and its workspace folder. When
+     * [projectId] is set the chat is bound to that standalone project and no
+     * own workspace folder is created.
+     */
+    suspend fun createChatWithTitle(title: String, projectId: Long? = null): Long {
         val now = System.currentTimeMillis()
-        val id = chatDao.insert(ChatEntity(title = title.ifBlank { "New chat" }, createdAt = now, updatedAt = now))
-        val dirName = workspaceManager.ensureWorkspace(id, title.ifBlank { "New chat" }, "")?.name
-            ?: workspaceManager.dirNameFor(title.ifBlank { "New chat" }, id)
-        chatDao.setWorkspaceDirName(id, dirName)
+        val id = chatDao.insert(
+            ChatEntity(
+                title = title.ifBlank { "New chat" },
+                createdAt = now,
+                updatedAt = now,
+                projectId = projectId,
+            ),
+        )
+        if (projectId == null) {
+            val dirName = workspaceManager.ensureWorkspace(id, title.ifBlank { "New chat" }, "")?.name
+                ?: workspaceManager.dirNameFor(title.ifBlank { "New chat" }, id)
+            chatDao.setWorkspaceDirName(id, dirName)
+        }
         return id
     }
 
@@ -112,14 +126,19 @@ class ChatRepository(
         val chat = chatDao.getById(id)
         messageDao.deleteByChat(id)
         chatDao.delete(id)
-        chat?.workspaceDirName?.let { workspaceManager.delete(it) }
+        // A chat bound to a standalone project never deletes the project folder.
+        if (chat != null && chat.projectId == null) {
+            chat.workspaceDirName.takeIf { it.isNotBlank() }?.let { workspaceManager.delete(it) }
+        }
     }
 
     suspend fun deleteChats(ids: List<Long>) {
         ids.forEach { id ->
             val chat = chatDao.getById(id)
             messageDao.deleteByChat(id)
-            chat?.workspaceDirName?.let { workspaceManager.delete(it) }
+            if (chat != null && chat.projectId == null) {
+                chat.workspaceDirName.takeIf { it.isNotBlank() }?.let { workspaceManager.delete(it) }
+            }
         }
         chatDao.deleteByIds(ids)
     }
@@ -376,12 +395,7 @@ class ChatRepository(
     suspend fun messageCount(chatId: Long): Int = messageDao.count(chatId)
 
     /** Ensures and returns the chat's workspace folder, saving its name if new. */
-    suspend fun workspaceFor(chatId: Long): File? {
-        val chat = chatDao.getById(chatId) ?: return null
-        val dir = workspaceManager.ensureWorkspace(chat.id, chat.title, chat.workspaceDirName) ?: return null
-        if (chat.workspaceDirName.isBlank()) chatDao.setWorkspaceDirName(chat.id, dir.name)
-        return dir
-    }
+    suspend fun workspaceFor(chatId: Long): File? = WorkspaceFiles.workspaceFor(chatId)
 
     /**
      * Providers that rejected `reasoning_effort`. Remembered for the session so

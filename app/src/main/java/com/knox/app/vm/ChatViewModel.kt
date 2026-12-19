@@ -35,6 +35,7 @@ import com.knox.app.data.remote.Usage
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.ide.IdeRunManager
 import com.knox.app.data.repo.TurnFailure
 import com.knox.app.tools.AgentTools
 import com.knox.app.tools.BashExecutor
@@ -109,6 +110,7 @@ class ChatViewModel(
     private val webFetchClient: WebFetchClient,
     private val localModelRepository: LocalModelRepository,
     private val llama: LlamaServerManager,
+    private val ideRunManager: IdeRunManager? = null,
 ) : ViewModel() {
 
     val chats: StateFlow<List<ChatEntity>> = chatRepository.observeChats()
@@ -151,6 +153,10 @@ class ChatViewModel(
 
     private val _activeChatId = MutableStateFlow<Long?>(null)
     val activeChatId: StateFlow<Long?> = _activeChatId.asStateFlow()
+
+    /** Standalone project a brand-new chat will be bound to on first send. */
+    private val _pendingProjectId = MutableStateFlow<Long?>(null)
+    val pendingProjectId: StateFlow<Long?> = _pendingProjectId.asStateFlow()
 
     val messages: StateFlow<List<MessageListRow>> = _activeChatId
         .flatMapLatest { id ->
@@ -363,6 +369,7 @@ class ChatViewModel(
         streamJob?.cancel()
         compactionJob?.cancel()
         _activeChatId.value = if (id != null && id > 0L) id else null
+        _pendingProjectId.value = null
         resetTurnUi()
     }
 
@@ -370,7 +377,21 @@ class ChatViewModel(
         streamJob?.cancel()
         compactionJob?.cancel()
         _activeChatId.value = null
+        _pendingProjectId.value = null
         resetTurnUi()
+    }
+
+    /** Starts a new empty chat that will be created inside [projectId] on first send. */
+    fun newChatForProject(projectId: Long) {
+        streamJob?.cancel()
+        compactionJob?.cancel()
+        _activeChatId.value = null
+        _pendingProjectId.value = projectId
+        resetTurnUi()
+    }
+
+    fun clearPendingProject() {
+        _pendingProjectId.value = null
     }
 
     private fun resetTurnUi() {
@@ -534,7 +555,12 @@ class ChatViewModel(
                     existingId
                 } else {
                     // 1) insert the chat first, 2) set the active id, 3) insert the message.
-                    val newId = chatRepository.createChatWithTitle(ChatRepository.temporaryTitle(text))
+                    val projectId = _pendingProjectId.value
+                    val newId = chatRepository.createChatWithTitle(
+                        ChatRepository.temporaryTitle(text),
+                        projectId,
+                    )
+                    _pendingProjectId.value = null
                     _activeChatId.value = newId
                     chatRepository.addUserMessage(newId, text, attachments)
                     newId
@@ -1249,6 +1275,7 @@ class ChatViewModel(
                 _activeChatId.value = null
                 resetTurnUi()
             }
+            ideRunManager?.stopAllForChat(id)
             chatRepository.deleteChat(id)
         }
     }
@@ -1262,6 +1289,7 @@ class ChatViewModel(
                 _activeChatId.value = null
                 resetTurnUi()
             }
+            ids.forEach { ideRunManager?.stopAllForChat(it) }
             chatRepository.deleteChats(ids)
         }
     }

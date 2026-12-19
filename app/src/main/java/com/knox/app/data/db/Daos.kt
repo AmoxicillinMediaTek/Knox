@@ -41,6 +41,12 @@ interface ChatDao {
     @Query("UPDATE chats SET workspaceDirName = :name WHERE id = :id")
     suspend fun setWorkspaceDirName(id: Long, name: String)
 
+    @Query("UPDATE chats SET projectId = :projectId WHERE id = :id")
+    suspend fun setProjectId(id: Long, projectId: Long?)
+
+    @Query("SELECT * FROM chats WHERE projectId = :projectId ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun latestForProject(projectId: Long): ChatEntity?
+
     @Query("UPDATE chats SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touch(id: Long, updatedAt: Long)
 
@@ -273,4 +279,58 @@ interface LocalModelDao {
 
     @Query("SELECT * FROM local_models WHERE fileName = :fileName AND sizeBytes = :size LIMIT 1")
     suspend fun findDuplicate(fileName: String, size: Long): LocalModelEntity?
+}
+
+@Dao
+interface ProjectDao {
+    @Query("SELECT * FROM projects ORDER BY lastOpenedAt DESC")
+    fun observeAll(): Flow<List<ProjectEntity>>
+
+    @Query("SELECT * FROM projects ORDER BY lastOpenedAt DESC")
+    suspend fun getAll(): List<ProjectEntity>
+
+    @Query("SELECT * FROM projects WHERE id = :id")
+    suspend fun getById(id: Long): ProjectEntity?
+
+    @Query("SELECT * FROM projects WHERE dirName = :dirName LIMIT 1")
+    suspend fun getByDirName(dirName: String): ProjectEntity?
+
+    @Insert
+    suspend fun insert(project: ProjectEntity): Long
+
+    @Update
+    suspend fun update(project: ProjectEntity)
+
+    @Query("UPDATE projects SET name = :name WHERE id = :id")
+    suspend fun rename(id: Long, name: String)
+
+    @Query("UPDATE projects SET lastOpenedAt = :at WHERE id = :id")
+    suspend fun touch(id: Long, at: Long)
+
+    @Query("DELETE FROM projects WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Dao
+interface RunConfigDao {
+    @Query("SELECT * FROM run_configs WHERE projectKey = :projectKey ORDER BY sortOrder ASC, id ASC")
+    fun observeByProject(projectKey: String): Flow<List<RunConfigEntity>>
+
+    @Query("SELECT * FROM run_configs WHERE projectKey = :projectKey ORDER BY sortOrder ASC, id ASC")
+    suspend fun getByProject(projectKey: String): List<RunConfigEntity>
+
+    @Query("SELECT * FROM run_configs WHERE id = :id")
+    suspend fun getById(id: Long): RunConfigEntity?
+
+    @Insert
+    suspend fun insert(config: RunConfigEntity): Long
+
+    @Update
+    suspend fun update(config: RunConfigEntity)
+
+    @Query("DELETE FROM run_configs WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM run_configs WHERE projectKey = :projectKey")
+    suspend fun deleteByProject(projectKey: String)
 }

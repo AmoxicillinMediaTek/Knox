@@ -15,3 +15,10 @@
 
 # Room generated
 -keep class * extends androidx.room.RoomDatabase { <init>(); }
+
+
+# JGit and slf4j (no-op binding). JGit is used through its public API only.
+-keep class org.eclipse.jgit.** { *; }
+-dontwarn org.eclipse.jgit.**
+-dontwarn org.slf4j.**
+-dontwarn com.googlecode.javaewah.**

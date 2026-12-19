@@ -116,6 +116,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import com.knox.app.util.startEllipsis
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -124,6 +125,7 @@ fun FileViewerScreen(
     chatId: Long,
     path: String,
     onBack: () -> Unit,
+    onOpenIde: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val appContext = context.applicationContext
@@ -149,7 +151,7 @@ fun FileViewerScreen(
 
     val keyboard = LocalSoftwareKeyboardController.current
     val density = LocalDensity.current
-    var editor by remember { mutableStateOf<CodeEditor?>(null) }
+    var editor by remember { mutableStateOf<KnoxSoraEditor?>(null) }
     var languageReady by remember { mutableStateOf(false) }
 
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -256,28 +258,6 @@ fun FileViewerScreen(
             current.clearFocus()
             keyboard?.hide()
         }
-    }
-
-    LaunchedEffect(editor, state.fontSize) {
-        editor?.setTextSize(state.fontSize)
-    }
-
-    LaunchedEffect(editor, state.wordWrap) {
-        editor?.setWordwrap(state.wordWrap)
-    }
-
-    LaunchedEffect(editor, light, languageReady) {
-        val current = editor ?: return@LaunchedEffect
-        current.setBackgroundColor(editorBg.toArgb())
-        val scheme = withContext(Dispatchers.Default) {
-            EditorLanguages.colorScheme(light) ?: EditorColorScheme()
-        }
-        current.setColorScheme(scheme)
-        EditorLanguages.applyColors(scheme, light)
-        val language = withContext(Dispatchers.Default) {
-            EditorLanguages.languageFor(state.name)
-        }
-        runCatching { current.setEditorLanguage(language) }
     }
 
     LaunchedEffect(editor, state.originalText, state.dirty) {
@@ -460,6 +440,12 @@ fun FileViewerScreen(
                         goToLineOpen = true
                     }
                 }
+                if (onOpenIde != null) {
+                    ViewerMenuRow("Open in IDE") {
+                        moreOpen = false
+                        onOpenIde()
+                    }
+                }
             }
         }
 
@@ -586,32 +572,17 @@ fun FileViewerScreen(
                             }
                         }
                     } else {
-                        androidx.compose.ui.viewinterop.AndroidView(
+                        KnoxCodeEditor(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(editorBg),
-                            factory = { ctx ->
-                                CodeEditor(ctx).apply {
-                                    setTypefaceText(Typeface.MONOSPACE)
-                                    setTextSize(state.fontSize)
-                                    setScalable(true)
-                                    setScaleTextSizes(10f, 28f)
-                                    setLineNumberEnabled(true)
-                                    setWordwrap(state.wordWrap)
-                                    setTabWidth(4)
-                                    setHighlightCurrentLine(true)
-                                    setHighlightCurrentBlock(false)
-                                    setUndoEnabled(true)
-                                    setEditable(state.editing && state.canEdit)
-                                    setText(state.editorText)
-                                    val line = state.cursorLine.coerceIn(0, (lineCount - 1).coerceAtLeast(0))
-                                    val column = state.cursorColumn.coerceIn(0, text.getColumnCount(line))
-                                    setSelection(line, column)
-                                    editor = this
-                                }
-                            },
-                            update = { },
-                            onRelease = { view -> runCatching { view.release() } },
+                            fileName = state.name,
+                            fontSize = state.fontSize,
+                            wordWrap = state.wordWrap,
+                            light = light,
+                            editable = state.editing && state.canEdit,
+                            initialText = state.editorText,
+                            onEditorReady = { editor = it },
                         )
                     }
                 }
@@ -779,299 +750,8 @@ private fun ViewerMenuRow(label: String, onClick: () -> Unit) {
     }
 }
 
-@Composable
-private fun SearchBar(
-    query: String,
-    onQueryChange: (String) -> Unit,
-    matchCase: Boolean,
-    onToggleMatchCase: () -> Unit,
-    index: Int,
-    count: Int,
-    onPrevious: () -> Unit,
-    onNext: () -> Unit,
-    onClose: () -> Unit,
-) {
-    val colors = KnoxTheme.colors
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(colors.surface)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            Modifier
-                .weight(1f)
-                .heightIn(min = 36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(colors.settingsCard)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-        ) {
-            if (query.isEmpty()) {
-                KText("Search", color = colors.textSecondary, style = KnoxTheme.typography.small)
-            }
-            BasicTextField(
-                value = query,
-                onValueChange = onQueryChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                textStyle = KnoxTheme.typography.body.copy(color = colors.textPrimary),
-                cursorBrush = SolidColor(colors.accent),
-            )
-        }
-        Spacer(Modifier.width(6.dp))
-        Box(
-            Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable { onToggleMatchCase() }
-                .padding(horizontal = 6.dp, vertical = 8.dp),
-        ) {
-            KText(
-                "Aa",
-                color = if (matchCase) colors.accent else colors.textSecondary,
-                style = KnoxTheme.typography.small.copy(
-                    fontSize = scaledSp(13f),
-                    fontWeight = if (matchCase) FontWeight.Bold else FontWeight.Normal,
-                ),
-            )
-        }
-        KText(
-            if (count > 0) "$index of $count" else "0 of 0",
-            color = colors.textSecondary,
-            style = KnoxTheme.typography.small,
-            modifier = Modifier.padding(horizontal = 6.dp),
-        )
-        ViewerSmallButton(Icons.Outlined.KeyboardArrowUp, "Previous match", colors.textPrimary, onPrevious)
-        ViewerSmallButton(Icons.Outlined.KeyboardArrowDown, "Next match", colors.textPrimary, onNext)
-        ViewerSmallButton(Icons.Outlined.Close, "Close search", colors.textPrimary, onClose)
-    }
-}
-
-@Composable
-private fun ViewerSmallButton(
-    icon: ImageVector,
-    description: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Box(
-        Modifier
-            .size(32.dp)
-            .clip(CircleShape)
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center,
-    ) {
-        KnoxIcon(icon, description, Modifier.size(18.dp), tint)
-    }
-}
-
-@Composable
-private fun SegmentChip(text: String, selected: Boolean, light: Boolean, onClick: () -> Unit) {
-    val colors = KnoxTheme.colors
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(50))
-            .background(
-                if (selected) colors.accent else if (light) Color(0xFFE5E7EB) else Color(0xFF262626),
-            )
-            .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-    ) {
-        KText(
-            text,
-            color = if (selected) colors.onAccent else colors.textSecondary,
-            style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f), fontWeight = FontWeight.SemiBold),
-        )
-    }
-}
-
-@Composable
-private fun SymbolBar(onSymbol: (String) -> Unit) {
-    val symbols = listOf(
-        "Tab", "(", ")", "{", "}", "[", "]", "<", ">", "\"", "'", ";", ":",
-        "/", "\\", "=", "+", "-", "*", "&", "|", "#", "$", "_",
-    )
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(Color(0xFF262626))
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        symbols.forEach { symbol ->
-            Box(
-                Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF333333))
-                    .clickable { onSymbol(symbol) }
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                KText(symbol, color = Color.White, style = KnoxTheme.typography.small.copy(fontSize = scaledSp(12f)))
-            }
-        }
-    }
-}
-
-private data class ImageLoad(val bitmap: ImageBitmap?, val attempted: Boolean)
-
-@Composable
-private fun ImagePane(
-    file: File,
-    onShare: () -> Unit,
-    onSave: () -> Unit,
-) {
-    val load by produceState(ImageLoad(null, false), file) {
-        value = withContext(Dispatchers.IO) {
-            ImageLoad(decodeSampled(file), true)
-        }
-    }
-    var scale by remember(file) { mutableFloatStateOf(1f) }
-    var offset by remember(file) { mutableStateOf(Offset.Zero) }
-    val colors = KnoxTheme.colors
-
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        when {
-            !load.attempted -> KnoxSpinner(size = 24.dp, color = colors.textSecondary)
-            load.bitmap != null -> Image(
-                bitmap = load.bitmap!!,
-                contentDescription = file.name,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clipToBounds()
-                    .pointerInput(file) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            scale = (scale * zoom).coerceIn(1f, 5f)
-                            offset = if (scale <= 1f) Offset.Zero else offset + pan
-                        }
-                    }
-                    .pointerInput(file) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                scale = if (scale > 1f) 1f else 2f
-                                offset = Offset.Zero
-                            },
-                        )
-                    }
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
-                    },
-            )
-            else -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                KText("Can't open this image", color = colors.textSecondary, style = KnoxTheme.typography.body)
-                Spacer(Modifier.height(10.dp))
-                Row {
-                    KnoxButton("Share", onClick = onShare, filled = false)
-                    Spacer(Modifier.width(8.dp))
-                    KnoxButton("Save", onClick = onSave, filled = false)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun InfoPane(
-    name: String,
-    info: ViewerContent.Info,
-    onShare: () -> Unit,
-    onSave: () -> Unit,
-) {
-    val colors = KnoxTheme.colors
-    Column(
-        Modifier.fillMaxSize().padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Box(
-            Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)).background(colors.settingsCard),
-            contentAlignment = Alignment.Center,
-        ) {
-            KnoxIcon(Icons.Outlined.InsertDriveFile, null, Modifier.size(28.dp), colors.textSecondary)
-        }
-        Spacer(Modifier.height(14.dp))
-        KText(
-            name,
-            color = colors.textPrimary,
-            style = KnoxTheme.typography.title,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(4.dp))
-        val extension = info.extension.ifBlank { "FILE" }
-        KText(
-            "$extension · ${humanSize(info.size)} · ${info.mime}",
-            color = colors.textSecondary,
-            style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
-        )
-        if (info.binary) {
-            Spacer(Modifier.height(4.dp))
-            KText(
-                "This file can't be shown as text.",
-                color = colors.textSecondary,
-                style = KnoxTheme.typography.small,
-            )
-        }
-        Spacer(Modifier.height(18.dp))
-        Row {
-            KnoxButton("Share", onClick = onShare, filled = false)
-            Spacer(Modifier.width(8.dp))
-            KnoxButton("Save", onClick = onSave, filled = false)
-        }
-    }
-}
-
-private fun decodeSampled(file: File): ImageBitmap? = try {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(file.absolutePath, bounds)
-    var sample = 1
-    while (bounds.outWidth / sample > 2048 || bounds.outHeight / sample > 2048) {
-        sample *= 2
-    }
-    val options = BitmapFactory.Options().apply { inSampleSize = sample }
-    BitmapFactory.decodeFile(file.absolutePath, options)?.asImageBitmap()
-} catch (_: Throwable) {
-    null
-}
-
-private fun shareViewerFile(context: Context, file: File, mime: String) {
-    try {
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            file,
-        )
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mime.ifBlank { "application/octet-stream" }
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(
-            Intent.createChooser(intent, "Share file").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
-    } catch (_: Throwable) {
-        context.toast("Could not share file")
-    }
-}
-
-private fun humanSize(bytes: Long): String = when {
-    bytes < 1024 -> "$bytes B"
-    bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-    else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-}
-
 private fun middleEllipsis(name: String, max: Int): String =
     if (name.length <= max) name else name.take(max / 2) + "…" + name.takeLast(max / 2)
-
-private fun startEllipsis(value: String, max: Int): String =
-    if (value.length <= max) value else "…" + value.takeLast(max - 1)
 
 private fun Color.toArgb(): Int = android.graphics.Color.argb(
     (alpha * 255).toInt(),

@@ -111,14 +111,14 @@ object EditorLanguages {
         return languageScopes[language]
     }
 
-    fun languageFor(fileName: String): TextMateLanguage? {
+    fun languageFor(fileName: String, autoComplete: Boolean = false): TextMateLanguage? {
         val scope = scopeFor(fileName) ?: return null
         return runCatching {
             TextMateLanguage.create(
                 scope,
                 GrammarRegistry.getInstance(),
                 ThemeRegistry.getInstance(),
-                false,
+                autoComplete,
             )
         }.getOrNull()
     }
@@ -158,5 +158,8 @@ object EditorLanguages {
         scheme.setColor(EditorColorScheme.SELECTION_INSERT, accent)
         scheme.setColor(EditorColorScheme.SELECTION_HANDLE, accent)
         scheme.setColor(EditorColorScheme.LINE_DIVIDER, 0)
+        scheme.setColor(EditorColorScheme.PROBLEM_ERROR, 0xFFFF5C5C.toInt())
+        scheme.setColor(EditorColorScheme.PROBLEM_WARNING, 0xFFFBBF24.toInt())
+        scheme.setColor(EditorColorScheme.PROBLEM_TYPO, 0xFFFBBF24.toInt())
     }
 }

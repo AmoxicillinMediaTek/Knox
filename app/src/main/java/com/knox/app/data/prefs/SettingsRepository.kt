@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.knox.app.data.crypto.CryptoManager
 import com.knox.app.linux.ApkPackageManagerStatus
 import com.knox.app.linux.ApkSelfTestResult
 import kotlinx.coroutines.flow.Flow
@@ -25,8 +26,29 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import org.json.JSONObject
 
 enum class Appearance { SYSTEM, LIGHT, DARK }
+
+/** IDE auto-save mode. */
+enum class IdeAutoSave { OFF, ON_FOCUS_CHANGE, AFTER_2S }
+
+/** IDE-only settings stored in the same DataStore. */
+data class IdeSettings(
+    val autoSave: IdeAutoSave = IdeAutoSave.ON_FOCUS_CHANGE,
+    val tabWidth: Int = 4,
+    val showHidden: Boolean = true,
+    val indentGuides: Boolean = true,
+    val lineNumbers: Boolean = true,
+    val checkProblems: Boolean = true,
+)
+
+/** Stored Git credential for one https host. */
+data class GitCredential(
+    val host: String,
+    val username: String,
+    val token: String,
+)
 
 /** How much reasoning the model should spend on each request. */
 enum class ModelEffort {
@@ -169,7 +191,10 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
     produceMigrations = { _ -> listOf(InstructionsResetMigration) },
 )
 
-class SettingsRepository(private val context: Context) {
+class SettingsRepository(
+    private val context: Context,
+    private val crypto: CryptoManager? = null,
+) {
 
     private object Keys {
         val appearance = stringPreferencesKey("appearance")
@@ -198,6 +223,19 @@ class SettingsRepository(private val context: Context) {
         val dotprodFailed = booleanPreferencesKey("llama_dotprod_failed")
         val editorFontSize = floatPreferencesKey("editor_font_size")
         val editorWordWrap = booleanPreferencesKey("editor_word_wrap")
+        val ideLastProject = stringPreferencesKey("ideLastProject")
+        val ideOpenTabs = stringPreferencesKey("ideOpenTabs")
+        val ideSelectedRun = stringPreferencesKey("ideSelectedRun")
+        val ideExplorerState = stringPreferencesKey("ideExplorerState")
+        val ideAutoSave = stringPreferencesKey("ideAutoSave")
+        val ideTabWidth = intPreferencesKey("ideTabWidth")
+        val ideShowHidden = booleanPreferencesKey("ideShowHidden")
+        val ideIndentGuides = booleanPreferencesKey("ideIndentGuides")
+        val ideLineNumbers = booleanPreferencesKey("ideLineNumbers")
+        val ideCheckProblems = booleanPreferencesKey("ideCheckProblems")
+        val gitUserName = stringPreferencesKey("gitUserName")
+        val gitUserEmail = stringPreferencesKey("gitUserEmail")
+        val gitCredentialHosts = stringPreferencesKey("gitCredentialHosts")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -234,6 +272,151 @@ class SettingsRepository(private val context: Context) {
 
     val alpineSelfTest: Flow<ApkSelfTestResult> = context.settingsDataStore.data.map { prefs ->
         readSelfTest(prefs)
+    }
+
+    val ideSettings: Flow<IdeSettings> = context.settingsDataStore.data.map { prefs ->
+        IdeSettings(
+            autoSave = runCatching {
+                IdeAutoSave.valueOf(prefs[Keys.ideAutoSave] ?: IdeAutoSave.ON_FOCUS_CHANGE.name)
+            }.getOrDefault(IdeAutoSave.ON_FOCUS_CHANGE),
+            tabWidth = (prefs[Keys.ideTabWidth] ?: 4).let { if (it == 2 || it == 4 || it == 8) it else 4 },
+            showHidden = prefs[Keys.ideShowHidden] ?: true,
+            indentGuides = prefs[Keys.ideIndentGuides] ?: true,
+            lineNumbers = prefs[Keys.ideLineNumbers] ?: true,
+            checkProblems = prefs[Keys.ideCheckProblems] ?: true,
+        )
+    }
+
+    suspend fun readIdeSettings(): IdeSettings = ideSettings.first()
+
+    suspend fun setIdeAutoSave(value: IdeAutoSave) =
+        context.settingsDataStore.edit { it[Keys.ideAutoSave] = value.name }
+
+    suspend fun setIdeTabWidth(value: Int) =
+        context.settingsDataStore.edit { it[Keys.ideTabWidth] = if (value == 2 || value == 8) value else 4 }
+
+    suspend fun setIdeShowHidden(value: Boolean) =
+        context.settingsDataStore.edit { it[Keys.ideShowHidden] = value }
+
+    suspend fun setIdeIndentGuides(value: Boolean) =
+        context.settingsDataStore.edit { it[Keys.ideIndentGuides] = value }
+
+    suspend fun setIdeLineNumbers(value: Boolean) =
+        context.settingsDataStore.edit { it[Keys.ideLineNumbers] = value }
+
+    suspend fun setIdeCheckProblems(value: Boolean) =
+        context.settingsDataStore.edit { it[Keys.ideCheckProblems] = value }
+
+    suspend fun getIdeLastProject(): String? =
+        context.settingsDataStore.data.first()[Keys.ideLastProject]?.takeIf { it.isNotBlank() }
+
+    suspend fun setIdeLastProject(key: String?) = context.settingsDataStore.edit { prefs ->
+        if (key.isNullOrBlank()) prefs.remove(Keys.ideLastProject) else prefs[Keys.ideLastProject] = key
+    }
+
+    suspend fun getIdeOpenTabs(projectKey: String): String? {
+        val raw = context.settingsDataStore.data.first()[Keys.ideOpenTabs] ?: return null
+        return runCatching { JSONObject(raw).optString(projectKey, "").takeIf { it.isNotBlank() } }.getOrNull()
+    }
+
+    suspend fun setIdeOpenTabs(projectKey: String, sessionJson: String?) =
+        context.settingsDataStore.edit { prefs ->
+            val map = runCatching { JSONObject(prefs[Keys.ideOpenTabs] ?: "{}") }.getOrDefault(JSONObject())
+            if (sessionJson == null) map.remove(projectKey) else map.put(projectKey, sessionJson)
+            prefs[Keys.ideOpenTabs] = map.toString()
+        }
+
+    suspend fun getIdeExplorerState(projectKey: String): String? {
+        val raw = context.settingsDataStore.data.first()[Keys.ideExplorerState] ?: return null
+        return runCatching { JSONObject(raw).optString(projectKey, "").takeIf { it.isNotBlank() } }.getOrNull()
+    }
+
+    suspend fun setIdeExplorerState(projectKey: String, stateJson: String?) =
+        context.settingsDataStore.edit { prefs ->
+            val map = runCatching { JSONObject(prefs[Keys.ideExplorerState] ?: "{}") }.getOrDefault(JSONObject())
+            if (stateJson == null) map.remove(projectKey) else map.put(projectKey, stateJson)
+            prefs[Keys.ideExplorerState] = map.toString()
+        }
+
+    suspend fun getIdeSelectedRun(projectKey: String): Long? {
+        val raw = context.settingsDataStore.data.first()[Keys.ideSelectedRun] ?: return null
+        return runCatching { JSONObject(raw).optLong(projectKey, -1L).takeIf { it > 0L } }.getOrNull()
+    }
+
+    suspend fun setIdeSelectedRun(projectKey: String, configId: Long?) =
+        context.settingsDataStore.edit { prefs ->
+            val map = runCatching { JSONObject(prefs[Keys.ideSelectedRun] ?: "{}") }.getOrDefault(JSONObject())
+            if (configId == null || configId <= 0L) map.remove(projectKey) else map.put(projectKey, configId)
+            prefs[Keys.ideSelectedRun] = map.toString()
+        }
+
+    suspend fun getGitUserName(): String =
+        context.settingsDataStore.data.first()[Keys.gitUserName].orEmpty()
+
+    suspend fun getGitUserEmail(): String =
+        context.settingsDataStore.data.first()[Keys.gitUserEmail].orEmpty()
+
+    suspend fun setGitIdentity(name: String, email: String) =
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.gitUserName] = name.trim()
+            prefs[Keys.gitUserEmail] = email.trim()
+        }
+
+    private fun gitTokenKey(host: String) = stringPreferencesKey("gitToken_$host")
+    private fun gitUserKey(host: String) = stringPreferencesKey("gitUser_$host")
+
+    suspend fun saveGitCredential(host: String, username: String, token: String) {
+        val cleanHost = host.trim().lowercase()
+        if (cleanHost.isEmpty()) return
+        val cipher = crypto ?: return
+        val encrypted = cipher.encrypt(token)
+        if (encrypted.isEmpty()) return
+        context.settingsDataStore.edit { prefs ->
+            prefs[gitTokenKey(cleanHost)] = encrypted
+            prefs[gitUserKey(cleanHost)] = username.trim().ifBlank { "x-access-token" }
+            val hosts = prefs[Keys.gitCredentialHosts].orEmpty().toMutableSet()
+            hosts.add(cleanHost)
+            prefs[Keys.gitCredentialHosts] = hosts
+        }
+    }
+
+    suspend fun getGitCredential(host: String): GitCredential? {
+        val cleanHost = host.trim().lowercase()
+        if (cleanHost.isEmpty()) return null
+        val prefs = context.settingsDataStore.data.first()
+        val encrypted = prefs[gitTokenKey(cleanHost)] ?: return null
+        val token = crypto?.decrypt(encrypted).orEmpty()
+        if (token.isEmpty()) return null
+        val username = prefs[gitUserKey(cleanHost)]?.takeIf { it.isNotBlank() } ?: "x-access-token"
+        return GitCredential(cleanHost, username, token)
+    }
+
+    suspend fun hasGitCredential(host: String): Boolean {
+        val cleanHost = host.trim().lowercase()
+        if (cleanHost.isEmpty()) return false
+        return context.settingsDataStore.data.first()[gitTokenKey(cleanHost)] != null
+    }
+
+    suspend fun removeGitCredential(host: String) {
+        val cleanHost = host.trim().lowercase()
+        if (cleanHost.isEmpty()) return
+        context.settingsDataStore.edit { prefs ->
+            prefs.remove(gitTokenKey(cleanHost))
+            prefs.remove(gitUserKey(cleanHost))
+            prefs[Keys.gitCredentialHosts] = prefs[Keys.gitCredentialHosts].orEmpty() - cleanHost
+        }
+    }
+
+    suspend fun gitCredentialHosts(): List<String> =
+        context.settingsDataStore.data.first()[Keys.gitCredentialHosts].orEmpty().sorted()
+
+    /** All stored tokens, only for scrubbing them out of error messages. */
+    suspend fun gitStoredTokens(): List<String> {
+        val prefs = context.settingsDataStore.data.first()
+        val cipher = crypto ?: return emptyList()
+        return prefs[Keys.gitCredentialHosts].orEmpty().mapNotNull { host ->
+            prefs[gitTokenKey(host)]?.let { encrypted -> cipher.decrypt(encrypted).takeIf { it.isNotEmpty() } }
+        }
     }
 
     suspend fun setAppearance(value: Appearance) =

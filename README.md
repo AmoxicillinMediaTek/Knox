@@ -38,6 +38,11 @@ over SSE, renders Markdown, and keeps everything on device.
   clear cached models), Language, Appearance (System/Light/Dark), Font size
   (0.85x-1.3x with live preview) and Personalization (system prompt,
   temperature, max tokens).
+- **Mobile IDE**: the folder button next to **New chat** opens a full-screen
+  IDE with a file explorer, tabbed sora-editor with syntax highlighting and
+  gutter diagnostics, a Git tab (JGit over HTTPS with access tokens), run
+  configurations on Alpine with a read-only output panel, find in files and a
+  project switcher. No terminal, no SSH.
 
 API keys are encrypted with an AES-256-GCM key held in the Android Keystore
 before they are stored in Room.
@@ -211,6 +216,57 @@ At runtime Knox starts `llama-server` as a child process on `127.0.0.1` with a
 random per-session API key and talks to it over its OpenAI-compatible API. The
 model file stays in the app's private storage and no prompt or response leaves
 the phone.
+
+## IDE
+
+The folder button next to **New chat** opens a mobile IDE in a full-screen
+Compose page. It has an explorer drawer (opened over the editor), an editor
+with tabs and a status bar, a Git tab, run configurations with a read-only
+output panel, and a project switcher.
+
+- **Projects**: every chat has its own workspace under
+  `filesDir/workspaces/<dir>`. Standalone projects live under
+  `filesDir/projects/<dir>`. A chat can be bound to a standalone project; it
+  then uses that folder as `/workspace` for the AI tools. Deleting a chat or
+  "Delete all workspaces" never deletes a standalone project folder.
+- **Editor**: one shared sora-editor view (`KnoxCodeEditor`) with TextMate
+  syntax highlighting, line numbers, current-line highlight, indent guides,
+  bracket matching, auto-close/auto-indent, pinch zoom and optional keyword
+  completion. Tabs keep their own `Content` object (text, undo stack and
+  cursor). The viewer's atomic saver is shared: UTF-8, CRLF/BOM kept, temp file
+  plus rename, and a changed-on-disk check.
+- **Diagnostics**: cheap built-in checks, not a language server. JSON, XML,
+  YAML indentation, merge-conflict markers and conservative bracket balancing
+  run after a 600 ms pause; run output is also parsed for `path:line:col`
+  problems and Python tracebacks. Problems appear as left-gutter markers and
+  wavy underlines, with a Problems sheet grouped by file.
+- **Runs** need Alpine Linux (Settings > Linux (Alpine)). Commands run through
+  the existing PRoot launcher with the project root mounted at `/workspace`.
+  The output panel is read-only (stdout/stderr only); there is no terminal,
+  stdin or interactive shell. Runs continue in the application scope while the
+  IDE page is left, as long as the app process lives.
+- **Git** uses JGit. Only HTTPS remotes with access tokens are supported; SSH
+  (`ssh://`/`git@`) is rejected. There are no submodules, Git LFS or hooks.
+  Tokens are encrypted with the Android Keystore, never written to a remote URL
+  or Git config, never logged, and only used for the host they were saved for.
+  Status refresh has a 15 s limit, commit history is paged, and diffs reuse the
+  existing `LineDiff`/`DiffView`. JGit 5.13 does not expose a shallow-clone
+  depth option; the clone sheet's "Shallow clone" switch is shown but the
+  pinned JGit version performs a normal clone.
+- **Find in files** walks the project off the main thread, skipping `.git`,
+  build folders and binary/large files, and caps results at 500.
+- **Data**: the Room schema gained `projects`, `run_configs` and a nullable
+  `chats.projectId` through an additive migration. DataStore holds the last
+  project, session tabs, selected run, IDE settings and the Git identity. The
+  existing `editorFontSize`/`editorWordWrap` keys are shared with the viewer.
+
+### IDE third-party items
+
+- **JGit** `5.13.5.202508271544-r` (`org.eclipse.jgit:org.eclipse.jgit`),
+  Eclipse Distribution License 1.0 (EDL-1.0), Java 8 build.
+- **slf4j-nop** `1.7.36` (`org.slf4j:slf4j-nop`), MIT, used to silence JGit
+  logging.
+- sora-editor and the TextMate assets are listed above.
 
 ## Local models
 

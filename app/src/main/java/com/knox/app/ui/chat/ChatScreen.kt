@@ -42,18 +42,23 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AddComment
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,7 +69,9 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -113,8 +120,10 @@ import com.knox.app.vm.StreamingSnapshot
 import com.knox.app.vm.StreamingState
 import com.knox.app.vm.TurnActivity
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private data class ScrollButtonMetrics(
@@ -135,6 +144,7 @@ fun ChatScreen(
     onOpenThirdPartyProviders: () -> Unit,
     onOpenLocalModels: () -> Unit,
     onOpenFile: (chatId: Long, path: String) -> Unit,
+    onOpenIde: (chatId: Long?, path: String?, line: Int?) -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val context = LocalContext.current
@@ -158,6 +168,16 @@ fun ChatScreen(
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
     val memoryWarning by viewModel.memoryWarning.collectAsStateWithLifecycle()
     val hasSomethingToCompact by viewModel.hasSomethingToCompact.collectAsStateWithLifecycle()
+    val pendingReturn by container.ideBridge.pending.collectAsStateWithLifecycle()
+    val pendingProjectId by viewModel.pendingProjectId.collectAsStateWithLifecycle()
+    val pendingProjectName by produceState<String?>(null, pendingProjectId) {
+        value = pendingProjectId?.let { id ->
+            withContext(Dispatchers.IO) { container.database.projectDao().getById(id)?.name }
+        }
+    }
+    val composerFocus = remember { FocusRequester() }
+    var composerFocusTick by remember { mutableIntStateOf(0) }
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     val loadToolMeta: suspend (Long) -> String? = remember(container.chatRepository) {
         { id -> container.chatRepository.getToolMeta(id) }
@@ -188,6 +208,28 @@ fun ChatScreen(
     var renameChat by remember { mutableStateOf<ChatEntity?>(null) }
     var deleteChatTarget by remember { mutableStateOf<ChatEntity?>(null) }
     var regenerateTarget by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(pendingReturn) {
+        val request = pendingReturn ?: return@LaunchedEffect
+        if (request.chatId != null) {
+            viewModel.selectChat(request.chatId)
+        } else if (request.newProjectId != null) {
+            viewModel.newChatForProject(request.newProjectId)
+        }
+        val prefill = request.prefill
+        if (prefill != null && input.isEmpty()) {
+            input = prefill
+            composerFocusTick++
+        }
+        container.ideBridge.consume()
+    }
+    LaunchedEffect(composerFocusTick) {
+        if (composerFocusTick > 0) {
+            runCatching { composerFocus.requestFocus() }
+            keyboardController?.show()
+        }
+    }
+
 
     val listState = rememberLazyListState()
     val thinkingStates = remember { mutableStateMapOf<Long, ThinkingAccordionState>() }
@@ -410,6 +452,9 @@ fun ChatScreen(
         }
     }
 
+    CompositionLocalProvider(
+        LocalOpenInIde provides { chatId, path, line -> onOpenIde(chatId, path, line) },
+    ) {
     Box(Modifier.fillMaxSize().background(colors.background)) {
         Box(
             Modifier
@@ -423,6 +468,7 @@ fun ChatScreen(
             ) {
                 ChatTopBar(
                     onMenu = drawerOpen,
+                    onOpenIde = { onOpenIde(activeChatId, null, null) },
                     onNewChat = {
                         editingMessage = null
                         input = ""
@@ -468,6 +514,8 @@ fun ChatScreen(
                         onDownloadAlpine = installAlpine,
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
+                        projectName = pendingProjectName,
+                        onClearProject = { viewModel.clearPendingProject() },
                         loadToolMeta = loadToolMeta,
                         ensureMetaSummary = ensureMetaSummary,
                     )
@@ -490,6 +538,7 @@ fun ChatScreen(
                     sendEnabled = sendEnabled,
                     onSend = doSend,
                     onStop = viewModel::stop,
+                    focusRequester = composerFocus,
                 )
             }
         }
@@ -728,6 +777,7 @@ fun ChatScreen(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -762,7 +812,7 @@ private fun ExitDialogButton(
 }
 
 @Composable
-private fun ChatTopBar(onMenu: () -> Unit, onNewChat: () -> Unit) {
+private fun ChatTopBar(onMenu: () -> Unit, onOpenIde: () -> Unit, onNewChat: () -> Unit) {
     val colors = KnoxTheme.colors
     Box(
         Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp),
@@ -778,15 +828,34 @@ private fun ChatTopBar(onMenu: () -> Unit, onNewChat: () -> Unit) {
         ) {
             KnoxIcon(painterResource(R.drawable.ic_menu), "Open menu", Modifier.size(22.dp), colors.textPrimary)
         }
-        KnoxIconButton(
-            imageVector = Icons.Outlined.AddComment,
-            contentDescription = "New chat",
-            onClick = onNewChat,
-            modifier = Modifier.align(Alignment.CenterEnd),
-            tint = colors.textPrimary,
-            size = 40.dp,
-            iconSize = 22.dp,
-        )
+        Row(
+            Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            KnoxIconButton(
+                imageVector = Icons.Outlined.FolderOpen,
+                contentDescription = "Open code workspace",
+                onClick = onOpenIde,
+                modifier = Modifier.semantics {
+                    role = Role.Button
+                    contentDescription = "Open code workspace"
+                },
+                tint = colors.textPrimary,
+                background = colors.surface,
+                borderColor = colors.border,
+                size = 40.dp,
+                iconSize = 22.dp,
+            )
+            Spacer(Modifier.width(8.dp))
+            KnoxIconButton(
+                imageVector = Icons.Outlined.AddComment,
+                contentDescription = "New chat",
+                onClick = onNewChat,
+                tint = colors.textPrimary,
+                size = 40.dp,
+                iconSize = 22.dp,
+            )
+        }
     }
 }
 
@@ -818,6 +887,8 @@ private fun MessageList(
     onOpenFile: (String) -> Unit,
     onDownloadAlpine: () -> Unit,
     onOpenLocalModels: () -> Unit,
+    projectName: String?,
+    onClearProject: () -> Unit,
     loadToolMeta: suspend (Long) -> String?,
     ensureMetaSummary: suspend (Long) -> String?,
 ) {
@@ -854,7 +925,12 @@ private fun MessageList(
         if (showEmpty) {
             item(key = "empty", contentType = 5) {
                 Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
-                    EmptyState(noProviders = noProviders, onAddProvider = onOpenProviders)
+                    EmptyState(
+                        noProviders = noProviders,
+                        onAddProvider = onOpenProviders,
+                        projectName = projectName,
+                        onClearProject = onClearProject,
+                    )
                 }
             }
         }
@@ -894,6 +970,8 @@ private fun MessageList(
                         onDownloadAlpine = onDownloadAlpine,
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
+                        projectName = pendingProjectName,
+                        onClearProject = { viewModel.clearPendingProject() },
                         loadToolMeta = loadToolMeta,
                         ensureMetaSummary = ensureMetaSummary,
                     )
@@ -989,7 +1067,12 @@ private fun ScrollToBottomButton(
 }
 
 @Composable
-private fun EmptyState(noProviders: Boolean, onAddProvider: () -> Unit) {
+private fun EmptyState(
+    noProviders: Boolean,
+    onAddProvider: () -> Unit,
+    projectName: String?,
+    onClearProject: () -> Unit,
+) {
     val colors = KnoxTheme.colors
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -998,6 +1081,26 @@ private fun EmptyState(noProviders: Boolean, onAddProvider: () -> Unit) {
         KnoxIcon(painterResource(R.drawable.ic_knox_mark), "Knox", Modifier.size(64.dp), colors.accent)
         Spacer(Modifier.height(20.dp))
         KText("Hi. How can I help?", style = KnoxTheme.typography.greeting)
+        if (projectName != null) {
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                KText(
+                    "Project: $projectName",
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.small,
+                )
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .clickable { onClearProject() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    KnoxIcon(Icons.Outlined.Close, "Remove project", Modifier.size(13.dp), colors.textSecondary)
+                }
+            }
+        }
         if (noProviders) {
             Spacer(Modifier.height(24.dp))
             KnoxButton("Set up a model", onClick = onAddProvider, leading = Icons.Outlined.Add)

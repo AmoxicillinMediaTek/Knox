@@ -17,6 +17,8 @@ materialIcons = "1.7.8"
 commonsCompress = "1.28.0"
 jsoup = "1.24.1"
 soraEditor = "0.23.6"
+jgit = "5.13.5.202508271544-r"
+slf4j = "1.7.36"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -42,6 +44,8 @@ jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
 sora-editor-bom = { group = "io.github.Rosemoe.sora-editor", name = "bom", version.ref = "soraEditor" }
 sora-editor = { group = "io.github.Rosemoe.sora-editor", name = "editor" }
 sora-editor-language-textmate = { group = "io.github.Rosemoe.sora-editor", name = "language-textmate" }
+jgit = { group = "org.eclipse.jgit", name = "org.eclipse.jgit", version.ref = "jgit" }
+slf4j-nop = { group = "org.slf4j", name = "slf4j-nop", version.ref = "slf4j" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

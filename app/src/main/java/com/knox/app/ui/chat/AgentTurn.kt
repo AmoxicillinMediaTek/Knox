@@ -87,7 +87,9 @@ import com.knox.app.tools.LineDiff
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxButton
+import com.knox.app.ui.components.FollowEndBlock
 import com.knox.app.ui.components.KnoxIcon
+import com.knox.app.ide.FileIcon
 import com.knox.app.ui.components.KnoxSpinner
 import com.knox.app.ui.components.ShimmerText
 import com.knox.app.ui.markdown.MarkdownText
@@ -799,6 +801,27 @@ private fun DiffBody(
                     )
                 }
                 Spacer(Modifier.width(4.dp))
+                val openInIde = LocalOpenInIde.current
+                if (openInIde != null) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(colors.accentChipBg)
+                            .border(1.dp, colors.accent, RoundedCornerShape(50))
+                            .clickable { openInIde(chatId, path, null) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        KText(
+                            "IDE",
+                            color = colors.accent,
+                            style = KnoxTheme.typography.small.copy(
+                                fontSize = scaledSp(12f),
+                                fontWeight = FontWeight.Bold,
+                            ),
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
             }
             Box(
                 Modifier
@@ -840,101 +863,12 @@ private fun toolPath(call: ToolCallInfo): String =
  */
 @Composable
 private fun BashConsole(command: String, output: String, running: Boolean) {
-    val colors = KnoxTheme.colors
-    val vertical = rememberScrollState()
-    val horizontal = rememberScrollState()
-    var follow by remember { mutableStateOf(true) }
-    var dragging by remember { mutableStateOf(false) }
-    val threshold = with(LocalDensity.current) { 24.dp.toPx() }
-
-    LaunchedEffect(vertical) {
-        vertical.interactionSource.interactions.collect { interaction ->
-            when (interaction) {
-                is DragInteraction.Start -> dragging = true
-                is DragInteraction.Stop, is DragInteraction.Cancel -> dragging = false
-            }
-        }
-    }
-    LaunchedEffect(vertical, dragging, threshold) {
-        snapshotFlow { vertical.value to vertical.maxValue }.collect { (value, max) ->
-            val distance = (max - value).coerceAtLeast(0)
-            if (max > 0 && distance <= threshold) {
-                follow = true
-            } else if (dragging) {
-                follow = false
-            }
-        }
-    }
-    // The only code that scrolls this block. The jump button only turns follow
-    // on; this effect then scrolls to the new end once.
-    LaunchedEffect(vertical, horizontal, follow, running) {
-        if (!follow) return@LaunchedEffect
-        snapshotFlow { vertical.maxValue }
-            .conflate()
-            .collect { max ->
-                if (max <= 0 || vertical.isScrollInProgress) return@collect
-                withFrameNanos { }
-                if (vertical.isScrollInProgress) return@collect
-                vertical.scrollTo(max)
-                horizontal.scrollTo(0)
-            }
-    }
-
-    Box(Modifier.fillMaxWidth()) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = 240.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF1C1C1C))
-                .horizontalScroll(horizontal),
-        ) {
-            Column(
-                Modifier
-                    .verticalScroll(vertical)
-                    .padding(10.dp),
-            ) {
-                BasicText(
-                    text = "$ " + command,
-                    style = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = colors.textSecondary,
-                    ),
-                    softWrap = false,
-                )
-                if (output.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    BasicText(
-                        text = output,
-                        style = TextStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            color = colors.textPrimary,
-                        ),
-                        softWrap = false,
-                    )
-                }
-            }
-        }
-        if (!follow && running) {
-            Box(
-                Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(8.dp)
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(Color(0xFF262626))
-                    .border(1.dp, Color(0xFF333333), RoundedCornerShape(50))
-                    .clickable {
-                        follow = true
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                KnoxIcon(Icons.Outlined.ArrowDownward, "Jump to end", Modifier.size(18.dp), Color.White)
-            }
-        }
-    }
+    FollowEndBlock(
+        text = output,
+        running = running,
+        maxHeight = 240.dp,
+        header = "$ $command",
+    )
 }
 
 /* ------------------------------------------------------------- web search */
@@ -1310,7 +1244,7 @@ private fun FileCard(chatId: Long, path: String, onOpen: () -> Unit) {
             Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(colors.settingsCard),
             contentAlignment = Alignment.Center,
         ) {
-            KnoxIcon(fileKindIcon(kind), null, Modifier.size(22.dp), colors.textSecondary)
+            FileIcon(name = name, isDirectory = false, expanded = false, size = 26.dp)
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -1369,7 +1303,7 @@ internal fun FileSkeletonCard(path: String) {
             Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(colors.settingsCard),
             contentAlignment = Alignment.Center,
         ) {
-            KnoxIcon(fileKindIcon(FileTypes.kind(name)), null, Modifier.size(22.dp), colors.textSecondary)
+            FileIcon(name = name, isDirectory = false, expanded = false, size = 26.dp)
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {

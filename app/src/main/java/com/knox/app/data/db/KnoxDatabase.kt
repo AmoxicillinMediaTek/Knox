@@ -14,8 +14,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ProviderEntity::class,
         ModelEntity::class,
         LocalModelEntity::class,
+        ProjectEntity::class,
+        RunConfigEntity::class,
     ],
-    version = 8,
+    version = 9,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -24,6 +26,8 @@ abstract class KnoxDatabase : RoomDatabase() {
     abstract fun providerDao(): ProviderDao
     abstract fun modelDao(): ModelDao
     abstract fun localModelDao(): LocalModelDao
+    abstract fun projectDao(): ProjectDao
+    abstract fun runConfigDao(): RunConfigDao
 
     companion object {
         /** Adds the isCustom flag to models without touching existing rows. */
@@ -116,6 +120,40 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds standalone IDE projects, run configurations and the chat project link. */
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `projects` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `dirName` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `lastOpenedAt` INTEGER NOT NULL
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `run_configs` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `projectKey` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `templateType` TEXT NOT NULL,
+                        `command` TEXT NOT NULL,
+                        `workingDir` TEXT NOT NULL,
+                        `envJson` TEXT NOT NULL,
+                        `timeoutSeconds` INTEGER NOT NULL,
+                        `saveAllBeforeRun` INTEGER NOT NULL,
+                        `parseProblems` INTEGER NOT NULL,
+                        `sortOrder` INTEGER NOT NULL
+                    )""".trimIndent(),
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_run_configs_projectKey` ON `run_configs` (`projectKey`)",
+                )
+                db.execSQL("ALTER TABLE chats ADD COLUMN projectId INTEGER")
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
@@ -128,6 +166,7 @@ abstract class KnoxDatabase : RoomDatabase() {
             MIGRATION_5_6,
             MIGRATION_6_7,
             MIGRATION_7_8,
+            MIGRATION_8_9,
         ).build()
     }
 }

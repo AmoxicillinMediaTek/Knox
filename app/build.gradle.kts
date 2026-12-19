@@ -74,6 +74,15 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += listOf(
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "*.SF",
+                "*.DSA",
+                "*.RSA",
+                "META-INF/INDEX.LIST",
+            )
         }
         jniLibs {
             useLegacyPackaging = true
@@ -115,4 +124,7 @@ dependencies {
     implementation(platform(libs.sora.editor.bom))
     implementation(libs.sora.editor)
     implementation(libs.sora.editor.language.textmate)
+
+    implementation(libs.jgit)
+    implementation(libs.slf4j.nop)
 }

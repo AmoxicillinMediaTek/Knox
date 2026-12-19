@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.knox.app.data.prefs.SettingsRepository
+import com.knox.app.util.AtomicTextFile
 import com.knox.app.util.FileTypes
 import com.knox.app.util.SniffKind
 import com.knox.app.workspace.WorkspaceFiles
@@ -180,7 +181,7 @@ class FileViewerViewModel(
                 }
 
                 else -> {
-                    val decoded = runCatching { decodeText(file) }.getOrNull()
+                    val decoded = runCatching { AtomicTextFile.decode(file.readBytes()) }.getOrNull()
                     if (decoded == null) {
                         _state.update {
                             it.copy(
@@ -305,8 +306,8 @@ class FileViewerViewModel(
                     _conflict.value = true
                     return@withContext
                 }
-                val bytes = encodeForDisk(text)
-                val saved = runCatching { writeAtomically(file, bytes) }
+                val bytes = AtomicTextFile.encode(text, hasBom, hadCrlf)
+                val saved = runCatching { AtomicTextFile.writeAtomically(file, bytes) }
                 if (saved.isSuccess) {
                     lastModified = file.lastModified()
                     lastSize = file.length()
@@ -332,44 +333,6 @@ class FileViewerViewModel(
                 }
             }
         }
-    }
-
-    private fun encodeForDisk(text: String): ByteArray {
-        var value = text.replace("\r\n", "\n").replace('\r', '\n')
-        if (hadCrlf) value = value.replace("\n", "\r\n")
-        val body = value.toByteArray(Charsets.UTF_8)
-        if (!hasBom) return body
-        val withBom = ByteArray(body.size + 3)
-        withBom[0] = 0xEF.toByte()
-        withBom[1] = 0xBB.toByte()
-        withBom[2] = 0xBF.toByte()
-        body.copyInto(withBom, destinationOffset = 3)
-        return withBom
-    }
-
-    private fun writeAtomically(file: File, bytes: ByteArray) {
-        val parent = file.parentFile ?: error("The file has no parent folder.")
-        val temp = File(parent, ".${file.name}.knox-tmp")
-        try {
-            temp.delete()
-            temp.writeBytes(bytes)
-            if (!temp.renameTo(file)) error("Could not replace the file.")
-        } finally {
-            if (temp.exists()) temp.delete()
-        }
-    }
-
-    private data class DecodedText(val text: String, val bom: Boolean, val crlf: Boolean)
-
-    private fun decodeText(file: File): DecodedText {
-        val bytes = file.readBytes()
-        val bom = bytes.size >= 3 &&
-            bytes[0] == 0xEF.toByte() &&
-            bytes[1] == 0xBB.toByte() &&
-            bytes[2] == 0xBF.toByte()
-        val start = if (bom) 3 else 0
-        val text = String(bytes, start, bytes.size - start, Charsets.UTF_8)
-        return DecodedText(text = text, bom = bom, crlf = text.contains("\r\n"))
     }
 
     private fun displayPath(path: String): String {

@@ -24,6 +24,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.knox.app.AppContainer
+import com.knox.app.ide.IdeScreen
 import com.knox.app.ui.chat.ChatScreen
 import com.knox.app.ui.settings.AlpineScreen
 import com.knox.app.ui.settings.AppearanceScreen
@@ -37,6 +38,7 @@ import com.knox.app.ui.settings.SettingsScreen
 import com.knox.app.ui.settings.ThirdPartyProvidersScreen
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.viewer.FileViewerScreen
+import com.knox.app.workspace.WorkspaceRef
 
 private const val FADE_MS = 150
 private const val TAG = "KnoxNav"
@@ -102,6 +104,23 @@ fun KnoxNavHost(
         }
     }
 
+    // Builds the optional IDE route arguments; only navigates while RESUMED.
+    val openIde: (Long?, String?, Int?) -> Unit = remember(navController) {
+        { chatId, path, line ->
+            val entry = navController.currentBackStackEntry
+            if (entry?.lifecycle?.currentState == Lifecycle.State.RESUMED) {
+                val params = buildList {
+                    val chat = chatId?.takeIf { it > 0L }
+                    if (chat != null) add("project=" + Uri.encode("chat:$chat"))
+                    path?.takeIf { it.isNotBlank() }?.let { add("open=" + Uri.encode(it)) }
+                    line?.takeIf { it > 0 }?.let { add("line=$it") }
+                }
+                val route = if (params.isEmpty()) "ide" else "ide?" + params.joinToString("&")
+                navController.navigate(route) { launchSingleTop = true }
+            }
+        }
+    }
+
     NavHost(
         navController = navController,
         startDestination = ROUTE_CHAT,
@@ -134,6 +153,45 @@ fun KnoxNavHost(
                     }
                 },
                 onOpenFile = openViewer,
+                onOpenIde = openIde,
+            )
+        }
+        composable(
+            route = "ide?project={project}&open={open}&line={line}",
+            arguments = listOf(
+                navArgument("project") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+                navArgument("open") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+                navArgument("line") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
+            ),
+        ) { entry ->
+            // Navigation decodes query arguments exactly once, so the values
+            // are used as they arrive: decoding again would corrupt a path
+            // that contains a percent sign.
+            val project = WorkspaceRef.parse(entry.arguments?.getString("project"))?.key
+            val open = entry.arguments?.getString("open")
+                ?.takeIf { it.isNotBlank() && it.length <= 1024 && it.indexOf('\u0000') < 0 }
+            val line = entry.arguments?.getString("line")?.toIntOrNull()?.takeIf { it > 0 }
+            IdeScreen(
+                container = container,
+                projectKey = project,
+                openPath = open,
+                line = line,
+                onBack = { safePop(navController) },
+                onOpenAlpineSettings = {
+                    navController.navigate("$ROUTE_SETTINGS/linux") { launchSingleTop = true }
+                },
             )
         }
         composable(
@@ -151,6 +209,7 @@ fun KnoxNavHost(
                 chatId = chatId,
                 path = path,
                 onBack = { safePop(navController) },
+                onOpenIde = { openIde(chatId, path, null) },
             )
         }
         composable(ROUTE_SETTINGS) {

@@ -27,6 +27,8 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -52,6 +54,7 @@ fun Composer(
     sendEnabled: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
+    focusRequester: FocusRequester? = null,
 ) {
     val colors = KnoxTheme.colors
     Column(
@@ -81,7 +84,10 @@ fun Composer(
         BasicTextField(
             value = input,
             onValueChange = onInputChange,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 24.dp)
+                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             textStyle = KnoxTheme.typography.body.copy(color = colors.textPrimary),
             cursorBrush = SolidColor(colors.accent),
             maxLines = 6,

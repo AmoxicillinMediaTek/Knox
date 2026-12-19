@@ -23,6 +23,11 @@ import com.knox.app.data.repo.ProviderRepository
 import com.knox.app.linux.AlpineManager
 import com.knox.app.linux.AlpineShell
 import com.knox.app.linux.ProotLauncher
+import com.knox.app.ide.IdeBridge
+import com.knox.app.ide.IdeViewModel
+import com.knox.app.ide.IdeRunManager
+import com.knox.app.ide.ProjectStore
+import com.knox.app.ide.git.IdeGit
 import com.knox.app.tools.WebFetchClient
 import com.knox.app.tools.WebSearchClient
 import com.knox.app.vm.ChatViewModel
@@ -42,11 +47,11 @@ import java.util.concurrent.TimeUnit
 
 class AppContainer(context: Context) {
 
-    private val appContext = context.applicationContext
+    val appContext: Context = context.applicationContext
 
     val database: KnoxDatabase = KnoxDatabase.build(appContext)
     val crypto: CryptoManager = CryptoManager()
-    val settingsRepository: SettingsRepository = SettingsRepository(appContext)
+    val settingsRepository: SettingsRepository = SettingsRepository(appContext, crypto)
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val workspaceManager: WorkspaceManager = WorkspaceManager(appContext)
@@ -102,8 +107,15 @@ class AppContainer(context: Context) {
             llamaManager,
         )
 
+    val projectStore: ProjectStore =
+        ProjectStore(appContext, database.projectDao(), database.chatDao(), database.runConfigDao())
+    val ideGit: IdeGit = IdeGit(appContext, settingsRepository, projectStore, appScope)
+    val ideRunManager: IdeRunManager =
+        IdeRunManager(appContext, appScope, settingsRepository, alpineManager, prootLauncher)
+    val ideBridge: IdeBridge = IdeBridge()
+
     init {
-        WorkspaceFiles.init(workspaceManager, database.chatDao())
+        WorkspaceFiles.init(workspaceManager, database.chatDao(), database.projectDao(), File(appContext.filesDir, "projects"))
         // A compaction cannot survive the process; show it as failed on start.
         appScope.launch { database.messageDao().failRunningCompactions() }
         appScope.launch {
@@ -129,6 +141,7 @@ class AppContainer(context: Context) {
                 webFetchClient,
                 localModelRepository,
                 llamaManager,
+                ideRunManager,
             ) as T
     }
 
@@ -147,7 +160,17 @@ class AppContainer(context: Context) {
     val settingsViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            SettingsViewModel(settingsRepository, chatRepository, providerRepository, workspaceManager) as T
+            SettingsViewModel(settingsRepository, chatRepository, providerRepository, workspaceManager, ideRunManager) as T
+    }
+
+    fun ideViewModelFactory(
+        projectKey: String?,
+        openPath: String?,
+        line: Int?,
+    ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            IdeViewModel(this@AppContainer, projectKey, openPath, line) as T
     }
 }
 
