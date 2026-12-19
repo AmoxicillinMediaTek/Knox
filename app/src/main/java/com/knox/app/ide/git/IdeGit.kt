@@ -274,9 +274,9 @@ class IdeGit(
 
     private suspend fun monitor(task: String): ProgressMonitor {
         val job = currentCoroutineContext()[Job]
-        return JobProgressMonitor(job) { title, fraction ->
+        return JobProgressMonitor(job, onProgress = { title, fraction ->
             _progress.value = GitProgress(title.ifBlank { task }, fraction)
-        }
+        })
     }
 
     suspend fun branches(repository: Repository): List<GitBranchUi> = withContext(Dispatchers.IO) {
@@ -795,11 +795,14 @@ class IdeGit(
                 val credentials = effectiveToken?.takeIf { it.isNotBlank() }?.let {
                     UsernamePasswordCredentialsProvider(username, it)
                 }
-                val monitor = JobProgressMonitor(currentCoroutineContext()[Job]) { title, fraction ->
-                    _cloneState.update {
-                        it.copy(task = title.ifBlank { "Cloning…" }, fraction = fraction)
-                    }
-                }
+                val monitor = JobProgressMonitor(
+                    currentCoroutineContext()[Job],
+                    onProgress = { title, fraction ->
+                        _cloneState.update {
+                            it.copy(task = title.ifBlank { "Cloning…" }, fraction = fraction)
+                        }
+                    },
+                )
                 val git = Git.cloneRepository()
                     .setURI(url.trim())
                     .setDirectory(dir)

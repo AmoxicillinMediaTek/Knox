@@ -28,7 +28,7 @@ object GitEnvironment {
                     setPackedGitLimit(8L * 1024L * 1024L)
                     setPackedGitWindowSize(128 * 1024)
                     setPackedGitMMAP(false)
-                    setStreamFileThreshold(5 * 1024L * 1024L)
+                    setStreamFileThreshold(5 * 1024 * 1024)
                 }
                 WindowCache.reconfigure(config)
             }

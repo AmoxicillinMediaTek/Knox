@@ -235,7 +235,7 @@ class SettingsRepository(
         val ideCheckProblems = booleanPreferencesKey("ideCheckProblems")
         val gitUserName = stringPreferencesKey("gitUserName")
         val gitUserEmail = stringPreferencesKey("gitUserEmail")
-        val gitCredentialHosts = stringPreferencesKey("gitCredentialHosts")
+        val gitCredentialHosts = stringSetPreferencesKey("gitCredentialHosts")
     }
 
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->

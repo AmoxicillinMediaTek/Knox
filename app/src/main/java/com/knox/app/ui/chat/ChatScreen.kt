@@ -74,6 +74,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -970,8 +971,6 @@ private fun MessageList(
                         onDownloadAlpine = onDownloadAlpine,
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
-                        projectName = pendingProjectName,
-                        onClearProject = { viewModel.clearPendingProject() },
                         loadToolMeta = loadToolMeta,
                         ensureMetaSummary = ensureMetaSummary,
                     )

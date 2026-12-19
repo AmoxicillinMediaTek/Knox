@@ -174,7 +174,11 @@ fun IdeScreen(
         factory = factory,
     )
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val appSettings by container.settingsRepository.settings.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val appSettings by container.settingsRepository.settings.collectAsStateWithLifecycle(
+        initialValue = AppSettings(),
+        lifecycle = lifecycleOwner.lifecycle,
+    )
     val colors = KnoxTheme.colors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -183,7 +187,6 @@ fun IdeScreen(
     val focusManager = LocalFocusManager.current
     val light = colors.background.luminance() > 0.5f
     val compactTopBar = LocalConfiguration.current.screenWidthDp < 400
-    val lifecycleOwner = LocalLifecycleOwner.current
     val drawerState = remember { KnoxDrawerState() }
 
     var editor by remember { mutableStateOf<KnoxSoraEditor?>(null) }
@@ -489,6 +492,7 @@ fun IdeScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
         val measured = maxWidth > 0.dp
+        val screenHeight = maxHeight
         val drawerWidth = if (measured) {
             (maxWidth * 0.72f).coerceIn(280.dp, 360.dp)
         } else {
@@ -547,7 +551,7 @@ fun IdeScreen(
                     activeId = state.activeTabId,
                     light = light,
                     onActivate = { tab ->
-                        drawerState.snapClosed()
+                        scope.launch { drawerState.snapClosed() }
                         viewModel.activateTab(tab.id, editor?.offsetX ?: 0, editor?.offsetY ?: 0)
                     },
                     onClose = { tab ->
@@ -555,7 +559,8 @@ fun IdeScreen(
                     },
                     onLongPress = { tabMenuTarget = it },
                 )
-                if (state.notice != null) {
+                val notice = state.notice
+                if (notice != null) {
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -564,7 +569,7 @@ fun IdeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         KText(
-                            state.notice,
+                            notice,
                             color = Color(0xFFF59E0B),
                             style = KnoxTheme.typography.small.copy(fontSize = scaledSp(13f)),
                             modifier = Modifier.weight(1f),
@@ -782,13 +787,15 @@ fun IdeScreen(
                                             "Code",
                                             !textTab.markdownPreview,
                                             light,
-                                        ) { viewModel.toggleMarkdownPreview(textTab.id) }
+                                            onClick = { viewModel.toggleMarkdownPreview(textTab.id) },
+                                        )
                                         Spacer(Modifier.width(8.dp))
                                         SegmentChip(
                                             "Preview",
                                             textTab.markdownPreview,
                                             light,
-                                        ) { viewModel.toggleMarkdownPreview(textTab.id) }
+                                            onClick = { viewModel.toggleMarkdownPreview(textTab.id) },
+                                        )
                                     }
                                 }
                                 if (markdown && textTab.markdownPreview) {
@@ -920,8 +927,8 @@ fun IdeScreen(
                     }
                 }
                 val run = state.run
-                val panelHeight = if (runPanelMaximized) maxHeight * 0.85f
-                else min(maxHeight * 0.40f, 320.dp)
+                val panelHeight = if (runPanelMaximized) screenHeight * 0.85f
+                else min(screenHeight * 0.40f, 320.dp)
                 AnimatedVisibility(
                     visible = run != null && runPanelVisible,
                     enter = slideInVertically(tween(300)) { it } + fadeIn(tween(200)),

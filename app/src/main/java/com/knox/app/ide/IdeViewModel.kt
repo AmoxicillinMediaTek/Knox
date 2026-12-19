@@ -1227,8 +1227,11 @@ class IdeViewModel(
         checkExternalChanges()
         refreshTree(force = true)
         refreshGit(immediate = true)
-        refreshRunConfigsInternal()
-        refreshGitIdentity()
+        viewModelScope.launch {
+            refreshRunConfigsInternal()
+            refreshGitIdentity()
+            refreshGitCredentialHosts()
+        }
     }
 
     fun onAppBackground() {
@@ -2081,7 +2084,7 @@ class IdeViewModel(
                     continue
                 }
                 if (!child.isFile) continue
-                val relative = child.relativeTo(root).path.replace('\', '/')
+                val relative = child.relativeTo(root).path.replace('\\', '/')
                 if (!globMatches(relative, patterns)) continue
                 if (child.length() > 1_000_000L) continue
                 val bytes = runCatching { child.readBytes() }.getOrNull() ?: continue
