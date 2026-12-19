@@ -151,7 +151,6 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 import com.knox.app.util.startEllipsis
 
@@ -928,7 +927,7 @@ fun IdeScreen(
                 }
                 val run = state.run
                 val panelHeight = if (runPanelMaximized) screenHeight * 0.85f
-                else min(screenHeight * 0.40f, 320.dp)
+                else minOf(screenHeight * 0.40f, 320.dp)
                 AnimatedVisibility(
                     visible = run != null && runPanelVisible,
                     enter = slideInVertically(tween(300)) { it } + fadeIn(tween(200)),

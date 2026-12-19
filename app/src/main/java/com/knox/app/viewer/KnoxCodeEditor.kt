@@ -203,7 +203,7 @@ fun KnoxCodeEditor(
                 runCatching {
                     getComponent(EditorDiagnosticTooltipWindow::class.java).setEnabled(true)
                 }
-                onMarkerTap = { line -> markerTapState.value?.invoke(line) }
+                this.onMarkerTap = { line -> markerTapState.value?.invoke(line) }
                 if (content != null) setText(content, true, null) else setText(initialText)
                 editor = this
                 onEditorReady(this)

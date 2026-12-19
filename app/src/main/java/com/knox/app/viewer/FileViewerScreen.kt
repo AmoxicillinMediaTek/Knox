@@ -516,9 +516,9 @@ fun FileViewerScreen(
                     .padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SegmentChip("Code", !preview, light) { viewModel.setMarkdownPreview(false) }
+                SegmentChip("Code", !preview, light, onClick = { viewModel.setMarkdownPreview(false) })
                 Spacer(Modifier.width(8.dp))
-                SegmentChip("Preview", preview, light) { viewModel.setMarkdownPreview(true) }
+                SegmentChip("Preview", preview, light, onClick = { viewModel.setMarkdownPreview(true) })
             }
         }
 
