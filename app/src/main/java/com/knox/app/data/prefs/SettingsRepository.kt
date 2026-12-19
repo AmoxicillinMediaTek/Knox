@@ -1,6 +1,7 @@
 package com.knox.app.data.prefs
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -137,7 +138,36 @@ data class AppSettings(
     companion object { const val LOCAL_PROVIDER_ID = -2L }
 }
 
-private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "knox_settings")
+private val SYSTEM_PROMPT_KEY = stringPreferencesKey("system_prompt")
+private val INSTRUCTIONS_RESET_VERSION_KEY = intPreferencesKey("instructionsResetVersion")
+private const val INSTRUCTIONS_RESET_VERSION = 1
+
+/**
+ * One-time reset of the saved custom instructions. [INSTRUCTIONS_RESET_VERSION]
+ * records that the reset has run; raise the constant (and adjust this migration)
+ * when a new reset is needed. Only the system prompt key is touched: every
+ * other preference (temperature, max tokens, per-model options, providers,
+ * chats) stays as it was. Fresh installs run migrate and only get the flag.
+ */
+private object InstructionsResetMigration : DataMigration<Preferences> {
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean =
+        (currentData[INSTRUCTIONS_RESET_VERSION_KEY] ?: 0) < INSTRUCTIONS_RESET_VERSION
+
+    override suspend fun migrate(currentData: Preferences): Preferences {
+        val updated = currentData.toMutablePreferences()
+        // `system_prompt` is the only instruction key this app ever stored.
+        updated.remove(SYSTEM_PROMPT_KEY)
+        updated[INSTRUCTIONS_RESET_VERSION_KEY] = INSTRUCTIONS_RESET_VERSION
+        return updated.toPreferences()
+    }
+
+    override suspend fun cleanUp() = Unit
+}
+
+private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "knox_settings",
+    produceMigrations = { _ -> listOf(InstructionsResetMigration) },
+)
 
 class SettingsRepository(private val context: Context) {
 
@@ -145,7 +175,7 @@ class SettingsRepository(private val context: Context) {
         val appearance = stringPreferencesKey("appearance")
         val fontScale = floatPreferencesKey("font_scale")
         val language = stringPreferencesKey("language")
-        val systemPrompt = stringPreferencesKey("system_prompt")
+        val systemPrompt = SYSTEM_PROMPT_KEY
         val temperature = floatPreferencesKey("temperature")
         val maxTokens = intPreferencesKey("max_tokens_v2")
         val activeProvider = longPreferencesKey("active_provider")
@@ -193,6 +223,15 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    /**
+     * The stored custom instructions as a flow. It is the same key and the
+     * same DataStore read as [readSystemPrompt], so the editor and the request
+     * builder can never disagree.
+     */
+    val systemPrompt: Flow<String> = context.settingsDataStore.data.map { prefs ->
+        prefs[Keys.systemPrompt] ?: ""
+    }
+
     val alpineSelfTest: Flow<ApkSelfTestResult> = context.settingsDataStore.data.map { prefs ->
         readSelfTest(prefs)
     }
@@ -205,6 +244,19 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setLanguage(value: String) =
         context.settingsDataStore.edit { it[Keys.language] = value }
+
+    /**
+     * Fresh read of the stored settings. Used where the current value is
+     * needed instead of the cached flow value (the request builder), so a
+     * value that was stored before the process started is never missed.
+     */
+    suspend fun readSettings(): AppSettings = settings.first()
+
+    /**
+     * Single read of the custom instructions for both the Personalization
+     * editor and the request builder.
+     */
+    suspend fun readSystemPrompt(): String = readSettings().systemPrompt
 
     suspend fun setSystemPrompt(value: String) =
         context.settingsDataStore.edit { it[Keys.systemPrompt] = value }

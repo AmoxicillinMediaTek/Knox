@@ -47,9 +47,12 @@ import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -197,6 +200,27 @@ fun <T : Any> KnoxOverlayHost(
 }
 
 /**
+ * Counts overlays that are currently composed. Dialogs and sheets stay
+ * composed while their exit animation plays, so a non-zero count also means
+ * "an overlay is still on screen or leaving".
+ */
+@Stable
+class OverlayPresence {
+    var activeCount by mutableIntStateOf(0)
+        private set
+
+    fun enter() {
+        activeCount++
+    }
+
+    fun exit() {
+        if (activeCount > 0) activeCount--
+    }
+}
+
+val LocalOverlayPresence = staticCompositionLocalOf<OverlayPresence?> { null }
+
+/**
  * In-composition modal dialog. It lives inside the root composition so the
  * Activity's window insets apply: the scrim covers the whole screen and the
  * surface is centered inside the safe area, capped with scrollable content.
@@ -209,6 +233,11 @@ fun KnoxDialog(
     val colors = KnoxTheme.colors
     val exiting = LocalOverlayExiting.current
     val onExitFinished = LocalOverlayExitFinished.current
+    val presence = LocalOverlayPresence.current
+    DisposableEffect(presence) {
+        presence?.enter()
+        onDispose { presence?.exit() }
+    }
     val progress = remember { Animatable(1f) }
 
     LaunchedEffect(exiting) {
@@ -235,7 +264,12 @@ fun KnoxDialog(
                     },
                 ),
         )
-        if (!exiting) BackHandler { onDismiss() }
+        // The dialog owns Back while it is open (Back = dismiss) and keeps
+        // consuming it while it animates out, so a Back press during the exit
+        // animation can never reach the screen behind it.
+        BackHandler {
+            if (!exiting) onDismiss()
+        }
         BoxWithConstraints(
             Modifier
                 .fillMaxSize()
@@ -317,6 +351,11 @@ fun KnoxBottomSheet(
     val scope = rememberCoroutineScope()
     val exiting = LocalOverlayExiting.current
     val onExitFinished = LocalOverlayExitFinished.current
+    val presence = LocalOverlayPresence.current
+    DisposableEffect(presence) {
+        presence?.enter()
+        onDispose { presence?.exit() }
+    }
 
     // 1f is fully hidden below the edge, 0f is open. A single Animatable makes
     // a reopen during the exit reverse smoothly from the current position.
@@ -356,7 +395,12 @@ fun KnoxBottomSheet(
                     },
                 ),
         )
-        if (!exiting) BackHandler { onDismiss() }
+        // The sheet owns Back while it is open (Back = dismiss) and keeps
+        // consuming it while it animates out, so a Back press during the exit
+        // animation can never reach the screen behind it.
+        BackHandler {
+            if (!exiting) onDismiss()
+        }
         BoxWithConstraints(
             Modifier.fillMaxSize(),
             contentAlignment = Alignment.BottomCenter,

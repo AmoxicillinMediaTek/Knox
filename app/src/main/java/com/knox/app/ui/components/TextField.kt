@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -36,6 +37,8 @@ fun KnoxInputField(
     masked: Boolean = false,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     trailing: (@Composable () -> Unit)? = null,
+    enabled: Boolean = true,
+    onFocusChange: (Boolean) -> Unit = {},
 ) {
     val colors = KnoxTheme.colors
     val typography = KnoxTheme.typography
@@ -56,13 +59,16 @@ fun KnoxInputField(
             verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
         ) {
             Box(Modifier.weight(1f)) {
-                if (value.isEmpty()) {
+                if (value.isEmpty() && placeholder.isNotEmpty()) {
                     KText(placeholder, color = colors.textSecondary, style = typography.body)
                 }
                 BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { onFocusChange(it.hasFocus) },
+                    enabled = enabled,
                     textStyle = typography.body.copy(color = colors.textPrimary),
                     singleLine = singleLine,
                     cursorBrush = SolidColor(colors.accent),

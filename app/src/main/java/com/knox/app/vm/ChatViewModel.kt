@@ -1337,7 +1337,7 @@ class ChatViewModel(
         createdAt = 0L,
     )
 
-    private fun buildParams(
+    private suspend fun buildParams(
         provider: ProviderEntity,
         model: ModelEntity?,
         local: LocalModelEntity?,
@@ -1348,12 +1348,18 @@ class ChatViewModel(
         val templateCaps = (llama.state.value as? EngineState.Running)?.supportsTools
         val decision = ToolsPolicy.resolve(model, local, setting, templateCaps)
         val toolsAllowed = enableTools && decision.enabled
+        // Fresh read: the cached flow starts at the default settings, so a
+        // request sent right after start would otherwise drop the stored
+        // instructions, the temperature and the max token limit. The
+        // instructions come from the exact repository function the
+        // Personalization editor uses, so both always see the same key.
+        val stored = settingsRepository.readSettings()
         return ChatRequestParams(
             provider = provider,
-            modelId = if (local != null) local.id else settings.value.activeModelId,
-            systemPrompt = settings.value.systemPrompt,
-            temperature = settings.value.temperature,
-            maxTokens = settings.value.maxTokens,
+            modelId = if (local != null) local.id else stored.activeModelId,
+            systemPrompt = settingsRepository.readSystemPrompt(),
+            temperature = stored.temperature,
+            maxTokens = stored.maxTokens,
             effort = setting.effort,
             sendThinking = setting.sendThinking,
             enableTools = toolsAllowed,
@@ -1427,7 +1433,6 @@ class ChatViewModel(
             it.providerId == provider.id && it.modelId == current.activeModelId
         }
         val modelSetting = current.settingFor(provider.id, current.activeModelId)
-        val params = buildParams(provider, model, local, modelSetting, enableTools = false) ?: return
         val contextLimit = if (local != null) {
             local.nCtx.toLong()
         } else {
@@ -1439,6 +1444,12 @@ class ChatViewModel(
         _streaming.value = StreamingState(active = true)
         compactionJob = appScope.launch(Dispatchers.IO) {
             try {
+                val params = buildParams(provider, model, local, modelSetting, enableTools = false)
+                if (params == null) {
+                    starting = false
+                    _streaming.value = StreamingState()
+                    return@launch
+                }
                 val all = chatRepository.getMessages(chatId)
                 val marker = all.lastOrNull {
                     it.kind == "compaction" && it.compactionState == "done"

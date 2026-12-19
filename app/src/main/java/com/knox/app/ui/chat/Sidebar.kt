@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
@@ -58,6 +59,7 @@ fun SidebarContent(
     activeChatId: Long?,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
+    onSearchFocusChange: (Boolean) -> Unit,
     onSelectChat: (Long) -> Unit,
     onChatLongPress: (ChatEntity) -> Unit,
     selecting: Boolean,
@@ -105,7 +107,7 @@ fun SidebarContent(
                     )
                 }
             } else {
-                SearchPill(searchQuery, onSearchChange)
+                SearchPill(searchQuery, onSearchChange, onSearchFocusChange)
             }
         }
 
@@ -147,7 +149,11 @@ fun SidebarContent(
 }
 
 @Composable
-private fun SearchPill(query: String, onQueryChange: (String) -> Unit) {
+private fun SearchPill(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onSearchFocusChange: (Boolean) -> Unit,
+) {
     val colors = KnoxTheme.colors
     Row(
         modifier = Modifier
@@ -170,7 +176,9 @@ private fun SearchPill(query: String, onQueryChange: (String) -> Unit) {
             BasicTextField(
                 value = query,
                 onValueChange = onQueryChange,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { onSearchFocusChange(it.hasFocus) },
                 textStyle = KnoxTheme.typography.secondary.copy(color = colors.textPrimary),
                 singleLine = true,
                 cursorBrush = SolidColor(colors.accent),

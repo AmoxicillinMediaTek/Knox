@@ -58,15 +58,18 @@ import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxConfirmDialog
 import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.components.KnoxIconButton
-import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxSlider
 import com.knox.app.ui.components.KnoxSwitch
+import com.knox.app.ui.components.PersistedTextField
 import com.knox.app.ui.components.SettingRow
+import com.knox.app.ui.components.rememberPersistedValue
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.util.SupportedLanguages
 import com.knox.app.util.applyLocaleLanguage
 import com.knox.app.util.toast
 import com.knox.app.vm.SettingsViewModel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -216,12 +219,21 @@ fun LanguageScreen(container: AppContainer, onBack: () -> Unit) {
     }
 }
 
+private data class MaxTokensValue(val auto: Boolean, val tokens: Int)
+
 @Composable
 fun FontSizeScreen(container: AppContainer, onBack: () -> Unit) {
     val colors = KnoxTheme.colors
-    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    var localScale by remember { mutableStateOf(settings.fontScale) }
+    val repository = container.settingsRepository
+    val fontScaleFlow = remember(repository) { repository.settings.map { it.fontScale } }
+    val fontScale = rememberPersistedValue(
+        load = { repository.settings.first().fontScale },
+        external = fontScaleFlow,
+        save = { repository.setFontScale(it) },
+        appScope = container.appScope,
+        fallback = 1.0f,
+    )
+    val localScale = fontScale.value
 
     Column(
         Modifier
@@ -236,21 +248,22 @@ fun FontSizeScreen(container: AppContainer, onBack: () -> Unit) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         KText("Preview", color = colors.textSecondary, style = KnoxTheme.typography.secondary)
                         KText(
-                            "${(localScale * 100).roundToInt()}%",
+                            if (localScale != null) "${(localScale * 100).roundToInt()}%" else "…",
                             color = colors.accent,
                             style = KnoxTheme.typography.secondary,
                         )
                     }
                     Spacer(Modifier.height(14.dp))
-                    KnoxSlider(
-                        value = localScale,
-                        onValueChange = {
-                            localScale = it
-                            viewModel.setFontScale(it)
-                        },
-                        valueRange = 0.85f..1.3f,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (localScale != null) {
+                        KnoxSlider(
+                            value = localScale,
+                            onValueChange = fontScale.onValueChange,
+                            valueRange = 0.85f..1.3f,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Spacer(Modifier.height(36.dp))
+                    }
                     Spacer(Modifier.height(10.dp))
                     KText(
                         "The quick brown fox jumps over the lazy dog.",
@@ -265,18 +278,33 @@ fun FontSizeScreen(container: AppContainer, onBack: () -> Unit) {
 @Composable
 fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
     val colors = KnoxTheme.colors
-    val viewModel: SettingsViewModel = viewModel(factory = container.settingsViewModelFactory)
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-
-    var prompt by remember { mutableStateOf(settings.systemPrompt) }
-    var temperature by remember { mutableStateOf(settings.temperature) }
-    var autoMaxTokens by remember { mutableStateOf(settings.maxTokens == null) }
-    var maxTokens by remember { mutableStateOf(settings.maxTokens ?: 4096) }
-
-    LaunchedEffect(settings.maxTokens) {
-        autoMaxTokens = settings.maxTokens == null
-        settings.maxTokens?.let { maxTokens = it }
+    val repository = container.settingsRepository
+    val promptFlow = remember(repository) { repository.systemPrompt }
+    val temperatureFlow = remember(repository) { repository.settings.map { it.temperature } }
+    val maxTokensFlow = remember(repository) {
+        repository.settings.map { settings ->
+            MaxTokensValue(settings.maxTokens == null, settings.maxTokens ?: 4096)
+        }
     }
+    val temperature = rememberPersistedValue(
+        load = { repository.settings.first().temperature },
+        external = temperatureFlow,
+        save = { repository.setTemperature(it) },
+        appScope = container.appScope,
+        fallback = 0.7f,
+    )
+    val maxTokens = rememberPersistedValue(
+        load = {
+            val stored = repository.settings.first()
+            MaxTokensValue(stored.maxTokens == null, stored.maxTokens ?: 4096)
+        },
+        external = maxTokensFlow,
+        save = { value -> repository.setMaxTokens(if (value.auto) null else value.tokens) },
+        appScope = container.appScope,
+        fallback = MaxTokensValue(auto = true, tokens = 4096),
+    )
+    val tempValue = temperature.value
+    val maxTokensValue = maxTokens.value
 
     Column(
         Modifier
@@ -296,12 +324,11 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
                 Column(Modifier.padding(18.dp)) {
                     KText("Default system prompt", style = KnoxTheme.typography.row)
                     Spacer(Modifier.height(10.dp))
-                    KnoxInputField(
-                        value = prompt,
-                        onValueChange = {
-                            prompt = it
-                            viewModel.setSystemPrompt(it)
-                        },
+                    PersistedTextField(
+                        load = { repository.readSystemPrompt() },
+                        external = promptFlow,
+                        save = { repository.setSystemPrompt(it) },
+                        appScope = container.appScope,
                         placeholder = "You are Knox, a helpful assistant.",
                         singleLine = false,
                         minHeight = 120.dp,
@@ -315,21 +342,22 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         KText("Temperature", style = KnoxTheme.typography.row)
                         KText(
-                            String.format(Locale.US, "%.2f", temperature),
+                            if (tempValue != null) String.format(Locale.US, "%.2f", tempValue) else "…",
                             color = colors.accent,
                             style = KnoxTheme.typography.secondary,
                         )
                     }
                     Spacer(Modifier.height(10.dp))
-                    KnoxSlider(
-                        value = temperature,
-                        onValueChange = {
-                            temperature = it
-                            viewModel.setTemperature(it)
-                        },
-                        valueRange = 0f..2f,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    if (tempValue != null) {
+                        KnoxSlider(
+                            value = tempValue,
+                            onValueChange = temperature.onValueChange,
+                            valueRange = 0f..2f,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Spacer(Modifier.height(36.dp))
+                    }
                 }
             }
 
@@ -342,38 +370,44 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
                     ) {
                         KText("Max tokens", style = KnoxTheme.typography.row)
                         KText(
-                            if (autoMaxTokens) "Auto" else "$maxTokens",
+                            when {
+                                maxTokensValue == null -> "…"
+                                maxTokensValue.auto -> "Auto"
+                                else -> "${maxTokensValue.tokens}"
+                            },
                             color = colors.accent,
                             style = KnoxTheme.typography.secondary,
                         )
                     }
                     Spacer(Modifier.height(10.dp))
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        KText(
-                            "Auto (recommended)",
-                            style = KnoxTheme.typography.row,
-                            modifier = Modifier.weight(1f),
-                        )
-                        KnoxSwitch(
-                            checked = autoMaxTokens,
-                            onCheckedChange = {
-                                autoMaxTokens = it
-                                viewModel.setMaxTokens(if (it) null else maxTokens)
-                            },
-                        )
-                    }
-                    if (!autoMaxTokens) {
-                        Spacer(Modifier.height(10.dp))
-                        KnoxSlider(
-                            value = maxTokens.toFloat(),
-                            onValueChange = {
-                                val rounded = ((it / 256f).roundToInt() * 256).coerceIn(256, 8192)
-                                maxTokens = rounded
-                                viewModel.setMaxTokens(rounded)
-                            },
-                            valueRange = 256f..8192f,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    if (maxTokensValue != null) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            KText(
+                                "Auto (recommended)",
+                                style = KnoxTheme.typography.row,
+                                modifier = Modifier.weight(1f),
+                            )
+                            KnoxSwitch(
+                                checked = maxTokensValue.auto,
+                                onCheckedChange = { auto ->
+                                    maxTokens.onValueChange(maxTokensValue.copy(auto = auto))
+                                },
+                            )
+                        }
+                        if (!maxTokensValue.auto) {
+                            Spacer(Modifier.height(10.dp))
+                            KnoxSlider(
+                                value = maxTokensValue.tokens.toFloat(),
+                                onValueChange = { raw ->
+                                    val rounded = ((raw / 256f).roundToInt() * 256).coerceIn(256, 8192)
+                                    maxTokens.onValueChange(maxTokensValue.copy(tokens = rounded))
+                                },
+                                valueRange = 256f..8192f,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    } else {
+                        Spacer(Modifier.height(30.dp))
                     }
                 }
             }

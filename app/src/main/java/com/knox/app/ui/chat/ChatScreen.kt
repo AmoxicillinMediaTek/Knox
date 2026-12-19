@@ -64,10 +64,14 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -76,6 +80,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
 import com.knox.app.R
@@ -89,13 +94,16 @@ import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxOverlayHost
+import com.knox.app.ui.components.LocalOverlayPresence
 import com.knox.app.ui.nav.KnoxDrawerState
 import com.knox.app.ui.theme.KnoxTheme
+import com.knox.app.ui.theme.scaledSp
 import com.knox.app.util.AttachmentKind
 import com.knox.app.util.AttachmentLoader
 import com.knox.app.util.AttachmentResult
 import com.knox.app.util.PendingAttachment
 import com.knox.app.util.copyToClipboard
+import com.knox.app.util.findActivity
 import com.knox.app.util.shareText
 import com.knox.app.util.toast
 import com.knox.app.vm.ChatViewModel
@@ -121,6 +129,7 @@ fun ChatScreen(
     container: AppContainer,
     drawerState: KnoxDrawerState,
     drawerWidth: Dp,
+    isStartDestination: Boolean,
     onOpenSettings: () -> Unit,
     onOpenProviders: () -> Unit,
     onOpenThirdPartyProviders: () -> Unit,
@@ -168,6 +177,8 @@ fun ChatScreen(
 
     var input by rememberSaveable { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
+    var showExitDialog by rememberSaveable { mutableStateOf(false) }
+    var searchFocused by remember { mutableStateOf(false) }
     var showModelSettings by remember { mutableStateOf(false) }
     var selectText by remember { mutableStateOf<String?>(null) }
     var editingMessage by remember { mutableStateOf<ChatRow.User?>(null) }
@@ -252,6 +263,8 @@ fun ChatScreen(
 
     // Persist the live stream when the app is sent to the background.
     val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateAsState()
+    val focusManager = LocalFocusManager.current
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) viewModel.persistStreamingNow()
@@ -269,6 +282,10 @@ fun ChatScreen(
         .let { if (it.isFinite() && it > 0f) it else 0f }
     SideEffect { drawerState.updateWidth(drawerWidthPx) }
     val drawerProgress = drawerState.progress
+    val drawerClosed = drawerProgress <= 0.001f && drawerState.target <= 0.001f
+    LaunchedEffect(drawerClosed, searchFocused) {
+        if (drawerClosed && searchFocused) focusManager.clearFocus()
+    }
 
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments(),
@@ -342,6 +359,27 @@ fun ChatScreen(
     val drawerOpen: () -> Unit = { drawerState.open(scope) }
     val drawerClose: () -> Unit = { drawerState.close(scope) }
 
+    val overlayActive = (LocalOverlayPresence.current?.activeCount ?: 0) > 0
+    // The drawer owns Back while it is open or still animating: it closes
+    // first and the app is never closed behind it.
+    val drawerOwnsBack = drawerProgress > 0.001f || drawerState.target > 0.001f
+    val exitHandlerEnabled = isStartDestination &&
+        lifecycleState == Lifecycle.State.RESUMED &&
+        !drawerOwnsBack &&
+        !overlayActive &&
+        !selecting &&
+        editingMessage == null &&
+        selectText == null &&
+        !searchFocused &&
+        !showExitDialog
+
+    // Lowest-priority handler on the chat destination: inner layers (drawer,
+    // sheets/dialogs, selection, edit) consume Back first, and the start
+    // destination asks for confirmation before closing the app.
+    BackHandler(enabled = exitHandlerEnabled) {
+        showExitDialog = true
+    }
+
     BackHandler(
         enabled = selectText != null || editingMessage != null || selecting,
     ) {
@@ -358,6 +396,7 @@ fun ChatScreen(
     // Leaving the chat route must not leave any overlay state behind.
     DisposableEffect(Unit) {
         onDispose {
+            showExitDialog = false
             showModelSettings = false
             viewModel.setModelSettingsOpen(false)
             selectText = null
@@ -485,6 +524,7 @@ fun ChatScreen(
                     activeChatId = activeChatId,
                     searchQuery = searchQuery,
                     onSearchChange = viewModel::setSearchQuery,
+                    onSearchFocusChange = { searchFocused = it },
                     onSelectChat = { id ->
                         editingMessage = null
                         scrollController.onStart()
@@ -639,6 +679,85 @@ fun ChatScreen(
                 onDismiss = { renameChat = null },
             )
         }
+
+        KnoxOverlayHost(if (showExitDialog) Unit else null) {
+            KnoxDialog(onDismiss = { showExitDialog = false }) {
+                KText(
+                    "Exit Knox?",
+                    color = colors.textPrimary,
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = scaledSp(18f),
+                    ),
+                )
+                Spacer(Modifier.height(10.dp))
+                KText(
+                    "Do you want to close the app?",
+                    color = colors.textSecondary,
+                    style = TextStyle(
+                        fontFamily = FontFamily.SansSerif,
+                        fontSize = scaledSp(15f),
+                    ),
+                )
+                Spacer(Modifier.height(22.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    ExitDialogButton(
+                        text = "Cancel",
+                        background = colors.surface,
+                        textColor = colors.textPrimary,
+                        borderColor = colors.border,
+                        modifier = Modifier.weight(1f),
+                        onClick = { showExitDialog = false },
+                    )
+                    ExitDialogButton(
+                        text = "Exit",
+                        background = colors.accent,
+                        textColor = colors.onAccent,
+                        borderColor = null,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            showExitDialog = false
+                            context.findActivity()?.finish()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExitDialogButton(
+    text: String,
+    background: Color,
+    textColor: Color,
+    borderColor: Color?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(20.dp)
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .clip(shape)
+            .background(background)
+            .then(if (borderColor != null) Modifier.border(1.dp, borderColor, shape) else Modifier)
+            .clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        KText(
+            text,
+            color = textColor,
+            style = TextStyle(
+                fontFamily = FontFamily.SansSerif,
+                fontSize = scaledSp(15f),
+            ),
+            maxLines = 1,
+        )
     }
 }
 

@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -20,6 +21,8 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.knox.app.data.prefs.AppSettings
 import com.knox.app.data.prefs.Appearance
+import com.knox.app.ui.components.LocalOverlayPresence
+import com.knox.app.ui.components.OverlayPresence
 import com.knox.app.ui.nav.KnoxDrawerState
 import com.knox.app.ui.nav.KnoxNavHost
 import com.knox.app.ui.theme.KnoxTheme
@@ -47,20 +50,25 @@ class MainActivity : ComponentActivity() {
             }
             SideEffect { applySystemBars(darkTheme) }
             KnoxTheme(darkTheme = darkTheme, fontScale = settings.fontScale) {
-                // The drawer state lives above the NavHost so it is not
-                // recreated when the chat is replaced by Settings.
-                val drawerState = remember { KnoxDrawerState() }
-                BoxWithConstraints(
-                    Modifier
-                        .fillMaxSize()
-                        .background(KnoxTheme.colors.background),
-                ) {
-                    val drawerWidth = if (maxWidth > 0.dp) maxWidth * 0.64f else 0.dp
-                    KnoxNavHost(
-                        container = container,
-                        drawerState = drawerState,
-                        drawerWidth = drawerWidth,
-                    )
+                // Shared overlay presence: dialogs and sheets stay composed
+                // while exiting, so this is true until the exit animation ends.
+                val overlayPresence = remember { OverlayPresence() }
+                CompositionLocalProvider(LocalOverlayPresence provides overlayPresence) {
+                    // The drawer state lives above the NavHost so it is not
+                    // recreated when the chat is replaced by Settings.
+                    val drawerState = remember { KnoxDrawerState() }
+                    BoxWithConstraints(
+                        Modifier
+                            .fillMaxSize()
+                            .background(KnoxTheme.colors.background),
+                    ) {
+                        val drawerWidth = if (maxWidth > 0.dp) maxWidth * 0.64f else 0.dp
+                        KnoxNavHost(
+                            container = container,
+                            drawerState = drawerState,
+                            drawerWidth = drawerWidth,
+                        )
+                    }
                 }
             }
         }

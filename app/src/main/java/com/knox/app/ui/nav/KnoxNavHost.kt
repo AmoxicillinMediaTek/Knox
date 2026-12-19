@@ -85,8 +85,10 @@ fun KnoxNavHost(
 
     // System Back closes the drawer first; the default NavHost handling is used
     // otherwise. Inner chat layers (sheet, selection, edit) register their own
-    // BackHandler later in the tree and win while they are active.
-    BackHandler(enabled = drawerState.target > 0.01f) {
+    // BackHandler later in the tree and win while they are active. The drawer
+    // also keeps Back while it is still sliding shut, so a second Back press
+    // during that animation can never close the app.
+    BackHandler(enabled = drawerState.target > 0.01f || drawerState.progress > 0.001f) {
         drawerState.close(scope)
     }
 
@@ -114,6 +116,7 @@ fun KnoxNavHost(
                 container = container,
                 drawerState = drawerState,
                 drawerWidth = drawerWidth,
+                isStartDestination = navController.previousBackStackEntry == null,
                 onOpenSettings = {
                     navController.navigate(ROUTE_SETTINGS) { launchSingleTop = true }
                 },
