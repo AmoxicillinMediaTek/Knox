@@ -303,6 +303,14 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
         appScope = container.appScope,
         fallback = MaxTokensValue(auto = true, tokens = 4096),
     )
+    val aiTitlesFlow = remember(repository) { repository.settings.map { it.aiChatTitles } }
+    val aiTitles = rememberPersistedValue(
+        load = { repository.settings.first().aiChatTitles },
+        external = aiTitlesFlow,
+        save = { repository.setAiChatTitles(it) },
+        appScope = container.appScope,
+        fallback = true,
+    )
     val tempValue = temperature.value
     val maxTokensValue = maxTokens.value
 
@@ -358,6 +366,34 @@ fun PersonalizationScreen(container: AppContainer, onBack: () -> Unit) {
                     } else {
                         Spacer(Modifier.height(36.dp))
                     }
+                }
+            }
+
+            CardContainer {
+                Column(Modifier.padding(18.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        KText(
+                            "Generate chat titles with AI",
+                            style = KnoxTheme.typography.row,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val aiTitlesValue = aiTitles.value
+                        if (aiTitlesValue != null) {
+                            KnoxSwitch(
+                                checked = aiTitlesValue,
+                                onCheckedChange = { aiTitles.onValueChange(it) },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    KText(
+                        "Sends your first message to the selected model in a separate request.",
+                        color = colors.textSecondary,
+                        style = KnoxTheme.typography.secondary,
+                    )
                 }
             }
 

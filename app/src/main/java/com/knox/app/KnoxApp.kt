@@ -18,6 +18,7 @@ import com.knox.app.data.local.LlamaServerManager
 import com.knox.app.data.local.LocalModelRepository
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ChatApi
+import com.knox.app.data.ChatTitleGenerator
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ProviderRepository
 import com.knox.app.linux.AlpineManager
@@ -107,6 +108,15 @@ class AppContainer(context: Context) {
             llamaManager,
         )
 
+    val chatTitleGenerator: ChatTitleGenerator = ChatTitleGenerator(
+        appScope = appScope,
+        settingsRepository = settingsRepository,
+        chatRepository = chatRepository,
+        providerRepository = providerRepository,
+        llamaManager = llamaManager,
+        api = chatApi,
+    )
+
     val projectStore: ProjectStore =
         ProjectStore(appContext, database.projectDao(), database.chatDao(), database.runConfigDao())
     val ideGit: IdeGit = IdeGit(appContext, settingsRepository, projectStore, appScope)
@@ -141,6 +151,7 @@ class AppContainer(context: Context) {
                 webFetchClient,
                 localModelRepository,
                 llamaManager,
+                chatTitleGenerator,
                 ideRunManager,
             ) as T
     }

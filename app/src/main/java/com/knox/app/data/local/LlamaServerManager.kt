@@ -30,6 +30,7 @@ import java.net.ServerSocket
 import java.security.SecureRandom
 import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface EngineState {
     data object Stopped : EngineState
@@ -82,6 +83,7 @@ class LlamaServerManager(
     private var actualCtx: Long? = null
     private var supportsTools: Boolean? = null
     private var lastUsedAt = 0L
+    private val inFlightRequests = AtomicInteger(0)
     private var stopping = false
     private var exitCode: Int? = null
     private var lastArgv: List<String> = emptyList()
@@ -145,9 +147,26 @@ class LlamaServerManager(
         if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) return
         if (process?.isAlive != true) return
         if (_state.value is EngineState.Starting) return
+        if (hasRequestsInFlight) return
         val idleMs = System.currentTimeMillis() - lastUsedAt
         if (idleMs >= 60_000L) stopAsync()
     }
+
+    /**
+     * Marks a request as running. While a request is in flight the engine is
+     * never unloaded, so a short extra request (for example the chat title)
+     * cannot be cut off by the idle timer.
+     */
+    fun beginRequest() {
+        inFlightRequests.incrementAndGet()
+        lastUsedAt = System.currentTimeMillis()
+    }
+
+    fun endRequest() {
+        inFlightRequests.updateAndGet { current -> if (current > 0) current - 1 else 0 }
+    }
+
+    val hasRequestsInFlight: Boolean get() = inFlightRequests.get() > 0
 
     fun lastLogTail(maxLines: Int = 200): String = synchronized(log) {
         log.toList().takeLast(maxLines).joinToString("\n")
@@ -364,6 +383,7 @@ class LlamaServerManager(
         val minutes = settingsRepository.settings.first().llamaIdleMinutes
         if (minutes <= 0) return
         if (process?.isAlive != true) return
+        if (hasRequestsInFlight) return
         val idleMs = System.currentTimeMillis() - lastUsedAt
         if (idleMs >= minutes * 60_000L) {
             mutex.withLock { stopLocked(silent = false) }

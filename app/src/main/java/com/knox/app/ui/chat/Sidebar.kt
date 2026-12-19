@@ -1,5 +1,7 @@
 package com.knox.app.ui.chat
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -249,14 +251,21 @@ private fun ChatRowItem(
             SelectionCircle(selected)
             Spacer(Modifier.width(10.dp))
         }
-        KText(
-            chat.title,
-            color = colors.textPrimary,
-            style = KnoxTheme.typography.row,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        // The generated title replaces the temporary one, so it fades in.
+        Crossfade(
+            targetState = chat.title,
+            animationSpec = tween(150),
             modifier = Modifier.weight(1f),
-        )
+            label = "chatTitle",
+        ) { title ->
+            KText(
+                title,
+                color = colors.textPrimary,
+                style = KnoxTheme.typography.row,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

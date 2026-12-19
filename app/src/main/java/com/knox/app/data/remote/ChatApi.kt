@@ -21,6 +21,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 sealed interface StreamEvent {
     data class Delta(
@@ -163,6 +164,62 @@ class ChatApi(
         awaitClose {
             call.cancel()
             job.cancel()
+        }
+    }
+
+    /**
+     * One plain completion, without streaming. Used for short answers that are
+     * not part of a chat turn, so it never touches the request log.
+     */
+    suspend fun completeChat(
+        baseUrl: String,
+        apiKey: String,
+        requestJson: String,
+        local: Boolean = false,
+        callTimeoutSeconds: Long = 30L,
+    ): String = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url(chatCompletionsUrl(baseUrl))
+            .apply {
+                if (apiKey.isNotBlank()) header("Authorization", "Bearer $apiKey")
+            }
+            .post(requestJson.toRequestBody(JSON_MEDIA))
+            .build()
+        val call = (if (local) localClient else client).newCall(request)
+        call.timeout().timeout(callTimeoutSeconds, TimeUnit.SECONDS)
+        call.execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw ApiException(
+                    extractErrorDetail(body).ifBlank { response.message },
+                    code = response.code,
+                    host = request.url.host,
+                    path = request.url.encodedPath,
+                    body = body.take(2_000),
+                )
+            }
+            parseMessageContent(body)
+        }
+    }
+
+    /** The text of the first choice: a plain string or an array of text parts. */
+    private fun parseMessageContent(body: String): String {
+        val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+            ?: return ""
+        val choices = root["choices"] as? JsonArray ?: return ""
+        val choice = choices.firstOrNull() as? JsonObject ?: return ""
+        val message = choice["message"] as? JsonObject ?: return ""
+        val content = message["content"] ?: return ""
+        return when (content) {
+            is JsonPrimitive -> if (content is JsonNull) "" else content.content
+            is JsonArray -> buildString {
+                content.forEach { part ->
+                    val element = part as? JsonObject ?: return@forEach
+                    val text = element["text"]
+                    if (text is JsonPrimitive && text !is JsonNull) append(text.content)
+                }
+            }
+            else -> ""
         }
     }
 

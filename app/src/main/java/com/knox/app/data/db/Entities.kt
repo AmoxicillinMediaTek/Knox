@@ -31,6 +31,11 @@ data class ChatEntity(
     @ColumnInfo(defaultValue = "") val workspaceDirName: String = "",
     /** When set, the chat's workspace is this standalone IDE project folder. */
     val projectId: Long? = null,
+    /**
+     * Who wrote the title: "temp" while the first title is still the fallback,
+     * "ai" after the model named the chat, "user" after a rename or an import.
+     */
+    @ColumnInfo(defaultValue = "user") val titleSource: String = "user",
 )
 
 @Entity(tableName = "projects")

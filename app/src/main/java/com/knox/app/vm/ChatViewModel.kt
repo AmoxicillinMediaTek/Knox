@@ -35,6 +35,7 @@ import com.knox.app.data.remote.Usage
 import com.knox.app.data.repo.ChatRepository
 import com.knox.app.data.repo.ChatRequestParams
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.data.ChatTitleGenerator
 import com.knox.app.ide.IdeRunManager
 import com.knox.app.data.repo.TurnFailure
 import com.knox.app.tools.AgentTools
@@ -110,6 +111,7 @@ class ChatViewModel(
     private val webFetchClient: WebFetchClient,
     private val localModelRepository: LocalModelRepository,
     private val llama: LlamaServerManager,
+    private val titleGenerator: ChatTitleGenerator,
     private val ideRunManager: IdeRunManager? = null,
 ) : ViewModel() {
 
@@ -361,6 +363,8 @@ class ChatViewModel(
     @Volatile private var activeSession: StreamingSession? = null
     private val streamingPersistMutex = Mutex()
     private var starting = false
+    /** Counts the turns, so a deferred chat title knows whether a new one started. */
+    private var turnToken = 0L
     /** Set only by [stop] so navigation cancellations never write a notice. */
     private var stopRequested = false
     private var stoppedToolName: String? = null
@@ -544,9 +548,11 @@ class ChatViewModel(
     ) {
         if (starting || streamJob?.isActive == true) return
         starting = true
+        turnToken++
 
         // Persist on IO in viewModelScope so the chat survives navigation and Stop.
         viewModelScope.launch(Dispatchers.IO) {
+            var newChatId: Long? = null
             val chatId = try {
                 val existingId = _activeChatId.value?.takeIf { it > 0L }
                 if (existingId != null) {
@@ -563,6 +569,7 @@ class ChatViewModel(
                     _pendingProjectId.value = null
                     _activeChatId.value = newId
                     chatRepository.addUserMessage(newId, text, attachments)
+                    newChatId = newId
                     newId
                 }
             } catch (ce: CancellationException) {
@@ -574,8 +581,41 @@ class ChatViewModel(
             }
 
             starting = false
+            // Only a new chat is named after its first message.
+            newChatId?.let { requestChatTitle(it, text, attachments) }
             startStreaming(chatId)
         }
+    }
+
+    /**
+     * Asks the model for a title. The temporary title stays until the answer
+     * arrives, and a rename by the user always wins.
+     */
+    private fun requestChatTitle(
+        chatId: Long,
+        text: String,
+        attachments: List<StoredAttachment>,
+    ) {
+        val current = settings.value
+        if (!current.hasActiveModel) return
+        val local = activeLocalModel()
+        val provider = if (local != null) {
+            localProvider(local)
+        } else {
+            providers.value.firstOrNull { it.id == current.activeProviderId }
+        } ?: return
+        if (current.activeModelId.isBlank()) return
+        titleGenerator.onFirstMessage(
+            ChatTitleGenerator.Request(
+                chatId = chatId,
+                text = text,
+                attachmentNames = attachments.map { it.name }.filter { it.isNotBlank() },
+                provider = provider,
+                modelId = if (local != null) local.id else current.activeModelId,
+                localModel = local,
+                turnToken = turnToken,
+            ),
+        )
     }
 
     private fun startStreaming(chatId: Long) {
@@ -663,6 +703,7 @@ class ChatViewModel(
         RequestLog.beginTurn()
         var rounds = 0
         var completed = false
+        var turnSucceeded = false
         var argumentFailureStreak = 0
         var finalState = RequestLog.TurnState.FINISHED
         var lastAssistantId: Long? = null
@@ -671,17 +712,14 @@ class ChatViewModel(
                 rounds++
                 val round = streamRound(chatId, params.copy(allowToolsFallback = rounds == 1), rounds)
                 if (round.failure != null) {
-                    val partial = round.content.isNotBlank() || round.reasoning.isNotBlank()
                     val id = round.messageId
                     chatRepository.setMessageError(id, round.failure)
-                    if (partial) chatRepository.finalizeTitleIfTemporary(chatId)
                     finalState = RequestLog.TurnState.FAILED
                     break
                 }
                 val empty = round.content.isBlank() && round.reasoning.isBlank() && round.toolCalls.isEmpty()
                 val messageId = round.messageId
                 lastAssistantId = messageId
-                chatRepository.finalizeTitleIfTemporary(chatId)
 
                 if (empty) {
                     chatRepository.setMessageError(messageId, TurnFailure("empty", "", ""))
@@ -702,6 +740,7 @@ class ChatViewModel(
                         )
                     }
                     completed = true
+                    turnSucceeded = true
                     break
                 }
                 if (round.cutOff) {
@@ -745,6 +784,7 @@ class ChatViewModel(
                 chatRepository.addErrorMessage(chatId, chatRepository.describeFailure(params, t))
             }
         } finally {
+            if (turnSucceeded) titleGenerator.onTurnFinished(chatId, turnToken)
             RequestLog.finishTurn(finalState)
             publishStreamingSnapshot(StreamingSnapshot())
             _streaming.value = StreamingState()
@@ -811,7 +851,6 @@ class ChatViewModel(
         } else {
             chatRepository.addInterruptedMessage(chatId, message)
         }
-        chatRepository.finalizeTitleIfTemporary(chatId)
     }
 
     private fun parseStoredToolCalls(text: String?): List<ToolCall> {
@@ -1276,6 +1315,7 @@ class ChatViewModel(
                 resetTurnUi()
             }
             ideRunManager?.stopAllForChat(id)
+            titleGenerator.cancel(id)
             chatRepository.deleteChat(id)
         }
     }
@@ -1289,7 +1329,10 @@ class ChatViewModel(
                 _activeChatId.value = null
                 resetTurnUi()
             }
-            ids.forEach { ideRunManager?.stopAllForChat(it) }
+            ids.forEach {
+                ideRunManager?.stopAllForChat(it)
+                titleGenerator.cancel(it)
+            }
             chatRepository.deleteChats(ids)
         }
     }
@@ -1424,6 +1467,7 @@ class ChatViewModel(
                 chatRepository.truncateFrom(chatId, fromIndex)
                 chatRepository.touchChat(chatId)
                 starting = false
+                turnToken++
                 startStreaming(chatId)
             } catch (t: Exception) {
                 Log.e(TAG, "Regenerate failed", t)

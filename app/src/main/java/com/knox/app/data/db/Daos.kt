@@ -35,8 +35,16 @@ interface ChatDao {
     @Insert
     suspend fun insert(chat: ChatEntity): Long
 
-    @Query("UPDATE chats SET title = :title, updatedAt = :updatedAt WHERE id = :id")
+    @Query("UPDATE chats SET title = :title, titleSource = 'user', updatedAt = :updatedAt WHERE id = :id")
     suspend fun rename(id: Long, title: String, updatedAt: Long)
+
+    /**
+     * Writes the generated title only while the chat still carries the
+     * temporary one, so a rename by the user always wins. updatedAt is left
+     * alone, so the chat keeps its place in the sidebar.
+     */
+    @Query("UPDATE chats SET title = :title, titleSource = 'ai' WHERE id = :id AND titleSource = 'temp'")
+    suspend fun applyAiTitle(id: Long, title: String): Int
 
     @Query("UPDATE chats SET workspaceDirName = :name WHERE id = :id")
     suspend fun setWorkspaceDirName(id: Long, name: String)
