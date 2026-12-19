@@ -113,7 +113,7 @@ class AppContainer(context: Context) {
         settingsRepository = settingsRepository,
         chatRepository = chatRepository,
         providerRepository = providerRepository,
-        llamaManager = llamaManager,
+        llama = llamaManager,
         api = chatApi,
     )
 
