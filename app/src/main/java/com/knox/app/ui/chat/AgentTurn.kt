@@ -561,6 +561,7 @@ private fun ToolStepRow(
     val status = step.status
     val running = step.running
     val expansions = LocalExpandedState.current
+    val manualToggle = LocalChatManualToggle.current
     val expansionKey = ExpandedStateHolder.toolKey(step.callId)
     val expansion = expansions?.expansion(expansionKey, running) ?: Expansion(running)
     var summary by remember(step.callId) { mutableStateOf(step.diffSummary) }
@@ -624,7 +625,7 @@ private fun ToolStepRow(
                 .clip(RoundedCornerShape(10.dp))
                 .clickable {
                     // A manual toggle never scrolls the chat list.
-                    LocalChatManualToggle.current?.invoke()
+                    manualToggle?.invoke()
                     expansions?.toggle(expansionKey, running)
                 }
                 .padding(vertical = 6.dp),
