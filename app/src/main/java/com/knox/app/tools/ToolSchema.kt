@@ -3,6 +3,7 @@ package com.knox.app.tools
 import com.knox.app.data.export.KnoxJson
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.put
@@ -46,7 +47,7 @@ fun toolDefinitions(skillDescription: String? = null): JsonArray {
                     }
                 }
                 putJsonArray("required") {
-                    add("name")
+                    add(JsonPrimitive("name"))
                 }
             }
         }
