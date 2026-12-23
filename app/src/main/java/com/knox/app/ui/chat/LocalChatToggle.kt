@@ -11,3 +11,10 @@ import androidx.compose.runtime.staticCompositionLocalOf
  * at the end of a turn is not a manual toggle and does not call this.
  */
 val LocalChatManualToggle = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+/**
+ * Nested hand-over from an inner scrollable (the streaming thinking viewer):
+ * a downward drag while a turn is active stops the chat list from following.
+ * It never turns follow on and never scrolls the list itself.
+ */
+val LocalChatNestedHandOver = staticCompositionLocalOf<(() -> Unit)?> { null }

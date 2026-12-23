@@ -11,6 +11,7 @@ import com.knox.app.data.prefs.AppSettings
 import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.repo.ProviderRepository
+import com.knox.app.skills.SkillRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -20,6 +21,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -51,6 +54,7 @@ class ProvidersViewModel(
     private val settingsRepository: SettingsRepository,
     localModelRepository: LocalModelRepository,
     private val llama: LlamaServerManager,
+    skillRepository: SkillRepository? = null,
 ) : ViewModel() {
 
     val providers: StateFlow<List<ProviderEntity>> = repository.observeProviders()
@@ -58,6 +62,12 @@ class ProvidersViewModel(
 
     val localModels: StateFlow<List<LocalModelEntity>> = localModelRepository.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** How many skills are installed; the built-in one is not counted. */
+    val skillCount: StateFlow<Int> = (skillRepository?.observeAll()
+        ?: flowOf(emptyList()))
+        .map { list -> list.size }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())

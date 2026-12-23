@@ -121,6 +121,8 @@ import com.knox.app.ui.chat.DiffView
 import com.knox.app.ui.markdown.MarkdownText
 import com.knox.app.ui.markdown.answerMarkdownStyle
 import com.knox.app.ui.nav.KnoxDrawerState
+import com.knox.app.ui.nav.drawerEdgeSwipe
+import com.knox.app.ui.nav.drawerScrimGestures
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.ui.theme.scaledSp
 import com.knox.app.ui.components.KnoxBottomSheet
@@ -507,7 +509,11 @@ fun IdeScreen(
         val safeDrawerOffset = if (!drawerOffset.isFinite()) 0f
         else drawerOffset.coerceIn(-drawerWidthPx, 0f)
 
-        Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .drawerEdgeSwipe(drawerState, scope),
+        ) {
             Column(Modifier.fillMaxSize()) {
                 IdeTopBar(
                     projectTitle = (state.project as? IdeProjectState.Ready)?.title ?: "Knox IDE",
@@ -988,9 +994,7 @@ fun IdeScreen(
                     Modifier
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = 0.5f * drawerProgress))
-                        .pointerInput(Unit) {
-                            detectTapGestures { drawerState.close(scope) }
-                        },
+                        .drawerScrimGestures(drawerState, scope),
                 )
             }
             if (drawerWidthPx > 0f) {
@@ -1062,6 +1066,10 @@ fun IdeScreen(
                     )
                 }
             }
+
+            // The drawer edge swipe is attached to the screen root above, not
+            // to an overlay: an overlay would swallow the taps, the
+            // long-press selection and the marker taps of the editor below.
 
             // Overflow menu
             KnoxDropdown(

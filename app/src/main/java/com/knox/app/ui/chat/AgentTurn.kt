@@ -631,7 +631,12 @@ private fun ToolStepRow(
                 .padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            KnoxIcon(toolIcon(step.name), null, Modifier.size(18.dp), colors.textSecondary)
+            KnoxIcon(
+                if (status == "notice") Icons.Outlined.Info else toolIcon(step.name),
+                null,
+                Modifier.size(18.dp),
+                colors.textSecondary,
+            )
             Spacer(Modifier.width(8.dp))
             KText(
                 step.label,
@@ -661,6 +666,8 @@ private fun ToolStepRow(
                 status == "ok" -> KnoxIcon(Icons.Outlined.Check, null, Modifier.size(16.dp), colors.accent)
                 status == "cancelled" ->
                     KnoxIcon(Icons.Outlined.Stop, "Cancelled", Modifier.size(16.dp), colors.textSecondary)
+                status == "notice" ->
+                    KnoxIcon(Icons.Outlined.Info, "Notice", Modifier.size(16.dp), colors.textSecondary)
                 else -> KnoxIcon(Icons.Outlined.Close, null, Modifier.size(16.dp), colors.danger)
             }
             Spacer(Modifier.width(4.dp))
@@ -1128,6 +1135,7 @@ private fun toolIcon(name: String): ImageVector = when (name) {
     "bash" -> Icons.Outlined.Terminal
     "web_search" -> Icons.Outlined.Search
     "web_fetch" -> Icons.Outlined.Public
+    "load_skill" -> Icons.Outlined.MenuBook
     else -> Icons.Outlined.Description
 }
 
@@ -1185,6 +1193,25 @@ private fun toolLabel(call: ToolCallInfo, status: String): String {
             "running" -> "Presenting files"
             "cancelled" -> "Cancelled"
             else -> "Presented files"
+        }
+        "load_skill" -> {
+            val name = args?.get("name").asString()?.trim().orEmpty()
+            if (name.equals("knox", ignoreCase = true)) {
+                when (status) {
+                    "running" -> "Loading core instructions"
+                    "cancelled" -> "Cancelled"
+                    "notice" -> "Needs core instructions first"
+                    else -> "Loaded core instructions"
+                }
+            } else {
+                val label = name.ifBlank { "skill" }
+                when (status) {
+                    "running" -> "Loading $label"
+                    "cancelled" -> "Cancelled"
+                    "notice" -> "Needs core instructions first"
+                    else -> "Loaded skill: $label"
+                }
+            }
         }
         else -> call.name
     }

@@ -9,8 +9,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -65,7 +63,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.focus.FocusRequester
@@ -103,6 +100,8 @@ import com.knox.app.ui.components.KnoxInputField
 import com.knox.app.ui.components.KnoxOverlayHost
 import com.knox.app.ui.components.LocalOverlayPresence
 import com.knox.app.ui.nav.KnoxDrawerState
+import com.knox.app.ui.nav.drawerEdgeSwipe
+import com.knox.app.ui.nav.drawerScrimGestures
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.ui.theme.scaledSp
 import com.knox.app.util.AttachmentKind
@@ -245,69 +244,14 @@ fun ChatScreen(
     val scrollController = remember(listState, density) {
         ChatScrollController(
             listState = listState,
-            spacingPx = with(density) { 16.dp.toPx() },
-            anchorHeightPx = with(density) { 1.dp.toPx() },
-            dragThresholdPx = with(density) { 24.dp.toPx() },
+            nearBottomHiddenPx = with(density) { 48.dp.toPx() },
             turnActive = { turnActiveFlag.value },
         )
     }
     LaunchedEffect(scrollController) {
-        launch { scrollController.observeDragInteractions() }
-        launch { scrollController.observeReachedBottom() }
-        launch { scrollController.runFollowLoop() }
+        scrollController.run()
     }
-    LaunchedEffect(Unit) { scrollController.onStart() }
     LaunchedEffect(activeChatId) { scrollController.onStart() }
-
-    var showScrollToBottom by remember { mutableStateOf(false) }
-    LaunchedEffect(scrollController) {
-        var shown = false
-        snapshotFlow {
-            val state = scrollController.listState
-            val info = state.layoutInfo
-            val itemCount = (info.totalItemsCount - 1).coerceAtLeast(0)
-            val visible = info.visibleItemsInfo
-            val last = visible.lastOrNull()
-            val average = if (visible.isEmpty()) {
-                0f
-            } else {
-                visible.sumOf { it.size } / visible.size.toFloat()
-            }
-            val contentEnd = info.viewportEndOffset - info.afterContentPadding
-            val hidden = last?.let {
-                (it.offset + it.size - contentEnd).coerceAtLeast(0)
-            } ?: 0
-            val after = last?.let { info.totalItemsCount - it.index - 1 } ?: 0
-            val distance = hidden + after * average
-            val viewport = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
-            ScrollButtonMetrics(
-                distance = distance.toFloat(),
-                viewport = viewport.toFloat(),
-                itemCount = itemCount,
-                atBottom = !state.canScrollForward,
-            )
-        }.distinctUntilChanged().collect { metrics ->
-            val next = when {
-                // Hysteresis: once visible, stay until under half a viewport;
-                // always hide at the bottom or with fewer than 6 items.
-                shown && (
-                    metrics.atBottom ||
-                        metrics.itemCount < 6 ||
-                        metrics.distance < metrics.viewport * 0.5f
-                    ) -> false
-
-                !shown && !metrics.atBottom &&
-                    metrics.itemCount >= 6 &&
-                    metrics.distance >= metrics.viewport -> true
-
-                else -> shown
-            }
-            if (next != shown) {
-                shown = next
-                showScrollToBottom = next
-            }
-        }
-    }
 
     // Persist the live stream when the app is sent to the background.
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -467,9 +411,15 @@ fun ChatScreen(
     CompositionLocalProvider(
         LocalOpenInIde provides { chatId, path, line -> onOpenIde(chatId, path, line) },
         LocalChatManualToggle provides { scrollController.onManualToggle() },
+        LocalChatNestedHandOver provides { scrollController.onNestedHandOver() },
         LocalExpandedState provides viewModel.expansions,
     ) {
-    Box(Modifier.fillMaxSize().background(colors.background)) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .drawerEdgeSwipe(drawerState, scope),
+    ) {
         Box(
             Modifier
                 .fillMaxSize()
@@ -534,7 +484,7 @@ fun ChatScreen(
                         ensureMetaSummary = ensureMetaSummary,
                     )
                     ScrollToBottomButton(
-                        visible = showScrollToBottom,
+                        visible = scrollController.showScrollToBottom,
                         onClick = { scrollController.goToBottom() },
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -562,7 +512,7 @@ fun ChatScreen(
                 Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.5f * drawerProgress))
-                    .pointerInput(Unit) { detectTapGestures { drawerClose() } },
+                    .drawerScrimGestures(drawerState, scope),
             )
         }
 
@@ -623,25 +573,9 @@ fun ChatScreen(
             }
         }
 
-        if (drawerWidthPx > 0f && drawerProgress < 0.99f) {
-            Box(
-                Modifier
-                    .align(Alignment.CenterStart)
-                    .fillMaxHeight()
-                    .width(22.dp)
-                    .pointerInput(drawerWidthPx) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { scope.launch { drawerState.stop() } },
-                            onDragEnd = { scope.launch { drawerState.settle() } },
-                            onDragCancel = { scope.launch { drawerState.settle() } },
-                            onHorizontalDrag = { change, amount ->
-                                change.consume()
-                                scope.launch { drawerState.dragBy(amount) }
-                            },
-                        )
-                    },
-            )
-        }
+        // The drawer edge swipe is attached to the screen root below, not to
+        // an overlay: an overlay would swallow the taps, the long-press
+        // selection and the marker taps of the content below it.
 
         KnoxOverlayHost(if (showModelSettings) Unit else null) {
             ModelSettingsSheet(
@@ -930,6 +864,11 @@ private fun MessageList(
     val showActivity = turnActivity is TurnActivity.Connecting ||
         visibleLiveTools.isNotEmpty() ||
         stalled
+
+    val streamingRow = streaming.active && streaming.messageId != null
+    val itemCount = (if (showEmpty) 1 else 0) + rows.size +
+        (if (streamingRow) 1 else 0) + (if (showActivity) 1 else 0) + 1
+    SideEffect { controller.bottomIndex = itemCount - 1 }
 
     LazyColumn(
         state = controller.listState,

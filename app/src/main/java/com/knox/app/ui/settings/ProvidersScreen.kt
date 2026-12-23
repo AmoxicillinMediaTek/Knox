@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoStories
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Settings
@@ -44,6 +46,7 @@ fun ProvidersScreen(
     onBack: () -> Unit,
     onOpenThirdParty: () -> Unit,
     onOpenLocal: () -> Unit,
+    onOpenSkills: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val viewModel: ProvidersViewModel = viewModel(factory = container.providersViewModelFactory)
@@ -53,6 +56,7 @@ fun ProvidersScreen(
     val supported = viewModel.localSupported
 
     val localReady = localModels.count { it.status == "ready" }
+    val skillCount by viewModel.skillCount.collectAsStateWithLifecycle()
 
     Box(
         Modifier
@@ -120,9 +124,75 @@ fun ProvidersScreen(
                         enabled = supported,
                         onOpen = onOpenLocal,
                     )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .padding(start = 18.dp, end = 18.dp)
+                            .background(colors.border),
+                    )
+                    ProviderLinkRow(
+                        title = "Skills",
+                        subtitle = if (skillCount == 0) "No skills" else "$skillCount skills",
+                        icon = {
+                            KnoxIcon(
+                                Icons.Outlined.AutoStories,
+                                null,
+                                Modifier.size(22.dp),
+                                colors.textPrimary,
+                            )
+                        },
+                        onOpen = onOpenSkills,
+                    )
                 }
             }
         }
+    }
+}
+
+/** A row that only opens another page: it has no switch and no gear. */
+@Composable
+private fun ProviderLinkRow(
+    title: String,
+    subtitle: String,
+    icon: @Composable () -> Unit,
+    onOpen: () -> Unit,
+) {
+    val colors = KnoxTheme.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(68.dp)
+            .clickable { onOpen() }
+            .padding(start = 18.dp, end = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(28.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            icon()
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            KText(
+                title,
+                color = colors.textPrimary,
+                style = KnoxTheme.typography.body.copy(fontSize = 18.sp, fontWeight = FontWeight.Normal),
+            )
+            Spacer(Modifier.height(2.dp))
+            KText(
+                subtitle,
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small.copy(fontSize = 13.sp),
+            )
+        }
+        KnoxIcon(
+            Icons.Outlined.ChevronRight,
+            "Open $title",
+            Modifier.size(22.dp),
+            colors.textSecondary,
+        )
     }
 }
 

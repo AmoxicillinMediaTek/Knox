@@ -26,6 +26,7 @@ class SettingsViewModel(
     private val providerRepository: ProviderRepository,
     private val workspaceManager: WorkspaceManager,
     private val ideRunManager: IdeRunManager? = null,
+    private val turnRunner: TurnRunner? = null,
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings
@@ -52,6 +53,8 @@ class SettingsViewModel(
     fun deleteAllWorkspaces() {
         viewModelScope.launch {
             ideRunManager?.stopAllChatRuns()
+            // The workspaces of the running turns are gone: the turns end.
+            turnRunner?.cancelAll()
             workspaceManager.deleteAll()
             _events.tryEmit("All workspaces deleted")
         }
@@ -81,6 +84,7 @@ class SettingsViewModel(
     fun deleteAllChats() {
         viewModelScope.launch {
             ideRunManager?.stopAllChatRuns()
+            turnRunner?.cancelAll()
             chatRepository.deleteAllChats()
             _events.tryEmit("All chats deleted")
         }

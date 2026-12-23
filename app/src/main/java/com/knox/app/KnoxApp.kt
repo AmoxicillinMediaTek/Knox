@@ -29,12 +29,17 @@ import com.knox.app.ide.IdeViewModel
 import com.knox.app.ide.IdeRunManager
 import com.knox.app.ide.ProjectStore
 import com.knox.app.ide.git.IdeGit
+import com.knox.app.skills.SkillRepository
+import com.knox.app.skills.SkillRepositoryClient
+import com.knox.app.skills.SkillStorage
 import com.knox.app.tools.WebFetchClient
 import com.knox.app.tools.WebSearchClient
 import com.knox.app.vm.ChatViewModel
 import com.knox.app.vm.LocalModelsViewModel
 import com.knox.app.vm.ProvidersViewModel
 import com.knox.app.vm.SettingsViewModel
+import com.knox.app.vm.SkillsViewModel
+import com.knox.app.vm.TurnRunner
 import com.knox.app.workspace.WorkspaceFiles
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.CoroutineScope
@@ -97,6 +102,24 @@ class AppContainer(context: Context) {
         )
     val providerRepository: ProviderRepository =
         ProviderRepository(database, database.providerDao(), database.modelDao(), crypto, chatApi)
+
+    /** The client that downloads the skills; only GitHub is allowed. */
+    private val skillsHttpClient: OkHttpClient = downloadClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(90, TimeUnit.SECONDS)
+        .build()
+
+    val skillStorage: SkillStorage = SkillStorage(appContext)
+    val skillRepositoryClient: SkillRepositoryClient =
+        SkillRepositoryClient(appContext, skillsHttpClient)
+    val skillRepository: SkillRepository = SkillRepository(
+        appContext,
+        database.skillDao(),
+        skillStorage,
+        skillRepositoryClient,
+    )
+
     val chatRepository: ChatRepository =
         ChatRepository(
             database.chatDao(),
@@ -106,6 +129,7 @@ class AppContainer(context: Context) {
             workspaceManager,
             chatApi,
             llamaManager,
+            skillRepository,
         )
 
     val chatTitleGenerator: ChatTitleGenerator = ChatTitleGenerator(
@@ -114,6 +138,25 @@ class AppContainer(context: Context) {
         providerRepository = providerRepository,
         llama = llamaManager,
         api = chatApi,
+    )
+
+    /**
+     * The owner of every running turn. It lives in the application scope, so
+     * a turn survives navigation, the IDE, a rotation and the clearing of the
+     * ViewModel.
+     */
+    val turnRunner: TurnRunner = TurnRunner(
+        appScope = appScope,
+        chatRepository = chatRepository,
+        providerRepository = providerRepository,
+        settingsRepository = settingsRepository,
+        shell = alpineShell,
+        webSearchClient = webSearchClient,
+        webFetchClient = webFetchClient,
+        localModelRepository = localModelRepository,
+        llama = llamaManager,
+        titleGenerator = chatTitleGenerator,
+        skillRepository = skillRepository,
     )
 
     val projectStore: ProjectStore =
@@ -144,13 +187,10 @@ class AppContainer(context: Context) {
                 chatRepository,
                 providerRepository,
                 settingsRepository,
-                alpineShell,
-                appScope,
-                webSearchClient,
-                webFetchClient,
                 localModelRepository,
                 llamaManager,
                 chatTitleGenerator,
+                turnRunner,
                 ideRunManager,
             ) as T
     }
@@ -164,13 +204,25 @@ class AppContainer(context: Context) {
     val providersViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            ProvidersViewModel(providerRepository, settingsRepository, localModelRepository, llamaManager) as T
+            ProvidersViewModel(
+                providerRepository,
+                settingsRepository,
+                localModelRepository,
+                llamaManager,
+                skillRepository,
+            ) as T
+    }
+
+    val skillsViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            SkillsViewModel(skillRepository) as T
     }
 
     val settingsViewModelFactory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            SettingsViewModel(settingsRepository, chatRepository, providerRepository, workspaceManager, ideRunManager) as T
+            SettingsViewModel(settingsRepository, chatRepository, providerRepository, workspaceManager, ideRunManager, turnRunner) as T
     }
 
     fun ideViewModelFactory(

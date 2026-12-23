@@ -33,7 +33,9 @@ import com.knox.app.ui.settings.FontSizeScreen
 import com.knox.app.ui.settings.LanguageScreen
 import com.knox.app.ui.settings.LocalModelsScreen
 import com.knox.app.ui.settings.PersonalizationScreen
+import com.knox.app.ui.settings.InstalledSkillsScreen
 import com.knox.app.ui.settings.ProvidersScreen
+import com.knox.app.ui.settings.SkillsScreen
 import com.knox.app.ui.settings.SettingsScreen
 import com.knox.app.ui.settings.ThirdPartyProvidersScreen
 import com.knox.app.ui.theme.KnoxTheme
@@ -235,6 +237,11 @@ fun KnoxNavHost(
                         launchSingleTop = true
                     }
                 },
+                onOpenSkills = {
+                    navController.navigate("$ROUTE_SETTINGS/providers/skills") {
+                        launchSingleTop = true
+                    }
+                },
             )
         }
         composable("$ROUTE_SETTINGS/providers/third-party") {
@@ -242,6 +249,20 @@ fun KnoxNavHost(
         }
         composable("$ROUTE_SETTINGS/providers/local") {
             LocalModelsScreen(container = container, onBack = { safePop(navController) })
+        }
+        composable("$ROUTE_SETTINGS/providers/skills") {
+            SkillsScreen(
+                container = container,
+                onBack = { safePop(navController) },
+                onOpenInstalled = {
+                    navController.navigate("$ROUTE_SETTINGS/providers/skills/installed") {
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+        composable("$ROUTE_SETTINGS/providers/skills/installed") {
+            InstalledSkillsScreen(container = container, onBack = { safePop(navController) })
         }
         composable("$ROUTE_SETTINGS/linux") {
             AlpineScreen(container = container, onBack = { safePop(navController) })

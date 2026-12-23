@@ -9,6 +9,12 @@ data class Expansion(
     val expanded: Boolean,
     /** True once the user opened or closed it; the automatic collapse stops then. */
     val userToggled: Boolean = false,
+    /**
+     * True once the user scrolled this drop-down's own content. It also stops
+     * the automatic collapse, but unlike [userToggled] it does not switch the
+     * streaming thinking tail to the finished markdown viewer.
+     */
+    val scrolled: Boolean = false,
 )
 
 /**
@@ -31,9 +37,16 @@ class ExpandedStateHolder {
     /** A manual toggle: the state flips and the automatic collapse stops. */
     fun toggle(key: String, defaultExpanded: Boolean): Expansion {
         val current = expansion(key, defaultExpanded)
-        val next = Expansion(expanded = !current.expanded, userToggled = true)
+        val next = current.copy(expanded = !current.expanded, userToggled = true)
         states[key] = next
         return next
+    }
+
+    /** Marks the drop-down content as manually scrolled without toggling it. */
+    fun markScrolled(key: String, defaultExpanded: Boolean) {
+        val current = states[key] ?: Expansion(defaultExpanded)
+        if (current.scrolled) return
+        states[key] = current.copy(scrolled = true)
     }
 
     /** The automatic open/close (a tool that starts, thinking that ends). */

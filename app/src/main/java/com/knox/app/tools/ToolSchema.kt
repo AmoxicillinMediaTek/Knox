@@ -2,7 +2,11 @@ package com.knox.app.tools
 
 import com.knox.app.data.export.KnoxJson
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /** JSON tool definitions sent to OpenAI-compatible providers. */
 private val TOOL_DEFINITIONS_JSON = """
@@ -17,4 +21,34 @@ private val TOOL_DEFINITIONS_JSON = """
 ]
 """
 
-fun toolDefinitions(): JsonArray = KnoxJson.parseToJsonElement(TOOL_DEFINITIONS_JSON).jsonArray
+/**
+ * The tool definitions of a request.
+ *
+ * The `load_skill` tool is always part of the list when the tools are on; its
+ * description lists the skills the user enabled, so it is built for every
+ * request.
+ */
+fun toolDefinitions(skillDescription: String? = null): JsonArray {
+    val base = KnoxJson.parseToJsonElement(TOOL_DEFINITIONS_JSON).jsonArray
+    if (skillDescription == null) return base
+    val loadSkill: JsonObject = buildJsonObject {
+        put("type", "function")
+        putJsonObject("function") {
+            put("name", "load_skill")
+            put("description", skillDescription)
+            putJsonObject("parameters") {
+                put("type", "object")
+                putJsonObject("properties") {
+                    putJsonObject("name") {
+                        put("type", "string")
+                        put("description", "Skill name")
+                    }
+                }
+                putJsonArray("required") {
+                    add("name")
+                }
+            }
+        }
+    }
+    return JsonArray(base.toMutableList().apply { add(loadSkill) })
+}

@@ -3,12 +3,22 @@ package com.knox.app.ui.nav
 import android.util.Log
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Sidebar drawer state owned above the NavHost. Keeping it out of ChatScreen
@@ -83,5 +93,85 @@ class KnoxDrawerState {
 
     private companion object {
         const val TAG = "KnoxDrawer"
+    }
+}
+
+/**
+ * Horizontal drags (after touch slop) and taps on the scrim: a tap closes,
+ * a left drag pulls the open drawer closed and a right drag is clamped.
+ */
+fun Modifier.drawerScrimGestures(
+    drawerState: KnoxDrawerState,
+    scope: CoroutineScope,
+): Modifier = this
+    .pointerInput(drawerState) {
+        detectTapGestures { drawerState.close(scope) }
+    }
+    .pointerInput(drawerState) {
+        detectHorizontalDragGestures(
+            onDragStart = { scope.launch { drawerState.stop() } },
+            onDragEnd = { scope.launch { drawerState.settle() } },
+            onDragCancel = { scope.launch { drawerState.settle() } },
+            onHorizontalDrag = { change, amount ->
+                change.consume()
+                scope.launch { drawerState.dragBy(amount) }
+            },
+        )
+    }
+
+/**
+ * Edge swipe used on the closed drawer's 20dp left zone.
+ *
+ * The gesture is attached to the screen root, never to an overlay on top of
+ * the content: an overlay would swallow every touch in that zone and the
+ * editor below would lose its taps, its long-press selection and its marker
+ * taps. This modifier therefore only *observes* the touch until a horizontal
+ * drag passes the touch slop:
+ *
+ * - the DOWN event is never consumed, so long-press and taps keep working;
+ * - a vertical drag is never consumed, so lists keep scrolling;
+ * - only after the horizontal slop the movement is consumed and the drawer
+ *   follows the finger.
+ *
+ * The gesture is ignored while the drawer is open (the scrim owns it then).
+ */
+fun Modifier.drawerEdgeSwipe(
+    drawerState: KnoxDrawerState,
+    scope: CoroutineScope,
+    edgeWidth: Dp = 20.dp,
+): Modifier = this.pointerInput(drawerState, edgeWidth) {
+    val edgePx = with(density) { edgeWidth.toPx() }
+    val slop = viewConfiguration.touchSlop
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (down.position.x > edgePx) return@awaitEachGesture
+        if (drawerState.progress > 0.99f) return@awaitEachGesture
+        var lastX = down.position.x
+        var dragging = false
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            if (!change.pressed) break
+            val x = change.position.x
+            val totalDx = x - down.position.x
+            val totalDy = change.position.y - down.position.y
+            if (!dragging) {
+                if (abs(totalDx) > slop && abs(totalDx) > abs(totalDy)) {
+                    dragging = true
+                    lastX = x
+                    scope.launch { drawerState.stop() }
+                } else if (abs(totalDy) > slop) {
+                    // A vertical drag belongs to the content below.
+                    break
+                } else {
+                    continue
+                }
+            }
+            change.consume()
+            val delta = x - lastX
+            lastX = x
+            scope.launch { drawerState.dragBy(delta) }
+        }
+        if (dragging) scope.launch { drawerState.settle() }
     }
 }

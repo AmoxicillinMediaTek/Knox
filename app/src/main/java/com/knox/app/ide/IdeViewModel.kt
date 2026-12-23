@@ -196,6 +196,8 @@ class IdeViewModel(
     private val contents = HashMap<String, Content>()
     private val documents = HashMap<String, TabDocument>()
     private val scrollPositions = HashMap<String, Pair<Int, Int>>()
+    /** Last reported cursor/selection head per tab; never mutates Sora's cursor. */
+    private val cursorPositions = HashMap<String, Pair<Int, Int>>()
     private val pendingRestores = HashMap<String, IdeRestore>()
     private val lastUsed = HashMap<String, Long>()
 
@@ -349,6 +351,7 @@ class IdeViewModel(
             contents.clear()
             documents.clear()
             scrollPositions.clear()
+            cursorPositions.clear()
             pendingRestores.clear()
             _state.value = IdeScreenState(
                 loading = false,
@@ -393,6 +396,7 @@ class IdeViewModel(
         contents.clear()
         documents.clear()
         scrollPositions.clear()
+        cursorPositions.clear()
         pendingRestores.clear()
         lastUsed.clear()
         dirCache.clear()
@@ -508,6 +512,11 @@ class IdeViewModel(
             runManager.clear(key)
             if (currentKey == key) closeRepository()
             val project = withContext(Dispatchers.IO) { projectDao.getById(projectId) } ?: return@launch
+            // The chats of the project lose their workspace: their turn ends.
+            val bound = withContext(Dispatchers.IO) {
+                chatDao.chatsForProject(projectId).map { it.id }
+            }
+            if (bound.isNotEmpty()) container.turnRunner.cancelChats(bound)
             withContext(Dispatchers.IO) { projectStore.deleteProject(project) }
             if (currentKey == key) {
                 openProject(null)
@@ -968,6 +977,7 @@ class IdeViewModel(
         contents.remove(tabId)
         documents.remove(tabId)
         scrollPositions.remove(tabId)
+        cursorPositions.remove(tabId)
         pendingRestores.remove(tabId)
         lastUsed.remove(tabId)
         autoSaveJobs.remove(tabId)?.cancel()
@@ -1021,10 +1031,11 @@ class IdeViewModel(
     }
 
     fun onEditorSelection(tabId: String, line: Int, column: Int) {
-        // Cursor is kept by the tab's own Content object; this is kept for
-        // observers that need the newest position on leaving the page.
-        val content = contents[tabId] ?: return
-        runCatching { content.cursor.set(line, column) }
+        // Never touch content.cursor here: it is the editor's live Sora
+        // Cursor, and moving it during SelectionChangeEvent (long-press,
+        // double-tap, handle drag) collapses the just-made selection. The
+        // latest head position is only bookkeeping for session restore.
+        if (tabId in contents) cursorPositions[tabId] = line to column
     }
 
     // ----------------------------------------------------------------- save
@@ -1155,8 +1166,9 @@ class IdeViewModel(
         val decoded = withContext(Dispatchers.IO) {
             if (!file.isFile) null else runCatching { AtomicTextFile.decode(file.readBytes()) }.getOrNull()
         } ?: return false
-        val oldLine = runCatching { content.cursor.getLeftLine() }.getOrDefault(0)
-        val oldColumn = runCatching { content.cursor.getLeftColumn() }.getOrDefault(0)
+        val saved = cursorPositions[tabId]
+        val oldLine = saved?.first ?: 0
+        val oldColumn = saved?.second ?: 0
         content.replace(
             0,
             0,
@@ -1310,13 +1322,13 @@ class IdeViewModel(
         val root = JSONObject()
         val array = JSONArray()
         state.value.tabs.filter { it.mode == IdeTabMode.TEXT && !it.missing }.forEach { tab ->
-            val cursor = contents[tab.id]?.cursor
+            val cursor = cursorPositions[tab.id]
             val scroll = scrollPositions[tab.id]
             array.put(
                 JSONObject()
                     .put("path", tab.path)
-                    .put("line", cursor?.getLeftLine() ?: 0)
-                    .put("col", cursor?.getLeftColumn() ?: 0)
+                    .put("line", cursor?.first ?: 0)
+                    .put("col", cursor?.second ?: 0)
                     .put("x", scroll?.first ?: 0)
                     .put("y", scroll?.second ?: 0),
             )
@@ -1895,6 +1907,7 @@ class IdeViewModel(
                 val newContents = HashMap<String, Content>()
                 val newDocs = HashMap<String, TabDocument>()
                 val newScrolls = HashMap<String, Pair<Int, Int>>()
+                val newCursors = HashMap<String, Pair<Int, Int>>()
                 oldTabs.forEachIndexed { index, oldTab ->
                     val newTab = moved[index]
                     contents[oldTab.id]?.let { newContents[newTab.id] = it }
@@ -1910,6 +1923,7 @@ class IdeViewModel(
                         )
                     }
                     scrollPositions[oldTab.id]?.let { newScrolls[newTab.id] = it }
+                    cursorPositions[oldTab.id]?.let { newCursors[newTab.id] = it }
                 }
                 contents.clear()
                 contents.putAll(newContents)
@@ -1917,6 +1931,8 @@ class IdeViewModel(
                 documents.putAll(newDocs)
                 scrollPositions.clear()
                 scrollPositions.putAll(newScrolls)
+                cursorPositions.clear()
+                cursorPositions.putAll(newCursors)
                 val newActive = oldTabs.indexOfFirst { it.id == oldActiveId }
                     .takeIf { it >= 0 }?.let { moved[it].id } ?: state.value.activeTabId
                 _state.update {

@@ -62,7 +62,7 @@ providers, models and tools it uses are chosen by the person running it.
 - **On-device models**: GGUF files from a link or a file, served by a bundled
   llama.cpp engine that runs entirely on the phone.
 - **Agent tools**: `bash` inside Alpine Linux, `read`, `write` and `edit` with
-  diffs, `present_files`, `web_search` and `web_fetch`.
+  diffs, `present_files`, `web_search`, `web_fetch` and `load_skill`.
 - **Per-chat workspaces**: every conversation owns a folder that the tools
   mount as `/workspace`, so chats cannot see each other's files.
 - **Context meter** with automatic compaction when the window fills up.
@@ -72,6 +72,8 @@ providers, models and tools it uses are chosen by the person running it.
 - **Chat titles**: the model names a new chat after the first message.
 - **IDE**: file explorer, tabbed editor with syntax highlighting and gutter
   diagnostics, a Git tab, run configurations and find in files.
+- **Skills**: instruction files the model can load, added from a public GitHub
+  repository and reviewed before they are installed.
 - **Themes**: light and dark, plus a system setting and a font scale.
 
 ## Download and install
@@ -110,6 +112,8 @@ one again, then import the file.
 - **The sandbox** mounts only the chat's own workspace as `/workspace` inside
   Alpine. The `cd` guard that keeps commands inside it is best effort; the
   hard guarantee is that nothing else is mounted.
+- **Skills** are fetched straight from the public GitHub repository you type
+  in, and only the text of a loaded skill is sent to the model.
 - **No analytics, no telemetry.** The app contains no analytics or crash
   reporting SDK and sends no usage data anywhere. The crash screen is local.
 
@@ -232,6 +236,29 @@ run configurations with a read-only output panel and a project switcher.
   paged, and diffs reuse the same diff view as the chat.
 - **Find in files** walks the project off the main thread, skips `.git`, build
   folders and binary or large files, and stops at 500 matches.
+
+## Skills
+
+A skill is a folder with a `SKILL.md` file: a name, a description and
+instructions the model follows for a certain kind of task. Knox ships one
+built-in skill (`knox`) that explains the tools, the workspace and the rules of
+the app; it is loaded automatically before the first tool call.
+
+- Add skills in **Settings > Providers > Skills**. Type a public GitHub
+  repository as `owner/repo` (the same format as `npx skills add owner/repo`);
+  a GitHub link works too.
+- Knox downloads the repository directly from `github.com`, finds every folder
+  with a `SKILL.md` and shows them in a review sheet with their name,
+  description, size and a preview of the file. Nothing is installed before you
+  press **Add**.
+- Installed skills can be viewed, updated, disabled or removed. A disabled
+  skill is never offered to the model.
+- The model loads a skill with the `load_skill` tool. The text of the loaded
+  skill is sent to the model, and the files of the skill are copied into the
+  workspace of the chat.
+- A skill is instructions, not code the app runs by itself. Some skills ship
+  scripts that the model may run in the sandbox, so only add skills from
+  sources you trust.
 
 ## Third-party binaries
 

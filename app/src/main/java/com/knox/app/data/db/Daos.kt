@@ -55,6 +55,10 @@ interface ChatDao {
     @Query("SELECT * FROM chats WHERE projectId = :projectId ORDER BY updatedAt DESC LIMIT 1")
     suspend fun latestForProject(projectId: Long): ChatEntity?
 
+    /** Every chat that is bound to a standalone project. */
+    @Query("SELECT * FROM chats WHERE projectId = :projectId ORDER BY updatedAt DESC")
+    suspend fun chatsForProject(projectId: Long): List<ChatEntity>
+
     @Query("UPDATE chats SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touch(id: Long, updatedAt: Long)
 
@@ -341,4 +345,28 @@ interface RunConfigDao {
 
     @Query("DELETE FROM run_configs WHERE projectKey = :projectKey")
     suspend fun deleteByProject(projectKey: String)
+}
+
+@Dao
+interface SkillDao {
+    @Query("SELECT * FROM skills ORDER BY name ASC")
+    fun observeAll(): Flow<List<SkillEntity>>
+
+    @Query("SELECT * FROM skills ORDER BY name ASC")
+    suspend fun getAll(): List<SkillEntity>
+
+    @Query("SELECT * FROM skills WHERE name = :name")
+    suspend fun getByName(name: String): SkillEntity?
+
+    @Query("SELECT * FROM skills WHERE enabled = 1 ORDER BY name ASC")
+    suspend fun getEnabled(): List<SkillEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(skill: SkillEntity)
+
+    @Query("UPDATE skills SET enabled = :enabled, updatedAt = :updatedAt WHERE name = :name")
+    suspend fun setEnabled(name: String, enabled: Boolean, updatedAt: Long)
+
+    @Query("DELETE FROM skills WHERE name = :name")
+    suspend fun deleteByName(name: String)
 }

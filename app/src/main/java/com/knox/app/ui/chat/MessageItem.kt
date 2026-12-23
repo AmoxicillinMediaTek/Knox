@@ -4,6 +4,7 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,11 +20,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Psychology
@@ -32,10 +35,13 @@ import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +54,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -62,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.knox.app.data.db.MessageEntity
+import com.knox.app.ui.components.FollowEndController
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxAccordion
 import com.knox.app.ui.components.KnoxButton
@@ -80,6 +90,7 @@ import com.knox.app.util.formatSeconds
 import com.knox.app.vm.StreamingSnapshot
 import com.knox.app.vm.StreamingState
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import com.knox.app.vm.ExpandedStateHolder
 import com.knox.app.vm.Expansion
 
@@ -254,8 +265,12 @@ fun ThinkingAccordion(
     val expansion = expansions?.expansion(key, thinking) ?: Expansion(thinking)
 
     LaunchedEffect(thinking, key) {
-        // The automatic collapse at the end of thinking keeps working.
-        if (!expansion.userToggled) expansions?.setExpanded(key, thinking)
+        // The automatic collapse at the end of thinking keeps working unless
+        // the user toggled the accordion or scrolled inside its content.
+        val current = expansions?.expansion(key, thinking) ?: return@LaunchedEffect
+        if (!current.userToggled && !current.scrolled) {
+            expansions.setExpanded(key, thinking)
+        }
     }
 
     val manualToggle = LocalChatManualToggle.current
@@ -280,16 +295,16 @@ fun ThinkingAccordion(
             }
         },
     ) {
-        // Mode A (streaming tail) is only the automatic streaming view. Once
-        // the stream ends, or the user expands the accordion manually, mode B
-        // renders the full block markdown with the shared renderer.
-        val fullMode = !streaming || expansion.userToggled
+        // Mode A (streaming viewer) is the automatic streaming view. Once
+        // the stream ends with follow on, or the user manually toggles the
+        // accordion, mode B renders the full block markdown renderer.
         ThinkingBody(
             streaming = streaming,
-            fullMode = fullMode,
+            manualFullMode = expansion.userToggled,
             reasoning = reasoning,
             tailKey = tailKey,
             onCopyCode = onCopyCode,
+            onViewerScrolled = { expansions?.markScrolled(key, true) },
         )
     }
 }
@@ -306,16 +321,63 @@ private const val THINKING_TOP_FADE_DP = 24
 @Composable
 private fun ThinkingBody(
     streaming: Boolean,
-    fullMode: Boolean,
+    manualFullMode: Boolean,
     reasoning: String,
     tailKey: Any,
     onCopyCode: (String) -> Unit,
+    onViewerScrolled: () -> Unit,
 ) {
     val colors = KnoxTheme.colors
     val style = reasoningMarkdownStyle()
     val screenHeightDp = LocalConfiguration.current.screenHeightDp
     val maxHeight = remember(screenHeightDp) {
         (screenHeightDp.dp * 0.4f).coerceIn(160.dp, 300.dp)
+    }
+    val density = LocalDensity.current
+    val tailScroll = rememberScrollState()
+    val scrolledState = rememberUpdatedState(onViewerScrolled)
+    val controller = remember(tailKey, tailScroll) {
+        FollowEndController(
+            scrollState = tailScroll,
+            active = streaming,
+            thresholdPx = with(density) { 24.dp.toPx() },
+            onUserGesture = { scrolledState.value() },
+        )
+    }
+    SideEffect { controller.active = streaming }
+    LaunchedEffect(controller) { controller.run() }
+
+    // While follow is off the viewer keeps its last displayed snapshot; only
+    // a follow-on viewer copies the newest flush into the displayed text.
+    val latestReasoning = rememberUpdatedState(reasoning)
+    var displayed by remember(tailKey) { mutableStateOf(reasoning) }
+    LaunchedEffect(controller.follow) {
+        snapshotFlow { latestReasoning.value }.collect { latest ->
+            if (controller.follow) displayed = latest
+        }
+    }
+
+    // A stream that ends while the user is browsing stays in the frozen
+    // viewer until the accordion is collapsed and reopened (mode B).
+    var frozenAfterEnd by remember(tailKey) { mutableStateOf(false) }
+    val followAtEnd = controller.follow
+    if (!streaming && !followAtEnd && !frozenAfterEnd) {
+        SideEffect { frozenAfterEnd = true }
+    }
+    val keepFrozen = frozenAfterEnd || (!streaming && !followAtEnd)
+    val fullMode = manualFullMode || (!streaming && !keepFrozen)
+
+    val nestedHandOver = LocalChatNestedHandOver.current
+    val handOverState = rememberUpdatedState(nestedHandOver)
+    val nestedConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f) {
+                    handOverState.value?.invoke()
+                }
+                return Offset.Zero
+            }
+        }
     }
 
     Box(
@@ -353,11 +415,14 @@ private fun ThinkingBody(
                     )
                 } else {
                     ThinkingTailView(
-                        reasoning = reasoning,
+                        reasoning = displayed,
                         streaming = streaming,
                         style = style,
                         maxHeight = maxHeight,
                         tailKey = tailKey,
+                        scrollState = tailScroll,
+                        controller = controller,
+                        nestedConnection = nestedConnection,
                     )
                 }
             }
@@ -371,9 +436,9 @@ private class ThinkingTailHeightLock {
 }
 
 /**
- * Bottom-aligned streaming tail. The whole tail is one BasicText with a
- * pre-styled AnnotatedString; the custom Layout measures it once per flush
- * with maxHeight = Infinity and never shrinks its height while streaming.
+ * Streaming thinking viewer. One BasicText with a pre-styled AnnotatedString
+ * inside one vertical scroll state. The height lock only ever grows, and the
+ * shared FollowEndController owns the single programmatic scroll to the end.
  */
 @Composable
 private fun ThinkingTailView(
@@ -382,6 +447,9 @@ private fun ThinkingTailView(
     style: MarkdownStyle,
     maxHeight: Dp,
     tailKey: Any,
+    scrollState: ScrollState,
+    controller: FollowEndController,
+    nestedConnection: NestedScrollConnection,
 ) {
     val colors = KnoxTheme.colors
     val fontScale = KnoxTheme.fontScale
@@ -409,48 +477,85 @@ private fun ThinkingTailView(
     }
     val styler = remember(tailKey, spec) { StreamingThinkingStyler(spec) }
     val annotated = remember(reasoning, styler) { styler.styled(reasoning) }
-    val lock = remember(tailKey, streaming) { ThinkingTailHeightLock() }
+    val lock = remember(tailKey) { ThinkingTailHeightLock() }
     val density = LocalDensity.current
     val maxHeightPx = with(density) { maxHeight.roundToPx() }
     val fadePx = with(density) { THINKING_TOP_FADE_DP.dp.toPx() }
     val fadeColor = colors.background
 
-    Layout(
-        content = {
-            BasicText(
-                text = annotated,
-                style = baseTextStyle,
-            )
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .clipToBounds()
-            .drawWithContent {
-                drawContent()
-                if (lock.overflowing && fadePx > 0f) {
-                    val fadeHeight = minOf(fadePx, size.height)
-                    if (fadeHeight > 0f) {
-                        drawRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(fadeColor, Color.Transparent),
-                                startY = 0f,
-                                endY = fadeHeight,
-                            ),
-                            topLeft = Offset.Zero,
-                            size = Size(size.width, fadeHeight),
-                        )
+    Box(Modifier.fillMaxWidth()) {
+        Layout(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clipToBounds()
+                .drawWithContent {
+                    drawContent()
+                    if (lock.overflowing && fadePx > 0f) {
+                        val fadeHeight = minOf(fadePx, size.height)
+                        if (fadeHeight > 0f) {
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(fadeColor, Color.Transparent),
+                                    startY = 0f,
+                                    endY = fadeHeight,
+                                ),
+                                topLeft = Offset.Zero,
+                                size = Size(size.width, fadeHeight),
+                            )
+                        }
                     }
+                },
+            content = {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .nestedScroll(nestedConnection)
+                        .verticalScroll(scrollState),
+                ) {
+                    BasicText(
+                        text = annotated,
+                        style = baseTextStyle,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             },
-    ) { measurables, constraints ->
-        val content = measurables.first().measure(
-            constraints.copy(maxHeight = Constraints.Infinity),
-        )
-        val height = maxOf(lock.lockedHeight, minOf(content.height, maxHeightPx))
-        lock.lockedHeight = height
-        lock.overflowing = content.height > height
-        layout(constraints.maxWidth, height) {
-            content.placeRelative(0, height - content.height)
+        ) { measurables, constraints ->
+            val width = constraints.maxWidth
+            val minHeight = lock.lockedHeight.coerceIn(0, maxHeightPx)
+            val content = measurables.first().measure(
+                Constraints(
+                    minWidth = 0,
+                    maxWidth = width,
+                    minHeight = minHeight,
+                    maxHeight = maxHeightPx,
+                ),
+            )
+            val height = maxOf(lock.lockedHeight, content.height).coerceIn(0, maxHeightPx)
+            lock.lockedHeight = height
+            lock.overflowing = content.height > height
+            layout(width, height) {
+                content.placeRelative(0, 0)
+            }
+        }
+        if (!controller.follow && streaming) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF262626))
+                    .border(1.dp, Color(0xFF333333), CircleShape)
+                    .clickable { controller.jumpToEnd() },
+                contentAlignment = Alignment.Center,
+            ) {
+                KnoxIcon(
+                    Icons.Outlined.ArrowDownward,
+                    "Jump to end",
+                    Modifier.size(18.dp),
+                    Color.White,
+                )
+            }
         }
     }
 }

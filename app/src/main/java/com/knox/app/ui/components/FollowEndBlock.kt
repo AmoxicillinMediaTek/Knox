@@ -5,7 +5,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -22,13 +21,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,13 +40,12 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.knox.app.ui.theme.KnoxTheme
-import kotlinx.coroutines.flow.conflate
 
 /**
- * The shared monospace follow-the-end block: while [running] is true it
- * follows the end of the text unless the user drags; dragging stops following
- * and a 32dp jump button appears. The follow threshold is 24dp. Used by the
- * bash tool console and the IDE run output panel; never allocates per frame.
+ * The shared monospace follow-the-end block. While [running] (and [followEnd])
+ * it follows the end of the text unless the user drags; dragging stops
+ * following and a 32dp jump button appears. The follow threshold is 24dp. Used
+ * by the bash tool console and the IDE run output panel.
  */
 @Composable
 fun FollowEndBlock(
@@ -71,45 +68,22 @@ fun FollowEndBlock(
 ) {
     val vertical = rememberScrollState()
     val horizontal = rememberScrollState()
-    var follow by remember { mutableStateOf(true) }
-    var dragging by remember { mutableStateOf(false) }
+    val density = LocalDensity.current
+    val thresholdPx = with(density) { 24.dp.toPx() }
+    val active = running && followEnd
+    val controller = remember(vertical) {
+        FollowEndController(
+            scrollState = vertical,
+            active = active,
+            thresholdPx = thresholdPx,
+        )
+    }
+    SideEffect { controller.active = active }
+    LaunchedEffect(controller) { controller.run() }
+
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    val threshold = with(LocalDensity.current) { 24.dp.toPx() }
     val tapState = rememberUpdatedState(onTapOffset)
     val longPressState = rememberUpdatedState(onLongPress)
-
-    LaunchedEffect(vertical) {
-        vertical.interactionSource.interactions.collect { interaction ->
-            when (interaction) {
-                is DragInteraction.Start -> dragging = true
-                is DragInteraction.Stop, is DragInteraction.Cancel -> dragging = false
-            }
-        }
-    }
-    LaunchedEffect(vertical, dragging, threshold) {
-        snapshotFlow { vertical.value to vertical.maxValue }.collect { (value, max) ->
-            val distance = (max - value).coerceAtLeast(0)
-            if (max > 0 && distance <= threshold) {
-                follow = true
-            } else if (dragging) {
-                follow = false
-            }
-        }
-    }
-    // The only code that scrolls this block. The jump button only turns follow
-    // on; this effect then scrolls to the new end once.
-    LaunchedEffect(vertical, horizontal, follow, followEnd) {
-        if (!follow || !followEnd) return@LaunchedEffect
-        snapshotFlow { vertical.maxValue }
-            .conflate()
-            .collect { max ->
-                if (max <= 0 || vertical.isScrollInProgress) return@collect
-                withFrameNanos { }
-                if (vertical.isScrollInProgress) return@collect
-                vertical.scrollTo(max)
-                horizontal.scrollTo(0)
-            }
-    }
 
     Box(modifier.fillMaxWidth()) {
         Box(
@@ -176,7 +150,7 @@ fun FollowEndBlock(
                 }
             }
         }
-        if (!follow && running) {
+        if (!controller.follow && active) {
             Box(
                 Modifier
                     .align(Alignment.BottomEnd)
@@ -185,7 +159,7 @@ fun FollowEndBlock(
                     .clip(RoundedCornerShape(50))
                     .background(androidx.compose.ui.graphics.Color(0xFF262626))
                     .border(1.dp, androidx.compose.ui.graphics.Color(0xFF333333), RoundedCornerShape(50))
-                    .clickable { follow = true },
+                    .clickable { controller.jumpToEnd() },
                 contentAlignment = Alignment.Center,
             ) {
                 KnoxIcon(

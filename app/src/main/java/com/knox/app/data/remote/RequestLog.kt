@@ -78,6 +78,9 @@ object RequestLog {
     private var startedAt = 0L
     private var nextIsCompaction = false
     private var stoppedByUserRound: Int? = null
+    private var skillsEnabled = 0
+    private var skillsCoreLoaded = false
+    private var skillGateBlocks = 0
 
     fun beginTurn(compaction: Boolean = false) = synchronized(lock) {
         rounds.clear()
@@ -87,6 +90,9 @@ object RequestLog {
         startedAt = System.currentTimeMillis()
         nextIsCompaction = compaction
         stoppedByUserRound = null
+        skillsEnabled = 0
+        skillsCoreLoaded = false
+        skillGateBlocks = 0
     }
 
     fun beginRound(number: Int) = synchronized(lock) {
@@ -193,6 +199,13 @@ object RequestLog {
     /** The user pressed Stop during the given round. */
     fun noteStoppedByUser(round: Int) = synchronized(lock) { stoppedByUserRound = round }
 
+    /** The skills of this turn: how many are enabled, whether the core skill was loaded. */
+    fun noteSkills(enabled: Int, coreLoaded: Boolean, gateBlocks: Int) = synchronized(lock) {
+        skillsEnabled = enabled
+        skillsCoreLoaded = coreLoaded
+        skillGateBlocks = gateBlocks
+    }
+
     fun noteUsage(usage: Usage) = synchronized(lock) { current?.usage = usage }
 
     fun setParsedCalls(calls: List<CallSnapshot>) = synchronized(lock) {
@@ -242,6 +255,10 @@ object RequestLog {
                 }
             }.distinct().joinToString("; ")
             if (toolsNote.isNotBlank()) builder.appendLine("Tools: $toolsNote")
+            builder.appendLine(
+                "skills enabled: ${skillsEnabled}, core loaded: ${yesNo(skillsCoreLoaded)}, " +
+                    "gate blocks: $skillGateBlocks",
+            )
             val localEngine = rounds.mapNotNull { it.localEngine }.distinct().joinToString(", ")
             if (localEngine.isNotBlank()) builder.appendLine("Local engine: llama.cpp $localEngine")
             val usage = rounds.lastOrNull { it.usage != null }?.usage

@@ -207,3 +207,23 @@ data class LocalModelEntity(
     val etag: String? = null,
     val errorMessage: String? = null,
 )
+
+/**
+ * A skill the user installed. The built-in skill is not a row: it lives in
+ * the assets and is never listed here.
+ */
+@Entity(tableName = "skills")
+data class SkillEntity(
+    @PrimaryKey val name: String,
+    val description: String = "",
+    val sourceRepo: String = "",
+    val sourceRef: String? = null,
+    val sourcePath: String? = null,
+    val contentHash: String = "",
+    val sizeBytes: Long = 0L,
+    val fileCount: Int = 0,
+    val hasScripts: Boolean = false,
+    val enabled: Boolean = true,
+    val installedAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)

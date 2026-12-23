@@ -25,6 +25,20 @@ import io.github.rosemoe.sora.widget.style.DiagnosticIndicatorStyle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+/** Last values applied to one editor view, so recomposition never re-applies them. */
+private class EditorApplied {
+    var fontSize = Float.NaN
+    var wordWrap: Boolean? = null
+    var tabWidth = -1
+    var lineNumbers: Boolean? = null
+    var indentGuides: Boolean? = null
+    var editable: Boolean? = null
+    var markersSet = false
+    var lastMarkers: IntArray? = null
+    var diagnosticsSet = false
+    var lastDiagnostics: DiagnosticsContainer? = null
+}
+
 /**
  * Sora CodeEditor with a dedicated left gutter column for error/warning
  * markers. Markers are drawn inside the editor's own coordinate space after
@@ -32,6 +46,8 @@ import kotlinx.coroutines.withContext
  * With word wrap on, the marker is drawn on the first row of the line only.
  */
 class KnoxSoraEditor(context: Context) : CodeEditor(context) {
+
+    internal val applied = EditorApplied()
 
     private val markerFill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val markerText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -210,14 +226,46 @@ fun KnoxCodeEditor(
             }
         },
         update = { view ->
-            view.setTextSize(fontSize)
-            view.setWordwrap(wordWrap)
-            view.setTabWidth(tabWidth)
-            view.setLineNumberEnabled(lineNumbers)
-            view.setBlockLineEnabled(indentGuides)
-            view.setEditable(editable)
-            view.setGutterMarkers(gutterMarkers)
-            view.setDiagnostics(diagnostics)
+            val applied = view.applied
+            if (applied.fontSize != fontSize) {
+                view.setTextSize(fontSize)
+                applied.fontSize = fontSize
+            }
+            if (applied.wordWrap != wordWrap) {
+                view.setWordwrap(wordWrap)
+                applied.wordWrap = wordWrap
+            }
+            if (applied.tabWidth != tabWidth) {
+                view.setTabWidth(tabWidth)
+                applied.tabWidth = tabWidth
+            }
+            if (applied.lineNumbers != lineNumbers) {
+                view.setLineNumberEnabled(lineNumbers)
+                applied.lineNumbers = lineNumbers
+            }
+            if (applied.indentGuides != indentGuides) {
+                view.setBlockLineEnabled(indentGuides)
+                applied.indentGuides = indentGuides
+            }
+            if (applied.editable != editable) {
+                view.setEditable(editable)
+                applied.editable = editable
+            }
+            // The IDE applies diagnostics and gutter markers imperatively
+            // from its problems effect. A null parameter means "not owned by
+            // this call site", so recomposition must not wipe them.
+            if (gutterMarkers != null && (!applied.markersSet || applied.lastMarkers !== gutterMarkers)) {
+                view.setGutterMarkers(gutterMarkers)
+                applied.markersSet = true
+                applied.lastMarkers = gutterMarkers
+            }
+            if (diagnostics != null &&
+                (!applied.diagnosticsSet || applied.lastDiagnostics !== diagnostics)
+            ) {
+                view.setDiagnostics(diagnostics)
+                applied.diagnosticsSet = true
+                applied.lastDiagnostics = diagnostics
+            }
             view.onMarkerTap = { line -> markerTapState.value?.invoke(line) }
             if (content != null && view.getText() !== content) {
                 view.setText(content, true, null)

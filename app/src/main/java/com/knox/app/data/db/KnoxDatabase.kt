@@ -16,8 +16,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LocalModelEntity::class,
         ProjectEntity::class,
         RunConfigEntity::class,
+        SkillEntity::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = false,
 )
 abstract class KnoxDatabase : RoomDatabase() {
@@ -28,6 +29,7 @@ abstract class KnoxDatabase : RoomDatabase() {
     abstract fun localModelDao(): LocalModelDao
     abstract fun projectDao(): ProjectDao
     abstract fun runConfigDao(): RunConfigDao
+    abstract fun skillDao(): SkillDao
 
     companion object {
         /** Adds the isCustom flag to models without touching existing rows. */
@@ -161,6 +163,28 @@ abstract class KnoxDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds the installed skills. The built-in skill is not a row. */
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """CREATE TABLE IF NOT EXISTS `skills` (
+                        `name` TEXT NOT NULL PRIMARY KEY,
+                        `description` TEXT NOT NULL DEFAULT '',
+                        `sourceRepo` TEXT NOT NULL DEFAULT '',
+                        `sourceRef` TEXT,
+                        `sourcePath` TEXT,
+                        `contentHash` TEXT NOT NULL DEFAULT '',
+                        `sizeBytes` INTEGER NOT NULL DEFAULT 0,
+                        `fileCount` INTEGER NOT NULL DEFAULT 0,
+                        `hasScripts` INTEGER NOT NULL DEFAULT 0,
+                        `enabled` INTEGER NOT NULL DEFAULT 1,
+                        `installedAt` INTEGER NOT NULL DEFAULT 0,
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0
+                    )""".trimIndent(),
+                )
+            }
+        }
+
         fun build(context: Context): KnoxDatabase = Room.databaseBuilder(
             context.applicationContext,
             KnoxDatabase::class.java,
@@ -175,6 +199,7 @@ abstract class KnoxDatabase : RoomDatabase() {
             MIGRATION_7_8,
             MIGRATION_8_9,
             MIGRATION_9_10,
+            MIGRATION_10_11,
         ).build()
     }
 }
