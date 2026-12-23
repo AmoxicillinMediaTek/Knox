@@ -125,13 +125,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-private data class ScrollButtonMetrics(
-    val distance: Float,
-    val viewport: Float,
-    val itemCount: Int,
-    val atBottom: Boolean,
-)
-
 @Composable
 fun ChatScreen(
     container: AppContainer,

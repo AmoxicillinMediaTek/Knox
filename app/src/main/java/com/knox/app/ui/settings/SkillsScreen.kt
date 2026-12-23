@@ -524,7 +524,7 @@ private fun SkillReviewRow(
                 color = colors.textSecondary,
                 style = KnoxTheme.typography.small.copy(fontSize = scaledSp(14f)),
                 maxLines = 2,
-                overflow = androidx.compose.ui.text.TextOverflow.Ellipsis,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
         }
         Spacer(Modifier.height(8.dp))

@@ -647,7 +647,7 @@ class ChatViewModel(
         localContext: Long? = null,
     ): ContextUsage {
         val limit = localContext?.takeIf { it > 0L }
-            ?: override?.takeIf { it > 0 }
+            ?: override?.takeIf { it > 0 }?.toLong()
             ?: model?.contextLength?.takeIf { it > 0L }
         val source = when {
             localContext != null && localContext > 0L -> "model"

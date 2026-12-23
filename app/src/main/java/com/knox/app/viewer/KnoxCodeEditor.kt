@@ -26,7 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Last values applied to one editor view, so recomposition never re-applies them. */
-private class EditorApplied {
+internal class EditorApplied {
     var fontSize = Float.NaN
     var wordWrap: Boolean? = null
     var tabWidth = -1

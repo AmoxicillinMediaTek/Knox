@@ -132,6 +132,11 @@ class SkillRepository(
     /** The files of an installed skill. */
     fun listFiles(name: String): List<SkillFile> = storage.listFiles(name)
 
+    /** Deletes the extracted repository of a fetch. */
+    fun deleteTemp(folder: File) {
+        storage.deleteTemp(folder)
+    }
+
     /** The hash of a skill of a downloaded repository. */
     fun hashOf(skill: DiscoveredSkill, extracted: File): String? {
         val folder = File(extracted, skill.folder)
@@ -219,7 +224,7 @@ class SkillRepository(
      * The text of the `load_skill` tool description. It lists the enabled
      * skills with their descriptions and never the built-in one.
      */
-    fun toolDescription(): String {
+    suspend fun toolDescription(): String {
         val builder = StringBuilder()
         builder.append(
             "Load the full instructions of a skill by name. Before your first use of any other " +

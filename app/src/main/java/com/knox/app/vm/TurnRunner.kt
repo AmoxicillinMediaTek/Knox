@@ -408,7 +408,7 @@ class TurnRunner(
                         compactionStream = CompactionStream(messageId, ""),
                     )
                 }
-                runCompactionStream(session, messageId, params, transcript)
+                runCompactionStream(session, messageId, params.params, transcript)
             } catch (ce: CancellationException) {
                 session.ui.update { it.copy(streaming = StreamingState()) }
                 throw ce

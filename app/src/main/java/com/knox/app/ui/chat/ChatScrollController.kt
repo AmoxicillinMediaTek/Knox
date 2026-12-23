@@ -308,6 +308,14 @@ internal class ChatScrollController(
     private fun canScrollNow(): Boolean =
         follow && !dragging && !listState.isScrollInProgress && listState.canScrollForward
 
+    /** The metrics of the scroll-to-bottom button. */
+    private data class ScrollButtonMetrics(
+        val distance: Float,
+        val viewport: Float,
+        val itemCount: Int,
+        val atBottom: Boolean,
+    )
+
     private data class DetectorSnapshot(
         val nearBottom: Boolean,
         val position: Pair<Int, Int>,
@@ -320,10 +328,3 @@ internal class ChatScrollController(
         const val TAG = "ChatScroll"
     }
 }
-
-private data class ScrollButtonMetrics(
-    val distance: Float,
-    val viewport: Float,
-    val itemCount: Int,
-    val atBottom: Boolean,
-)
