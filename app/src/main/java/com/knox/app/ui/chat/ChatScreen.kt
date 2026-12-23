@@ -52,7 +52,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -169,6 +168,7 @@ fun ChatScreen(
     val contextUsage by viewModel.contextUsage.collectAsStateWithLifecycle()
     val memoryWarning by viewModel.memoryWarning.collectAsStateWithLifecycle()
     val hasSomethingToCompact by viewModel.hasSomethingToCompact.collectAsStateWithLifecycle()
+    val isTurnActive by viewModel.isTurnActive.collectAsStateWithLifecycle()
     val pendingReturn by container.ideBridge.pending.collectAsStateWithLifecycle()
     val pendingProjectId by viewModel.pendingProjectId.collectAsStateWithLifecycle()
     val pendingProjectName by produceState<String?>(null, pendingProjectId) {
@@ -196,7 +196,11 @@ fun ChatScreen(
         { container.alpineManager.install() }
     }
 
-    var input by rememberSaveable { mutableStateOf("") }
+    // The composer belongs to a session, not to a chat id: the first send of a
+    // new chat changes the chat id but keeps the session, so the text is never
+    // re-keyed and never carried into another chat.
+    var composerSession by rememberSaveable { mutableStateOf(0L) }
+    var input by rememberSaveable(composerSession) { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
     var showExitDialog by rememberSaveable { mutableStateOf(false) }
     var searchFocused by remember { mutableStateOf(false) }
@@ -211,7 +215,8 @@ fun ChatScreen(
     var regenerateTarget by remember { mutableStateOf<Long?>(null) }
 
     LaunchedEffect(pendingReturn) {
-        val request = pendingReturn ?: return@LaunchedEffect
+        // Taking the request clears it, so it can never be applied twice.
+        val request = container.ideBridge.consume() ?: return@LaunchedEffect
         if (request.chatId != null) {
             viewModel.selectChat(request.chatId)
         } else if (request.newProjectId != null) {
@@ -222,7 +227,6 @@ fun ChatScreen(
             input = prefill
             composerFocusTick++
         }
-        container.ideBridge.consume()
     }
     LaunchedEffect(composerFocusTick) {
         if (composerFocusTick > 0) {
@@ -233,17 +237,18 @@ fun ChatScreen(
 
 
     val listState = rememberLazyListState()
-    val thinkingStates = remember { mutableStateMapOf<Long, ThinkingAccordionState>() }
-    val thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState = { id, initialExpanded ->
-        thinkingStates[id] ?: ThinkingAccordionState(initialExpanded).also { thinkingStates[id] = it }
-    }
     val density = LocalDensity.current
+    // The follow loop reads the flag through a state holder, so the
+    // controller itself is never recreated.
+    val turnActiveFlag = remember { mutableStateOf(false) }
+    SideEffect { turnActiveFlag.value = isTurnActive }
     val scrollController = remember(listState, density) {
         ChatScrollController(
             listState = listState,
             spacingPx = with(density) { 16.dp.toPx() },
             anchorHeightPx = with(density) { 1.dp.toPx() },
             dragThresholdPx = with(density) { 24.dp.toPx() },
+            turnActive = { turnActiveFlag.value },
         )
     }
     LaunchedEffect(scrollController) {
@@ -386,11 +391,15 @@ fun ChatScreen(
             val stored = attachments
                 .filter { it.kind == AttachmentKind.IMAGE }
                 .mapNotNull { attachment -> attachment.dataUrl?.let { StoredAttachment("image", attachment.name, it) } }
-            viewModel.send(body, stored)
+            val accepted = viewModel.send(body, stored)
             scrollController.onSend()
-            input = ""
-            attachments = emptyList()
-            editingMessage = null
+            if (accepted) {
+                // The composer is only written by the user, the one-shot IDE
+                // prefill and the edit flow. Nothing puts the sent text back.
+                input = ""
+                attachments = emptyList()
+                editingMessage = null
+            }
         }
     }
 
@@ -439,6 +448,8 @@ fun ChatScreen(
     // Leaving the chat route must not leave any overlay state behind.
     DisposableEffect(Unit) {
         onDispose {
+            // A pending IDE request must not survive leaving the chat.
+            container.ideBridge.consume()
             showExitDialog = false
             showModelSettings = false
             viewModel.setModelSettingsOpen(false)
@@ -455,6 +466,8 @@ fun ChatScreen(
 
     CompositionLocalProvider(
         LocalOpenInIde provides { chatId, path, line -> onOpenIde(chatId, path, line) },
+        LocalChatManualToggle provides { scrollController.onManualToggle() },
+        LocalExpandedState provides viewModel.expansions,
     ) {
     Box(Modifier.fillMaxSize().background(colors.background)) {
         Box(
@@ -472,6 +485,7 @@ fun ChatScreen(
                     onOpenIde = { onOpenIde(activeChatId, null, null) },
                     onNewChat = {
                         editingMessage = null
+                        composerSession++
                         input = ""
                         attachments = emptyList()
                         viewModel.setSearchQuery("")
@@ -494,7 +508,6 @@ fun ChatScreen(
                         noProviders = (providers.isEmpty() || !settings.thirdPartyEnabled) &&
                             localModels.none { it.status == "ready" },
                         editingMessageId = editingMessage?.id,
-                        thinkingStateFor = thinkingStateFor,
                         onOpenProviders = onOpenProviders,
                         onCopy = copyText,
                         onSelect = { selectText = it },
@@ -577,6 +590,8 @@ fun ChatScreen(
                     onSearchFocusChange = { searchFocused = it },
                     onSelectChat = { id ->
                         editingMessage = null
+                        // Another chat starts with an empty composer.
+                        composerSession++
                         scrollController.onStart()
                         viewModel.selectChat(id)
                         drawerClose()
@@ -874,7 +889,6 @@ private fun MessageList(
     showEmpty: Boolean,
     noProviders: Boolean,
     editingMessageId: Long?,
-    thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState,
     onOpenProviders: () -> Unit,
     onOpenThirdPartyProviders: () -> Unit,
     onCopy: (String) -> Unit,
@@ -959,9 +973,7 @@ private fun MessageList(
                         chatId = chatId,
                         actionsVisible = !streaming.active,
                         isLastTurn = isLast,
-                        thinkingStateFor = thinkingStateFor,
                         onCopy = onCopy,
-                        onSelect = onSelect,
                         onShare = onShare,
                         onRegenerate = {
                             row.firstId?.let { id -> onRegenerate(id, isLast) }
@@ -991,7 +1003,6 @@ private fun MessageList(
                 StreamingMessageRow(
                     state = streaming,
                     streamingSnapshot = streamingSnapshot,
-                    thinkingStateFor = thinkingStateFor,
                     onCopyCode = onCopy,
                 )
             }

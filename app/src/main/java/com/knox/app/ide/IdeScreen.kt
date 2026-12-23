@@ -2345,6 +2345,7 @@ private fun RunPanel(
                 text = run.output,
                 annotated = annotated,
                 running = run.running,
+                followEnd = true,
                 maxHeight = height,
                 textColor = colors.textPrimary,
                 onTapOffset = { offset ->

@@ -10,10 +10,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.receiveAsFlow
 
 /** Key of the final 1 dp item that every chat scroll targets. */
@@ -24,11 +23,13 @@ internal const val CHAT_BOTTOM_ANCHOR_KEY = "bottom-anchor"
  *
  * [follow] is on at start, send, the scroll-to-bottom button and whenever the
  * user reaches the bottom. It turns off when a user drag begins away from the
- * bottom (checked once per drag), never because of a scroll the app made.
+ * bottom (checked once per drag) and when the user opens a drop-down while a
+ * turn is running. It never turns on because of a scroll the app made.
  *
- * All content-growth triggers and explicit requests are conflated into a single
- * collector that scrolls at most once per frame and only while following, idle
- * and able to scroll forward. No other code calls a lazy-list scroll function.
+ * The list only follows the content while a turn is active ([turnActive]):
+ * a finished chat never scrolls by itself, so opening or closing a drop-down
+ * cannot move it. Explicit requests (send, scroll-to-bottom button, chat
+ * opened, keyboard) scroll even when no turn is running.
  */
 @Stable
 internal class ChatScrollController(
@@ -36,6 +37,8 @@ internal class ChatScrollController(
     private val spacingPx: Float,
     private val anchorHeightPx: Float,
     private val dragThresholdPx: Float,
+    /** True while a turn is running: connecting, streaming, a tool or a compaction. */
+    private val turnActive: () -> Boolean = { false },
 ) {
     var follow by mutableStateOf(true)
         private set
@@ -46,14 +49,22 @@ internal class ChatScrollController(
     /** One pending scroll request; the follow loop consumes it in its coroutine. */
     private val requests = Channel<Unit>(Channel.CONFLATED)
 
+    /**
+     * An explicit request stays pending until it could really scroll: the
+     * list is often not laid out yet when a chat is opened.
+     */
+    private var explicitPending = false
+
     fun onStart() {
         follow = true
+        explicitPending = true
         requests.trySend(Unit)
         Log.d(TAG, "follow on: start")
     }
 
     fun onSend() {
         follow = true
+        explicitPending = true
         requests.trySend(Unit)
         Log.d(TAG, "follow on: send")
     }
@@ -66,8 +77,21 @@ internal class ChatScrollController(
     /** The scroll-to-bottom button, compaction and keyboard end here. */
     fun goToBottom() {
         follow = true
+        explicitPending = true
         requests.trySend(Unit)
         Log.d(TAG, "follow on: request")
+    }
+
+    /**
+     * A drop-down was opened or closed by the user. It never scrolls and never
+     * turns follow on. While a turn is running the user is reading, so follow
+     * is turned off and the scroll-to-bottom button brings it back.
+     */
+    fun onManualToggle() {
+        if (turnActive()) {
+            if (follow) Log.d(TAG, "follow off: manual drop-down toggle")
+            follow = false
+        }
     }
 
     suspend fun observeDragInteractions() {
@@ -103,27 +127,57 @@ internal class ChatScrollController(
     }
 
     /**
-     * Single scroll owner. Content growth emits (item count, last real item
-     * size); explicit requests are injected through a conflated channel. Both
-     * are conflated, waited to the next frame, then at most one
-     * `scrollToItem(anchor)` runs.
+     * Single scroll owner. Explicit requests (send, scroll-to-bottom button,
+     * chat opened) arrive through a conflated channel and always scroll.
+     * Content growth emits (item count, last real item size) and is only
+     * followed while a turn is active. Both wait for the next frame and then
+     * run at most one `scrollToItem(anchor)`.
      */
     suspend fun runFollowLoop() {
         val contentTriggers = snapshotFlow {
             val info = listState.layoutInfo
             val lastReal = info.visibleItemsInfo.lastOrNull { it.key != CHAT_BOTTOM_ANCHOR_KEY }
             info.totalItemsCount to (lastReal?.size ?: 0)
-        }.distinctUntilChanged().map { Unit }
+        }.distinctUntilChanged()
 
-        merge(contentTriggers, requests.receiveAsFlow())
-            .conflate()
-            .collect {
-                if (!canScrollNow()) return@collect
-                withFrameNanos { }
-                if (!canScrollNow()) return@collect
-                val anchorIndex = listState.layoutInfo.totalItemsCount - 1
-                if (anchorIndex >= 0) listState.scrollToItem(anchorIndex)
+        coroutineScope {
+            // An explicit request (send, scroll-to-bottom button, chat opened)
+            // always scrolls, also when no turn is running.
+            launch {
+                requests.receiveAsFlow().collect { scrollToAnchor(explicit = true) }
             }
+            // Content growth is only followed while a turn is active, so a
+            // finished chat never scrolls by itself. A pending explicit
+            // request still runs, also without a turn.
+            launch {
+                contentTriggers.collect {
+                    if (explicitPending) {
+                        scrollToAnchor(explicit = true)
+                    } else if (turnActive()) {
+                        scrollToAnchor(explicit = false)
+                    }
+                }
+            }
+        }
+    }
+
+    /** One scroll to the bottom anchor, at most one per frame. */
+    private suspend fun scrollToAnchor(explicit: Boolean) {
+        if (!canScrollNow()) {
+            // Keep an explicit request until the list can really scroll.
+            if (explicit) explicitPending = true
+            return
+        }
+        withFrameNanos { }
+        if (!canScrollNow()) {
+            if (explicit) explicitPending = true
+            return
+        }
+        val anchorIndex = listState.layoutInfo.totalItemsCount - 1
+        if (anchorIndex >= 0) {
+            listState.scrollToItem(anchorIndex)
+            explicitPending = false
+        }
     }
 
     /** Follow, idle, and not already clamped at the end. */

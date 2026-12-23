@@ -29,7 +29,13 @@ class IdeBridge {
         _pending.value = ChatReturnRequest(newProjectId = projectId)
     }
 
-    fun consume() {
+    /**
+     * Takes the pending request and clears it in one go, so it can never be
+     * delivered (and applied) twice.
+     */
+    fun consume(): ChatReturnRequest? {
+        val request = _pending.value
         _pending.value = null
+        return request
     }
 }

@@ -4,7 +4,6 @@ import android.util.Log
 import com.knox.app.data.db.LocalModelEntity
 import com.knox.app.data.db.ProviderEntity
 import com.knox.app.data.local.LlamaServerManager
-import com.knox.app.data.prefs.SettingsRepository
 import com.knox.app.data.remote.ApiException
 import com.knox.app.data.remote.ChatApi
 import com.knox.app.data.repo.ChatRepository
@@ -28,7 +27,6 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class ChatTitleGenerator(
     private val appScope: CoroutineScope,
-    private val settingsRepository: SettingsRepository,
     private val chatRepository: ChatRepository,
     private val providerRepository: ProviderRepository,
     private val llama: LlamaServerManager,
@@ -69,8 +67,6 @@ class ChatTitleGenerator(
             return
         }
         appScope.launch(Dispatchers.IO) {
-            val settings = runCatching { settingsRepository.readSettings() }.getOrNull() ?: return@launch
-            if (!settings.aiChatTitles) return@launch
             if (!chatRepository.hasTemporaryTitle(request.chatId)) return@launch
             if (local != null) {
                 waiting[request.chatId] = request

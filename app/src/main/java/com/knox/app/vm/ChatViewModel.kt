@@ -196,6 +196,9 @@ class ChatViewModel(
     }
 
     /** The one live activity indicator of the turn (never persisted). */
+    /** The open/closed state of the drop-downs in the chat. */
+    val expansions = ExpandedStateHolder()
+
     private val _turnActivity = MutableStateFlow<TurnActivity>(TurnActivity.Idle)
     val turnActivity: StateFlow<TurnActivity> = _turnActivity.asStateFlow()
 
@@ -254,6 +257,29 @@ class ChatViewModel(
 
     private val _compactionStream = MutableStateFlow<CompactionStream?>(null)
     val compactionStream: StateFlow<CompactionStream?> = _compactionStream.asStateFlow()
+
+    /**
+     * True while a turn is running: connecting, streaming the answer, a tool
+     * preparing or running, or a compaction in progress. The chat list only
+     * follows the content while this is true, so a finished chat never scrolls
+     * by itself.
+     */
+    val isTurnActive: StateFlow<Boolean> = combine(
+        streaming,
+        turnActivity,
+        compactionStream,
+    ) { state, activity, compaction ->
+        state.active ||
+            state.connecting ||
+            activity is TurnActivity.Connecting ||
+            activity is TurnActivity.PreparingTool ||
+            activity is TurnActivity.RunningTool ||
+            compaction != null
+    }.distinctUntilChanged().stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        false,
+    )
 
     private val _activeCompactionId = MutableStateFlow<Long?>(null)
     val activeCompactionId: StateFlow<Long?> = _activeCompactionId.asStateFlow()
@@ -362,6 +388,7 @@ class ChatViewModel(
     private var compactionJob: Job? = null
     @Volatile private var activeSession: StreamingSession? = null
     private val streamingPersistMutex = Mutex()
+    private val persistVersions = ConcurrentHashMap<Long, Long>()
     private var starting = false
     /** Counts the turns, so a deferred chat title knows whether a new one started. */
     private var turnToken = 0L
@@ -491,10 +518,15 @@ class ChatViewModel(
         _turnActivity.value = TurnActivity.RunningTool(call.id, call.name, startedAt)
     }
 
-    fun send(text: String, attachments: List<StoredAttachment>) {
+    /**
+     * Sends a message. Returns true when the message was accepted (stored, or
+     * waiting for the memory warning to be confirmed); false when it was
+     * rejected, so the composer keeps the text the user typed.
+     */
+    fun send(text: String, attachments: List<StoredAttachment>): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() && attachments.isEmpty()) return
-        if (_streaming.value.active || compactionJob?.isActive == true) return
+        if (trimmed.isEmpty() && attachments.isEmpty()) return false
+        if (_streaming.value.active || compactionJob?.isActive == true) return false
         if (!settings.value.hasActiveModel) {
             viewModelScope.launch {
                 _activeChatId.value?.takeIf { it > 0L }?.let { id ->
@@ -504,7 +536,7 @@ class ChatViewModel(
                     )
                 }
             }
-            return
+            return false
         }
         val local = activeLocalModel()
         if (local != null) {
@@ -512,10 +544,11 @@ class ChatViewModel(
             if (warning != null && !llama.isRunningModel(local.id)) {
                 pendingSend = trimmed to attachments
                 _memoryWarning.value = warning
-                return
+                return true
             }
         }
         startConversation(trimmed, attachments, editFromIndex = null)
+        return true
     }
 
     fun loadAnyway() {
@@ -704,6 +737,8 @@ class ChatViewModel(
         var rounds = 0
         var completed = false
         var turnSucceeded = false
+        var cancelledUnexpectedly = false
+        var turnError: Throwable? = null
         var argumentFailureStreak = 0
         var finalState = RequestLog.TurnState.FINISHED
         var lastAssistantId: Long? = null
@@ -775,15 +810,24 @@ class ChatViewModel(
                     runCatching { completeInterruptedTurn(chatId) }
                 }
                 RequestLog.noteStoppedByUser(rounds.coerceAtLeast(1))
+            } else {
+                // Something other than the Stop button ended the turn.
+                cancelledUnexpectedly = true
+                turnError = ce
             }
             throw ce
         } catch (t: Exception) {
             Log.e(TAG, "Assistant loop failed", t)
             finalState = RequestLog.TurnState.FAILED
+            turnError = t
             runCatching {
                 chatRepository.addErrorMessage(chatId, chatRepository.describeFailure(params, t))
             }
         } finally {
+            // The finalizer always runs, also when the turn was cancelled.
+            withContext(NonCancellable) {
+                finalizeTurn(chatId, cancelledUnexpectedly, turnError)
+            }
             if (turnSucceeded) titleGenerator.onTurnFinished(chatId, turnToken)
             RequestLog.finishTurn(finalState)
             publishStreamingSnapshot(StreamingSnapshot())
@@ -795,6 +839,41 @@ class ChatViewModel(
             _liveTools.update { list -> list.filter { it.cancelled } }
             stopRequested = false
             stoppedToolName = null
+        }
+    }
+
+    /**
+     * Ends a turn. It flushes what the buffer still holds, makes sure the turn
+     * shows something and never swallows a cancellation: the caller rethrows
+     * it after this ran.
+     */
+    private suspend fun finalizeTurn(
+        chatId: Long,
+        cancelledUnexpectedly: Boolean,
+        error: Throwable?,
+    ) {
+        // The buffer of a round that never reached its final write.
+        val session = activeSession
+        if (session != null) {
+            runCatching { persistSessionProgress(session) }
+            runCatching { session.close() }
+            activeSession = null
+        }
+        val kind = if (cancelledUnexpectedly) "ended_unexpectedly" else "empty"
+        val message = if (cancelledUnexpectedly) {
+            "The response ended unexpectedly."
+        } else {
+            "The model returned an empty response."
+        }
+        val details = error?.let { cause ->
+            val text = cause.message.orEmpty().take(240)
+            if (text.isBlank()) cause.javaClass.simpleName else "${cause.javaClass.simpleName}: $text"
+        }
+        val written = runCatching {
+            chatRepository.ensureTurnHasNotice(chatId, kind, message, details)
+        }.getOrDefault(false)
+        if (written) {
+            Log.w(TAG, "The turn ended without a visible answer; a notice was written")
         }
     }
 
@@ -874,6 +953,10 @@ class ChatViewModel(
         streamingPersistMutex.withLock {
             if (session.isClosed()) return
             val persist = session.pendingPersist() ?: return
+            // One writer per message: an older buffer version never wins.
+            val written = persistVersions[session.messageId] ?: 0L
+            if (persist.version < written) return
+            persistVersions[session.messageId] = persist.version
             chatRepository.persistStreamingProgress(
                 id = session.messageId,
                 content = persist.content,

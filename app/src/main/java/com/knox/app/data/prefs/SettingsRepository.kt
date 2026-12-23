@@ -144,8 +144,6 @@ data class AppSettings(
     val modelSettings: Map<String, ModelSetting> = emptyMap(),
     val thirdPartyEnabled: Boolean = true,
     val localModelsEnabled: Boolean = true,
-    /** The model names a new chat after its first message. */
-    val aiChatTitles: Boolean = true,
     val llamaThreads: Int = 0,
     val llamaIdleMinutes: Int = 10,
     val dotprodFailed: Boolean = false,
@@ -220,7 +218,6 @@ class SettingsRepository(
         val selfTestShim = booleanPreferencesKey("alpine_selftest_shim")
         val thirdPartyEnabled = booleanPreferencesKey("third_party_enabled")
         val localModelsEnabled = booleanPreferencesKey("local_models_enabled")
-        val aiChatTitles = booleanPreferencesKey("ai_chat_titles")
         val llamaThreads = intPreferencesKey("llama_threads")
         val llamaIdleMinutes = intPreferencesKey("llama_idle_minutes")
         val dotprodFailed = booleanPreferencesKey("llama_dotprod_failed")
@@ -256,7 +253,6 @@ class SettingsRepository(
             modelSettings = parseModelSettings(prefs[Keys.modelSettings]),
             thirdPartyEnabled = prefs[Keys.thirdPartyEnabled] ?: true,
             localModelsEnabled = prefs[Keys.localModelsEnabled] ?: true,
-            aiChatTitles = prefs[Keys.aiChatTitles] ?: true,
             llamaThreads = prefs[Keys.llamaThreads] ?: 0,
             llamaIdleMinutes = prefs[Keys.llamaIdleMinutes] ?: 10,
             dotprodFailed = prefs[Keys.dotprodFailed] ?: false,
@@ -477,9 +473,6 @@ class SettingsRepository(
             prefs[Keys.activeModel] = ""
         }
     }
-
-    suspend fun setAiChatTitles(enabled: Boolean) =
-        context.settingsDataStore.edit { it[Keys.aiChatTitles] = enabled }
 
     suspend fun setLlamaThreads(value: Int) = context.settingsDataStore.edit { it[Keys.llamaThreads] = value.coerceAtLeast(0) }
     suspend fun setLlamaIdleMinutes(value: Int) = context.settingsDataStore.edit { it[Keys.llamaIdleMinutes] = value.coerceAtLeast(0) }

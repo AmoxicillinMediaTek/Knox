@@ -80,6 +80,8 @@ import com.knox.app.util.formatSeconds
 import com.knox.app.vm.StreamingSnapshot
 import com.knox.app.vm.StreamingState
 import kotlinx.coroutines.flow.StateFlow
+import com.knox.app.vm.ExpandedStateHolder
+import com.knox.app.vm.Expansion
 
 @Composable
 fun UserMessageRow(
@@ -123,7 +125,6 @@ fun UserMessageRow(
 fun AssistantMessageRow(
     message: MessageEntity,
     onCopy: (String) -> Unit,
-    onSelect: (String) -> Unit,
     onShare: (String) -> Unit,
     onCopyCode: (String) -> Unit,
 ) {
@@ -132,11 +133,10 @@ fun AssistantMessageRow(
     val (reasoning, answer) = remember(message.content, message.reasoning) {
         ThinkingParser.splitStored(message.content, message.reasoning)
     }
-    val thinkingState = remember(message.id) { ThinkingAccordionState(initialExpanded = false) }
     Column(Modifier.fillMaxWidth()) {
         if (reasoning.isNotBlank()) {
             ThinkingAccordion(
-                state = thinkingState,
+                key = ExpandedStateHolder.thinkingKey(message.id),
                 reasoning = reasoning,
                 thinkingMs = message.thinkingMs,
                 thinking = false,
@@ -150,7 +150,6 @@ fun AssistantMessageRow(
         }
         MessageActions(
             onCopy = { onCopy(answer) },
-            onSelect = { onSelect(answer) },
             onShare = { onShare(answer) },
             onEdit = null,
         )
@@ -161,7 +160,6 @@ fun AssistantMessageRow(
 fun StreamingMessageRow(
     state: StreamingState,
     streamingSnapshot: StateFlow<StreamingSnapshot>,
-    thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState,
     onCopyCode: (String) -> Unit,
 ) {
     // Only the one active streaming row collects the 80 ms snapshot flow.
@@ -172,15 +170,14 @@ fun StreamingMessageRow(
     val active = overlayGuard.accept(snapshot, state.messageId)
     val reasoning = active?.reasoning.orEmpty()
     val answer = active?.answer.orEmpty()
-    val fallbackThinkingState = remember { ThinkingAccordionState(initialExpanded = !state.answerStarted) }
-    val thinkingState = state.messageId
-        ?.let { id -> thinkingStateFor(id, !state.answerStarted) }
-        ?: fallbackThinkingState
+    val thinkingKey = state.messageId
+        ?.let { ExpandedStateHolder.thinkingKey(it) }
+        ?: ExpandedStateHolder.thinkingKey(-(state.startedAt + 1L))
     val tailKey = (state.messageId ?: 0L) to state.startedAt
     Column(Modifier.fillMaxWidth()) {
         if (reasoning.isNotBlank()) {
             ThinkingAccordion(
-                state = thinkingState,
+                key = thinkingKey,
                 reasoning = reasoning,
                 thinkingMs = state.thinkingMs,
                 thinking = !state.answerStarted,
@@ -199,16 +196,6 @@ fun StreamingMessageRow(
             )
         }
     }
-}
-
-/**
- * Per-message accordion state, shared by the live streaming row and the stored
- * turn row so the open/closed choice survives the switch from streaming to the
- * database row.
- */
-class ThinkingAccordionState(initialExpanded: Boolean) {
-    var expanded by mutableStateOf(initialExpanded)
-    var userToggled by mutableStateOf(false)
 }
 
 /**
@@ -254,7 +241,7 @@ private class StreamingOverlayGuard {
 
 @Composable
 fun ThinkingAccordion(
-    state: ThinkingAccordionState,
+    key: String,
     reasoning: String,
     thinkingMs: Long?,
     thinking: Boolean,
@@ -263,16 +250,21 @@ fun ThinkingAccordion(
     tailKey: Any = 0L,
 ) {
     val colors = KnoxTheme.colors
+    val expansions = LocalExpandedState.current
+    val expansion = expansions?.expansion(key, thinking) ?: Expansion(thinking)
 
-    LaunchedEffect(thinking) {
-        if (!state.userToggled) state.expanded = thinking
+    LaunchedEffect(thinking, key) {
+        // The automatic collapse at the end of thinking keeps working.
+        if (!expansion.userToggled) expansions?.setExpanded(key, thinking)
     }
 
+    val manualToggle = LocalChatManualToggle.current
     KnoxAccordion(
-        expanded = state.expanded,
+        expanded = expansion.expanded,
         onToggle = {
-            state.userToggled = true
-            state.expanded = !state.expanded
+            // A manual toggle never scrolls the chat list.
+            manualToggle?.invoke()
+            expansions?.toggle(key, thinking)
         },
         header = {
             KnoxIcon(Icons.Outlined.Psychology, null, Modifier.size(18.dp), colors.textSecondary)
@@ -291,7 +283,7 @@ fun ThinkingAccordion(
         // Mode A (streaming tail) is only the automatic streaming view. Once
         // the stream ends, or the user expands the accordion manually, mode B
         // renders the full block markdown with the shared renderer.
-        val fullMode = !streaming || state.userToggled
+        val fullMode = !streaming || expansion.userToggled
         ThinkingBody(
             streaming = streaming,
             fullMode = fullMode,
@@ -530,9 +522,10 @@ private fun EditBubble(initial: String, onCancel: () -> Unit, onSend: (String) -
 @Composable
 internal fun MessageActions(
     onCopy: () -> Unit,
-    onSelect: () -> Unit,
     onShare: () -> Unit,
     onEdit: (() -> Unit)?,
+    /** Only the user message has a Select action; an answer is selected by long press. */
+    onSelect: (() -> Unit)? = null,
     onRegenerate: (() -> Unit)? = null,
     showTextActions: Boolean = true,
 ) {
@@ -542,6 +535,8 @@ internal fun MessageActions(
     ) {
         if (showTextActions) {
             ActionIcon(Icons.Outlined.ContentCopy, "Copy", onCopy)
+        }
+        if (onSelect != null) {
             Spacer(Modifier.width(16.dp))
             ActionIcon(Icons.Outlined.SelectAll, "Select", onSelect)
         }

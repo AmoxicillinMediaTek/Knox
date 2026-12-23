@@ -115,6 +115,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import java.util.Locale
 import kotlin.math.roundToInt
+import com.knox.app.vm.ExpandedStateHolder
+import com.knox.app.vm.Expansion
 
 /* ------------------------------------------------------------- grouping */
 
@@ -292,9 +294,7 @@ internal fun AiTurnRow(
     chatId: Long,
     actionsVisible: Boolean,
     isLastTurn: Boolean,
-    thinkingStateFor: (Long, Boolean) -> ThinkingAccordionState,
     onCopy: (String) -> Unit,
-    onSelect: (String) -> Unit,
     onShare: (String) -> Unit,
     onRegenerate: () -> Unit,
     onCopyCode: (String) -> Unit,
@@ -309,7 +309,7 @@ internal fun AiTurnRow(
         row.entries.forEach { entry ->
             if (!entry.reasoning.isNullOrBlank()) {
                 ThinkingAccordion(
-                    state = thinkingStateFor(entry.id, false),
+                    key = ExpandedStateHolder.thinkingKey(entry.id),
                     reasoning = entry.reasoning,
                     thinkingMs = entry.thinkingMs,
                     thinking = false,
@@ -319,7 +319,13 @@ internal fun AiTurnRow(
                 Spacer(Modifier.height(10.dp))
             }
             if (entry.content.isNotBlank()) {
-                MarkdownText(entry.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
+                // A finished answer is selected with a long press and the
+                // system toolbar. The live answer lives in its own row and is
+                // never inside a selection registrar, so the blocks of a
+                // finished answer are never recreated and never flicker.
+                SelectionContainer {
+                    MarkdownText(entry.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
+                }
             }
             if (entry.steps.isNotEmpty() && entry.content.isNotBlank()) {
                 Spacer(Modifier.height(8.dp))
@@ -376,7 +382,6 @@ internal fun AiTurnRow(
         if (actionsVisible) {
             MessageActions(
                 onCopy = { onCopy(answer) },
-                onSelect = { onSelect(answer) },
                 onShare = { onShare(answer) },
                 onEdit = null,
                 onRegenerate = onRegenerate,
@@ -435,17 +440,20 @@ internal fun CompactionMessageBlock(
     }
 
     val running = state == "running"
-    var expanded by remember(row.id) { mutableStateOf(running) }
-    var userToggled by remember(row.id) { mutableStateOf(false) }
-    LaunchedEffect(running) {
-        if (!userToggled) expanded = running
+    val expansions = LocalExpandedState.current
+    val expansionKey = ExpandedStateHolder.compactionKey(row.id)
+    val expansion = expansions?.expansion(expansionKey, running) ?: Expansion(running)
+    LaunchedEffect(running, expansionKey) {
+        if (!expansion.userToggled) expansions?.setExpanded(expansionKey, running)
     }
 
+    val manualToggle = LocalChatManualToggle.current
     KnoxAccordion(
-        expanded = expanded,
+        expanded = expansion.expanded,
         onToggle = {
-            userToggled = true
-            expanded = !expanded
+            // A manual toggle never scrolls the chat list.
+            manualToggle?.invoke()
+            expansions?.toggle(expansionKey, running)
         },
         header = {
             KnoxIcon(Icons.Outlined.Layers, null, Modifier.size(18.dp), colors.textSecondary)
@@ -552,12 +560,17 @@ private fun ToolStepRow(
     val colors = KnoxTheme.colors
     val status = step.status
     val running = step.running
-    var expanded by remember(step.callId) { mutableStateOf(running) }
+    val expansions = LocalExpandedState.current
+    val expansionKey = ExpandedStateHolder.toolKey(step.callId)
+    val expansion = expansions?.expansion(expansionKey, running) ?: Expansion(running)
     var summary by remember(step.callId) { mutableStateOf(step.diffSummary) }
     var expandedDiff by remember(step.callId) { mutableStateOf<FileDiff?>(null) }
     var diffLoading by remember(step.callId) { mutableStateOf(false) }
 
-    LaunchedEffect(status, running) { expanded = running }
+    LaunchedEffect(status, running) {
+        // A tool that starts opens, a tool that ends closes; a manual toggle wins.
+        if (!expansion.userToggled) expansions?.setExpanded(expansionKey, running)
+    }
 
     // Old rows carry the heavy JSON but no header summary; compute it once off
     // the main thread and write it back so this never runs again.
@@ -570,8 +583,8 @@ private fun ToolStepRow(
         }
     }
 
-    LaunchedEffect(expanded, step.hasMeta, step.messageId) {
-        if (expanded && step.hasMeta && step.messageId != null &&
+    LaunchedEffect(expansion.expanded, step.hasMeta, step.messageId) {
+        if (expansion.expanded && step.hasMeta && step.messageId != null &&
             expandedDiff == null && !diffLoading
         ) {
             diffLoading = true
@@ -609,7 +622,11 @@ private fun ToolStepRow(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .clickable { expanded = !expanded }
+                .clickable {
+                    // A manual toggle never scrolls the chat list.
+                    LocalChatManualToggle.current?.invoke()
+                    expansions?.toggle(expansionKey, running)
+                }
                 .padding(vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -649,12 +666,12 @@ private fun ToolStepRow(
             KnoxIcon(
                 Icons.Outlined.KeyboardArrowDown,
                 null,
-                Modifier.size(18.dp).rotate(if (expanded) 180f else 0f),
+                Modifier.size(18.dp).rotate(if (expansion.expanded) 180f else 0f),
                 colors.textSecondary,
             )
         }
 
-        ExpandableToolBody(expanded = expanded) {
+        ExpandableToolBody(expanded = expansion.expanded) {
             when {
                 step.webFetch != null -> WebFetchBody(step.webFetch)
                 step.webSearch != null -> WebSearchBody(step.webSearch)

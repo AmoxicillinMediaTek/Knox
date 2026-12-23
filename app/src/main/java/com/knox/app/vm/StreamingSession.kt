@@ -23,6 +23,8 @@ data class StreamingPersist(
     val reasoningChanged: Boolean,
     val thinkingMs: Long?,
     val thinkingChanged: Boolean,
+    /** Buffer version this payload was taken from; an older one never wins. */
+    val version: Long = 0L,
 )
 
 /** Final text captured from the streaming buffer before the row is saved. */
@@ -123,6 +125,7 @@ class StreamingSession(
             reasoningChanged = reasoningChanged,
             thinkingMs = thinking,
             thinkingChanged = thinkingChanged,
+            version = version,
         )
     }
 

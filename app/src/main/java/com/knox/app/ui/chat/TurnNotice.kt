@@ -120,6 +120,7 @@ private fun buildTurnNotice(
         "tools_disabled" ->
             "This model isn't instruction-tuned, so tools are off. Change this in Model Settings > Model Options."
         "local_load" -> "The model couldn't be loaded"
+        "ended_unexpectedly" -> "The response ended unexpectedly."
         else -> if (kind.startsWith("context_overflow")) {
             val tokens = kind.substringAfter(':', "").takeIf { it.isNotBlank() }
             "The conversation is longer than this model's context" +

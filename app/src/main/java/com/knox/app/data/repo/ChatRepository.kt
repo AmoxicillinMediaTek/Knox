@@ -906,6 +906,40 @@ class ChatRepository(
         return if (lines.isEmpty()) null else lines.joinToString("\n")
     }
 
+    /**
+     * Guarantees that the last turn of a chat shows something. When the turn
+     * has no answer text, no tool rows, no reasoning, no error and no
+     * interruption, the notice is written on the last assistant row (or on a
+     * new carrier row). Returns true when a notice was written.
+     */
+    suspend fun ensureTurnHasNotice(
+        chatId: Long,
+        kind: String,
+        message: String,
+        details: String? = null,
+    ): Boolean {
+        val all = messageDao.getByChat(chatId)
+        val lastUser = all.indexOfLast { it.roleEnum == Role.USER }
+        val turn = if (lastUser >= 0) all.drop(lastUser + 1) else all
+        if (turn.isEmpty()) return false
+        val visible = turn.any { message ->
+            message.roleEnum == Role.ASSISTANT &&
+                (!message.content.isBlank() || !message.reasoning.isNullOrBlank() ||
+                    !message.toolCallsJson.isNullOrBlank())
+        }
+        if (visible) return false
+        if (turn.any { !it.errorKind.isNullOrBlank() }) return false
+        val failure = TurnFailure(kind, message, details.orEmpty())
+        val lastAssistant = turn.lastOrNull { it.roleEnum == Role.ASSISTANT }
+        return if (lastAssistant != null) {
+            setMessageError(lastAssistant.id, failure)
+            true
+        } else {
+            addErrorMessage(chatId, failure)
+            true
+        }
+    }
+
     /** True while the chat still carries the temporary title. */
     suspend fun hasTemporaryTitle(chatId: Long): Boolean =
         chatDao.getById(chatId)?.titleSource == TITLE_SOURCE_TEMP

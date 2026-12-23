@@ -110,7 +110,6 @@ class AppContainer(context: Context) {
 
     val chatTitleGenerator: ChatTitleGenerator = ChatTitleGenerator(
         appScope = appScope,
-        settingsRepository = settingsRepository,
         chatRepository = chatRepository,
         providerRepository = providerRepository,
         llama = llamaManager,

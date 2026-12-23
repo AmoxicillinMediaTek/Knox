@@ -62,6 +62,12 @@ fun FollowEndBlock(
     headerColor: androidx.compose.ui.graphics.Color = KnoxTheme.colors.textSecondary,
     onTapOffset: ((Int) -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
+    /**
+     * Follow the end of the text while it grows. It is off for a finished
+     * command: the block then opens at the top and keeps its position when
+     * the command ends.
+     */
+    followEnd: Boolean = running,
 ) {
     val vertical = rememberScrollState()
     val horizontal = rememberScrollState()
@@ -92,8 +98,8 @@ fun FollowEndBlock(
     }
     // The only code that scrolls this block. The jump button only turns follow
     // on; this effect then scrolls to the new end once.
-    LaunchedEffect(vertical, horizontal, follow, running) {
-        if (!follow) return@LaunchedEffect
+    LaunchedEffect(vertical, horizontal, follow, followEnd) {
+        if (!follow || !followEnd) return@LaunchedEffect
         snapshotFlow { vertical.maxValue }
             .conflate()
             .collect { max ->

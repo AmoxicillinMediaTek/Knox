@@ -67,9 +67,9 @@ providers, models and tools it uses are chosen by the person running it.
   mount as `/workspace`, so chats cannot see each other's files.
 - **Context meter** with automatic compaction when the window fills up.
 - **Message actions**: copy, select, edit a message, regenerate an answer,
-  retry a failed turn and share.
-- **Chat titles**: the model names a new chat after the first message (can be
-  turned off in Personalization).
+  retry a failed turn and share. A finished answer is selected with a long
+  press and the system toolbar.
+- **Chat titles**: the model names a new chat after the first message.
 - **IDE**: file explorer, tabbed editor with syntax highlighting and gutter
   diagnostics, a Git tab, run configurations and find in files.
 - **Themes**: light and dark, plus a system setting and a font scale.
@@ -100,6 +100,8 @@ one again, then import the file.
   and are only exported when you export them yourself.
 - **Requests go straight to the provider you configured.** Knox talks to that
   endpoint and to nothing else, except for the tools you let the model use.
+- **Chat titles** are written by the model: the first message of every new chat
+  is sent once more, in a separate request, to the model you selected.
 - **Web search** sends the query text to DuckDuckGo. **Web fetch** requests the
   URL the model chose from the phone, so the site sees your IP address and a
   generic browser User-Agent. Local and private network addresses are blocked.
