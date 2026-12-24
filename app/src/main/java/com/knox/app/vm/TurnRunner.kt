@@ -384,7 +384,7 @@ class TurnRunner(
     private suspend fun requestChatTitle(
         chatId: Long,
         text: String,
-        attachments: List<StoredAttachment>,
+        attachmentNames: List<String>,
     ) {
         val current = settingsRepository.readSettings()
         if (!current.hasActiveModel) return
@@ -400,7 +400,7 @@ class TurnRunner(
             ChatTitleGenerator.Request(
                 chatId = chatId,
                 text = text,
-                attachmentNames = attachments.map { it.name }.filter { it.isNotBlank() },
+                attachmentNames = attachmentNames.filter { it.isNotBlank() },
                 provider = provider,
                 modelId = if (local != null) local.id else current.activeModelId,
                 localModel = local,

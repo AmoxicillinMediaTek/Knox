@@ -167,7 +167,7 @@ private fun AttachmentThumbnail(chatId: Long, path: String, name: String) {
 }
 
 /** The file of an attachment, or null when it is gone. */
-private fun fileOf(chatId: Long, path: String): File? {
+private suspend fun fileOf(chatId: Long, path: String): File? {
     if (path.isBlank()) return null
     val file = runCatching { WorkspaceFiles.resolve(chatId, path) }.getOrNull() ?: return null
     return if (file.isFile) file else null
