@@ -915,7 +915,7 @@ private fun MessageList(
                 is ChatRow.Round -> RoundRow(
                     row = row,
                     chatId = chatId,
-                    onCopyCode = onCopyCode,
+                    onCopyCode = onCopy,
                     onOpenFile = onOpenFile,
                     onDownloadAlpine = onDownloadAlpine,
                     loadToolMeta = loadToolMeta,
