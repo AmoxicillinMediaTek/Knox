@@ -113,6 +113,7 @@ private fun buildTurnNotice(
         "compact_failed" -> "Could not compact the context."
         "max_tokens" ->
             "Response was cut off (max tokens). Increase Max tokens in Settings > Personalization."
+        // Only old messages still have this notice: the round limit is gone.
         "round_cap" -> "Stopped after 20 tool rounds."
         "tool_args" ->
             "The model sent tool calls without arguments. See Settings > Data controls > Last request log."

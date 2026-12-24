@@ -48,6 +48,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -60,6 +61,7 @@ import kotlinx.serialization.json.putJsonObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 /** Everything the chat UI shows about the running turn of one chat. */
 data class TurnUiState(
@@ -487,6 +489,8 @@ class TurnRunner(
         val session = session(chatId)
         if (session.starting || isRunning(chatId)) return
         resetTurnUi(session)
+        // After a compaction the core skill has to be loaded again.
+        session.coreLoaded = false
         session.compactionJob = appScope.launch(Dispatchers.IO) {
             try {
                 val params = compactionParams()
@@ -662,15 +666,16 @@ class TurnRunner(
         val chatId = session.chatId
         RequestLog.beginTurn()
         var rounds = 0
-        var completed = false
         var turnSucceeded = false
         var cancelledUnexpectedly = false
         var turnError: Throwable? = null
         var argumentFailureStreak = 0
         var finalState = RequestLog.TurnState.FINISHED
-        var lastAssistantId: Long? = null
         // The parameters of the request, so a failure can be described.
         var requestParams: ChatRequestParams? = null
+        // The engine of a local model stays loaded while the turn runs, also
+        // between two rounds.
+        llama.beginRequest()
         try {
             // The files of the message are saved before anything else, so the
             // model can read them with its own tools.
@@ -724,7 +729,10 @@ class TurnRunner(
                 webFetchClient = webFetchClient,
                 skillRepository = skillRepository,
             )
-            while (rounds < MAX_ROUNDS) {
+            // The loop runs until a round ends without tool calls, until the
+            // user stops the turn or until a real error happens.
+            while (true) {
+                coroutineContext.ensureActive()
                 rounds++
                 val round = streamRound(
                     session,
@@ -751,11 +759,9 @@ class TurnRunner(
                     round.reasoning.isBlank() &&
                     round.toolCalls.isEmpty()
                 val messageId = round.messageId
-                lastAssistantId = messageId
 
                 if (empty) {
                     chatRepository.setMessageError(messageId, TurnFailure("empty", "", ""))
-                    completed = true
                     break
                 }
                 if (round.toolsUnsupported) {
@@ -771,20 +777,20 @@ class TurnRunner(
                             TurnFailure("tools_disabled", "", ""),
                         )
                     }
-                    completed = true
                     turnSucceeded = true
                     break
                 }
                 if (round.cutOff) {
                     persistCutOffResults(chatId, round.toolCalls)
                     chatRepository.setMessageError(messageId, TurnFailure("max_tokens", "", ""))
-                    completed = true
                     break
                 }
 
                 // Keep streaming for the whole turn; clear only the round's text.
                 session.ui.update { it.copy(streaming = StreamingState(active = true)) }
                 val toolResult = executeTools(session, chatId, tools, round.toolCalls)
+                // The stop button takes effect within one step.
+                coroutineContext.ensureActive()
                 argumentFailureStreak =
                     if (toolResult.allArgsFailed) argumentFailureStreak + 1 else 0
                 if (argumentFailureStreak >= 2) {
@@ -792,14 +798,6 @@ class TurnRunner(
                     break
                 }
                 toolResult.failure?.let { chatRepository.setMessageError(messageId, it) }
-            }
-            if (!completed && rounds >= MAX_ROUNDS) {
-                val id = lastAssistantId
-                if (id != null) {
-                    chatRepository.setMessageError(id, TurnFailure("round_cap", "", ""))
-                } else {
-                    chatRepository.addErrorMessage(chatId, TurnFailure("round_cap", "", ""))
-                }
             }
         } catch (ce: CancellationException) {
             finalState = RequestLog.TurnState.STOPPED
@@ -824,6 +822,7 @@ class TurnRunner(
                 chatRepository.addErrorMessage(chatId, failure)
             }
         } finally {
+            llama.endRequest()
             // The finalizer always runs, also when the turn was cancelled.
             withContext(NonCancellable) {
                 finalizeTurn(session, chatId, cancelledUnexpectedly, turnError)
@@ -1413,6 +1412,9 @@ class TurnRunner(
      * compaction).
      */
     private suspend fun coreSkillLoaded(session: TurnSession): Boolean {
+        // The flag is checked first, so a long turn does not read the whole
+        // history for every tool call. A compaction clears it.
+        if (session.coreLoaded) return true
         val messages = chatRepository.getMessages(session.chatId)
         val compaction = messages.lastOrNull {
             it.kind == "compaction" && it.compactionState == "done"
@@ -1718,7 +1720,6 @@ class TurnRunner(
 
     private companion object {
         const val TAG = "TurnRunner"
-        const val MAX_ROUNDS = 20
         const val MAX_OUTPUT = 20 * 1024
         const val CUT_OFF_MESSAGE =
             "Response was cut off (max tokens) before the arguments were complete."

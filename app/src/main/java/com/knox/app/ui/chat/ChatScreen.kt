@@ -845,12 +845,12 @@ private fun MessageList(
     onRetryUpload: (Long) -> Unit = {},
 ) {
     val lastTurnKey = remember(rows) {
-        rows.lastOrNull { it is ChatRow.Turn }?.key
+        rows.lastOrNull { it is ChatRow.TurnEnd }?.key
     }
     val storedSteps = remember(rows) {
         rows.asSequence()
-            .filterIsInstance<ChatRow.Turn>()
-            .flatMap { it.entries.asSequence() }
+            .filterIsInstance<ChatRow.Round>()
+            .map { it.entry }
             .flatMap { it.steps.asSequence() }
             .toList()
     }
@@ -912,9 +912,19 @@ private fun MessageList(
                     onRetryUpload = { onRetryUpload(row.id) },
                 )
 
-                is ChatRow.Turn -> {
+                is ChatRow.Round -> RoundRow(
+                    row = row,
+                    chatId = chatId,
+                    onCopyCode = onCopyCode,
+                    onOpenFile = onOpenFile,
+                    onDownloadAlpine = onDownloadAlpine,
+                    loadToolMeta = loadToolMeta,
+                    ensureMetaSummary = ensureMetaSummary,
+                )
+
+                is ChatRow.TurnEnd -> {
                     val isLast = row.key == lastTurnKey
-                    AiTurnRow(
+                    TurnEndRow(
                         row = row,
                         chatId = chatId,
                         actionsVisible = !streaming.active,
@@ -922,15 +932,11 @@ private fun MessageList(
                         onCopy = onCopy,
                         onShare = onShare,
                         onRegenerate = {
-                            row.firstId?.let { id -> onRegenerate(id, isLast) }
+                            if (row.turnId > 0L) onRegenerate(row.turnId, isLast)
                         },
-                        onCopyCode = onCopy,
                         onOpenFile = onOpenFile,
-                        onDownloadAlpine = onDownloadAlpine,
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
-                        loadToolMeta = loadToolMeta,
-                        ensureMetaSummary = ensureMetaSummary,
                     )
                 }
 

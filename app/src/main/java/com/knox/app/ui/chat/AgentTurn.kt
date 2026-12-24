@@ -160,12 +160,26 @@ internal fun buildChatRows(
             .map { it.content }
             .filter { it.isNotBlank() }
             .joinToString("\n\n")
+        val turnId = list.firstOrNull { it.kind == null }?.id ?: list.firstOrNull()?.id ?: 0L
+        // Every round is its own item of the chat list, so a turn with many
+        // rounds stays fast.
+        entries.forEachIndexed { index, entry ->
+            rows.add(ChatRow.Round(turnId, index, entry))
+        }
+        val skeletonPaths = entries
+            .flatMap { entry ->
+                entry.steps
+                    .filter { it.name == "present_files" && it.running }
+                    .flatMap { it.presentPaths }
+            }
+            .distinct()
         rows.add(
-            ChatRow.Turn(
-                firstId = list.firstOrNull { it.kind == null }?.id ?: list.firstOrNull()?.id,
-                entries = entries,
+            ChatRow.TurnEnd(
+                turnId = turnId,
+                notices = entries.filter { it.notice != null },
                 joinedAnswer = joined,
                 paths = presentedPaths(list).distinct(),
+                skeletonPaths = skeletonPaths,
             ),
         )
     }
@@ -292,62 +306,74 @@ fun presentedPaths(messages: List<MessageListRow>): List<String> {
 /* ------------------------------------------------------------- turn UI */
 
 @Composable
-internal fun AiTurnRow(
-    row: ChatRow.Turn,
+internal fun RoundRow(
+    row: ChatRow.Round,
+    chatId: Long,
+    onCopyCode: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
+    onDownloadAlpine: () -> Unit,
+    loadToolMeta: suspend (Long) -> String?,
+    ensureMetaSummary: suspend (Long) -> String?,
+) {
+    val entry = row.entry
+    Column(Modifier.fillMaxWidth()) {
+        if (!entry.reasoning.isNullOrBlank()) {
+            ThinkingAccordion(
+                key = ExpandedStateHolder.thinkingKey(entry.id),
+                reasoning = entry.reasoning,
+                thinkingMs = entry.thinkingMs,
+                thinking = false,
+                streaming = false,
+                onCopyCode = onCopyCode,
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+        if (entry.content.isNotBlank()) {
+            // A finished answer is selected with a long press and the
+            // system toolbar. The live answer lives in its own row and is
+            // never inside a selection registrar, so the blocks of a
+            // finished answer are never recreated and never flicker.
+            SelectionContainer {
+                MarkdownText(entry.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
+            }
+        }
+        if (entry.steps.isNotEmpty() && entry.content.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+        }
+        entry.steps.forEach { step ->
+            ToolStepRow(
+                step = step,
+                chatId = chatId,
+                onDownloadAlpine = onDownloadAlpine,
+                onOpenFile = onOpenFile,
+                loadToolMeta = loadToolMeta,
+                ensureMetaSummary = ensureMetaSummary,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+/**
+ * The last item of a turn: the notices, the action row and the files. The
+ * action row is only shown when the turn is finished.
+ */
+@Composable
+internal fun TurnEndRow(
+    row: ChatRow.TurnEnd,
     chatId: Long,
     actionsVisible: Boolean,
     isLastTurn: Boolean,
     onCopy: (String) -> Unit,
     onShare: (String) -> Unit,
     onRegenerate: () -> Unit,
-    onCopyCode: (String) -> Unit,
     onOpenFile: (String) -> Unit,
-    onDownloadAlpine: () -> Unit,
     onOpenThirdPartyProviders: () -> Unit,
     onOpenLocalModels: () -> Unit,
-    loadToolMeta: suspend (Long) -> String?,
-    ensureMetaSummary: suspend (Long) -> String?,
 ) {
     Column(Modifier.fillMaxWidth()) {
-        row.entries.forEach { entry ->
-            if (!entry.reasoning.isNullOrBlank()) {
-                ThinkingAccordion(
-                    key = ExpandedStateHolder.thinkingKey(entry.id),
-                    reasoning = entry.reasoning,
-                    thinkingMs = entry.thinkingMs,
-                    thinking = false,
-                    streaming = false,
-                    onCopyCode = onCopyCode,
-                )
-                Spacer(Modifier.height(10.dp))
-            }
-            if (entry.content.isNotBlank()) {
-                // A finished answer is selected with a long press and the
-                // system toolbar. The live answer lives in its own row and is
-                // never inside a selection registrar, so the blocks of a
-                // finished answer are never recreated and never flicker.
-                SelectionContainer {
-                    MarkdownText(entry.content, style = answerMarkdownStyle(), onCopyCode = onCopyCode)
-                }
-            }
-            if (entry.steps.isNotEmpty() && entry.content.isNotBlank()) {
-                Spacer(Modifier.height(8.dp))
-            }
-            entry.steps.forEach { step ->
-                ToolStepRow(
-                    step = step,
-                    chatId = chatId,
-                    onDownloadAlpine = onDownloadAlpine,
-                    onOpenFile = onOpenFile,
-                    loadToolMeta = loadToolMeta,
-                    ensureMetaSummary = ensureMetaSummary,
-                )
-                Spacer(Modifier.height(8.dp))
-            }
-        }
-
-        // Stored generation notices sit inside the turn, after its rows.
-        row.entries.forEach { entry ->
+        // Stored generation notices sit at the end of the turn.
+        row.notices.forEach { entry ->
             val notice = entry.notice ?: return@forEach
             Spacer(Modifier.height(10.dp))
             val canRetry = isLastTurn && notice.severity == TurnNoticeSeverity.ERROR
@@ -375,13 +401,6 @@ internal fun AiTurnRow(
         }
 
         val answer = row.joinedAnswer
-        val skeletonPaths = row.entries
-            .flatMap { entry ->
-                entry.steps
-                    .filter { it.name == "present_files" && it.running }
-                    .flatMap { it.presentPaths }
-            }
-            .distinct()
         if (actionsVisible) {
             MessageActions(
                 onCopy = { onCopy(answer) },
@@ -392,6 +411,7 @@ internal fun AiTurnRow(
             )
         }
 
+        val skeletonPaths = row.skeletonPaths
         if (row.paths.isNotEmpty() || skeletonPaths.isNotEmpty()) {
             if (chatId > 0L) {
                 Spacer(Modifier.height(12.dp))

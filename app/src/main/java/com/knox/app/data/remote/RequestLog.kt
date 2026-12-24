@@ -18,6 +18,10 @@ import java.util.Locale
 object RequestLog {
 
     private const val MAX_TOTAL = 200_000
+    /** The rounds that keep their full details. */
+    private const val MAX_DETAILED_ROUNDS = 5
+    /** The rounds that keep their one-line summary. */
+    private const val MAX_ROUND_SUMMARIES = 500
     private const val MAX_INTERESTING_LINES = 200
     private const val MAX_LAST_LINES = 30
     private const val MAX_LINE = 1_000
@@ -47,6 +51,10 @@ object RequestLog {
 
     private class Round(val number: Int) {
         var compaction = false
+        /** The one-line summary that is kept when the details are dropped. */
+        var summary: String = ""
+        /** True when the details of this round were dropped to save memory. */
+        var trimmed = false
         var url: String? = null
         var model: String? = null
         var params: String = ""
@@ -78,6 +86,7 @@ object RequestLog {
     private var startedAt = 0L
     private var nextIsCompaction = false
     private var stoppedByUserRound: Int? = null
+    private var droppedRounds = 0
     private var skillsEnabled = 0
     private var skillsCoreLoaded = false
     private var skillGateBlocks = 0
@@ -90,6 +99,7 @@ object RequestLog {
         startedAt = System.currentTimeMillis()
         nextIsCompaction = compaction
         stoppedByUserRound = null
+        droppedRounds = 0
         skillsEnabled = 0
         skillsCoreLoaded = false
         skillGateBlocks = 0
@@ -109,6 +119,38 @@ object RequestLog {
         rounds.add(round)
         current = round
         state = TurnState.STREAMING
+        trimRounds()
+    }
+
+    /**
+     * Keeps the memory of the log small when a turn has many rounds: the
+     * details of the oldest rounds are dropped and only their one-line
+     * summary is kept. The summaries themselves are capped.
+     */
+    private fun trimRounds() {
+        while (rounds.size > MAX_ROUND_SUMMARIES) {
+            val oldest = rounds.removeAt(0)
+            droppedRounds++
+            if (oldest.summary.isBlank()) oldest.summary = oldest.oneLineSummary()
+        }
+        val keepFrom = (rounds.size - MAX_DETAILED_ROUNDS).coerceAtLeast(0)
+        for (index in 0 until keepFrom) {
+            val round = rounds[index]
+            if (round.trimmed) continue
+            round.trimmed = true
+            if (round.summary.isBlank()) round.summary = round.oneLineSummary()
+            round.addedMessages.setLength(0)
+            round.interesting.clear()
+            round.lastLines.clear()
+            round.calls.clear()
+        }
+    }
+
+    /** The one-line summary of a round. */
+    private fun Round.oneLineSummary(): String {
+        val calls = calls.joinToString(", ") { "${it.name}(${it.arguments.length})" }
+        val text = calls.ifBlank { "(no tool calls)" }
+        return "  ${number}: ${model ?: "(unknown)"} $text"
     }
 
     fun beginRequest(url: String, requestJson: String, meta: RequestMeta = RequestMeta()) = synchronized(lock) {
@@ -228,7 +270,10 @@ object RequestLog {
             builder.appendLine("Kind: ${if (rounds.any { it.compaction }) "context compaction" else "chat"}")
             builder.appendLine("State: ${state.label()}")
             stoppedByUserRound?.let { builder.appendLine("Stopped by user in round $it") }
-            builder.appendLine("Rounds: ${rounds.size}")
+            builder.appendLine("Rounds: ${rounds.size + droppedRounds}")
+            if (droppedRounds > 0) {
+                builder.appendLine("  ($droppedRounds earlier rounds are only summarized)")
+            }
             builder.appendLine("Tool calls per round:")
             rounds.forEach { round ->
                 val calls = round.calls
@@ -281,6 +326,10 @@ object RequestLog {
             for (round in rounds) {
                 builder.appendLine()
                 builder.appendLine("=== Round ${round.number} ===" + if (round.compaction) " (context compaction)" else "")
+                if (round.trimmed) {
+                    builder.appendLine(round.summary.ifBlank { "  (the details of this round were dropped)" })
+                    continue
+                }
                 builder.appendLine("Request: ${round.url ?: "(none)"}")
                 builder.appendLine("Model: ${round.model ?: "(unknown)"}")
                 builder.appendLine("Attempts: ${round.attempts}")

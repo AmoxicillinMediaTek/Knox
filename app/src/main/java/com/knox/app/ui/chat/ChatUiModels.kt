@@ -87,15 +87,37 @@ sealed interface ChatRow {
         override val contentType: Int get() = 0
     }
 
+    /**
+     * One round of a turn: the thinking, the answer and the tool rows of one
+     * request. Every round is its own item of the chat list, so a turn with
+     * many rounds does not lag.
+     */
     @Immutable
-    data class Turn(
-        val firstId: Long?,
-        val entries: List<AssistantEntryUi>,
+    data class Round(
+        val turnId: Long,
+        val index: Int,
+        val entry: AssistantEntryUi,
+    ) : ChatRow {
+        override val key: String get() = "round:$turnId:$index"
+        override val contentType: Int get() = 7
+    }
+
+    /**
+     * The end of a turn: the notices of the rounds, the action row and the
+     * files. It is always the last item of the turn.
+     */
+    @Immutable
+    data class TurnEnd(
+        val turnId: Long,
+        /** The rounds that have a notice. */
+        val notices: List<AssistantEntryUi>,
         val joinedAnswer: String,
         val paths: List<String>,
+        /** The files of a present_files call that is still running. */
+        val skeletonPaths: List<String>,
     ) : ChatRow {
-        override val key: String get() = "turn:${firstId ?: 0L}"
-        override val contentType: Int get() = 1
+        override val key: String get() = "turn-end:$turnId"
+        override val contentType: Int get() = 8
     }
 
     @Immutable
