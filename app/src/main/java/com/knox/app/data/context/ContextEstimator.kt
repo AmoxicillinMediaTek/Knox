@@ -130,10 +130,16 @@ object ContextEstimator {
         }
     }
 
+    /** The images of a message: they are sent as image parts. */
     private fun imageCount(json: String?): Int {
         if (json.isNullOrBlank()) return 0
         val array = runCatching { KnoxJson.parseToJsonElement(json) as? JsonArray }.getOrNull() ?: return 0
-        return array.count { (it as? JsonObject)?.get("type").stringValue() == "image" }
+        return array.count { element ->
+            val obj = element as? JsonObject ?: return@count false
+            val kind = obj["kind"].stringValue()
+            val type = obj["type"].stringValue()
+            kind == "image" || type == "image"
+        }
     }
 
     /** 980 stays "980", 12450 becomes "12.4k", 131072 becomes "131k". */

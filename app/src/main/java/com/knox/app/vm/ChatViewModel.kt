@@ -15,6 +15,7 @@ import com.knox.app.data.db.LocalModelEntity
 import com.knox.app.data.db.Role
 import com.knox.app.data.db.isCarrier
 import com.knox.app.data.export.StoredAttachment
+import com.knox.app.util.PendingAttachment
 import com.knox.app.data.local.EngineState
 import com.knox.app.data.local.LlamaServerManager
 import com.knox.app.data.local.LocalModelRepository
@@ -255,7 +256,7 @@ class ChatViewModel(
 
     private val _memoryWarning = MutableStateFlow<MemoryWarning?>(null)
     val memoryWarning: StateFlow<MemoryWarning?> = _memoryWarning.asStateFlow()
-    private var pendingSend: Pair<String, List<StoredAttachment>>? = null
+    private var pendingSend: Pair<String, List<PendingAttachment>>? = null
 
     private data class ContextTick(
         val inputs: ContextInputs,
@@ -390,7 +391,7 @@ class ChatViewModel(
      * waiting for the memory warning to be confirmed); false when it was
      * rejected, so the composer keeps the text the user typed.
      */
-    fun send(text: String, attachments: List<StoredAttachment>): Boolean {
+    fun send(text: String, attachments: List<PendingAttachment>): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && attachments.isEmpty()) return false
         val activeId = _activeChatId.value
@@ -415,7 +416,7 @@ class ChatViewModel(
                 return true
             }
         }
-        startConversation(trimmed, attachments, editFromIndex = null)
+        startConversation(trimmed, attachments)
         return true
     }
 
@@ -423,7 +424,7 @@ class ChatViewModel(
         val pending = pendingSend ?: return
         pendingSend = null
         _memoryWarning.value = null
-        startConversation(pending.first, pending.second, editFromIndex = null)
+        startConversation(pending.first, pending.second)
     }
 
     fun dismissMemoryWarning() {
@@ -439,7 +440,10 @@ class ChatViewModel(
         val trimmed = newText.trim()
         if (trimmed.isEmpty()) return
         if (!settings.value.hasActiveModel) return
-        startConversation(trimmed, attachments, editFromIndex = orderIndex)
+        val chatId = _activeChatId.value?.takeIf { it > 0L } ?: return
+        if (turnRunner.isRunning(chatId)) return
+        // The files of the message stay where they are.
+        turnRunner.editAndRegenerate(chatId, orderIndex, attachments, trimmed)
     }
 
     /**
@@ -448,8 +452,7 @@ class ChatViewModel(
      */
     private fun startConversation(
         text: String,
-        attachments: List<StoredAttachment>,
-        editFromIndex: Int?,
+        attachments: List<PendingAttachment>,
     ) {
         val existingId = _activeChatId.value?.takeIf { it > 0L }
         if (existingId != null && turnRunner.isRunning(existingId)) return
@@ -458,7 +461,7 @@ class ChatViewModel(
         turnRunner.startConversation(
             text = text,
             attachments = attachments,
-            editFromIndex = editFromIndex,
+            editFromIndex = null,
             existingChatId = existingId,
             projectId = projectId,
             onChatReady = { chatId ->
@@ -466,6 +469,15 @@ class ChatViewModel(
                 turnRunner.setCurrentChat(chatId)
             },
         )
+    }
+
+    /** The messages whose files can be saved again in this process. */
+    val retryableUploads: StateFlow<Set<Long>> = turnRunner.retryableUploads
+
+    /** Saves the files of a message again and sends it. */
+    fun retryUpload(messageId: Long) {
+        val id = _activeChatId.value ?: return
+        turnRunner.retryUpload(id, messageId)
     }
 
     /** The Stop button. Only the user can end a running turn this way. */

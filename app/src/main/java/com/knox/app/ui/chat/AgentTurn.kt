@@ -201,6 +201,7 @@ internal fun buildChatRows(
                     content = message.content,
                     orderIndex = message.orderIndex,
                     attachments = message.attachments(),
+                    notice = message.turnNotice(),
                 ),
             )
         } else {
@@ -1383,7 +1384,7 @@ private fun humanSize(bytes: Long): String = when {
     else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }
 
-private fun middleEllipsis(name: String, max: Int = 34): String {
+internal fun middleEllipsis(name: String, max: Int = 34): String {
     if (name.length <= max) return name
     val head = (max - 1) / 2
     val tail = max - 1 - head

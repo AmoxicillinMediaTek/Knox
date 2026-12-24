@@ -80,6 +80,8 @@ sealed interface ChatRow {
         val content: String,
         val orderIndex: Int,
         val attachments: List<StoredAttachment>,
+        /** The notice of a message whose files could not be saved. */
+        val notice: TurnNoticeData? = null,
     ) : ChatRow {
         override val key: String get() = "user:$id"
         override val contentType: Int get() = 0

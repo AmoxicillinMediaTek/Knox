@@ -483,6 +483,13 @@ fun DataControlsScreen(container: AppContainer, onBack: () -> Unit) {
                     onClick = { createDocument.launch("knox-chats.json") },
                     showChevron = false,
                 )
+                KText(
+                    "The export has the chats and the names of the attached files. " +
+                        "The files themselves stay in the workspace of the chat.",
+                    color = colors.textSecondary,
+                    style = KnoxTheme.typography.small,
+                    modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+                )
             }
             CardContainer {
                 SettingRow(

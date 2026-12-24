@@ -1,5 +1,6 @@
 package com.knox.app.data.repo
 
+import android.util.Base64
 import android.util.Log
 import com.knox.app.data.context.ContextEstimator
 import com.knox.app.data.db.ChatDao
@@ -33,6 +34,8 @@ import com.knox.app.data.remote.Usage
 import com.knox.app.tools.LineDiff
 import com.knox.app.skills.SkillRepository
 import com.knox.app.tools.toolDefinitions
+import com.knox.app.util.FileTypes
+import com.knox.app.util.humanFileSize
 import com.knox.app.workspace.WorkspaceFiles
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.Dispatchers
@@ -180,6 +183,32 @@ class ChatRepository(
         )
         chatDao.touch(chatId, now)
         return id
+    }
+
+    /** Writes the final state of the files of a message. */
+    suspend fun updateAttachments(id: Long, attachments: List<StoredAttachment>) {
+        messageDao.updateAttachments(id, encodeAttachments(attachments))
+    }
+
+    /** Removes the error of a message. */
+    suspend fun clearMessageError(id: Long) {
+        messageDao.clearError(id)
+    }
+
+    /**
+     * Marks the files of a message that were never saved as failed. It runs
+     * on app start: a copy that was interrupted cannot finish any more.
+     */
+    suspend fun failSavingAttachments() {
+        val stale = messageDao.messagesWithSavingAttachments()
+        stale.forEach { message ->
+            val attachments = message.attachments()
+            if (attachments.none { it.state == "saving" }) return@forEach
+            val fixed = attachments.map {
+                if (it.state == "saving") it.copy(state = "failed") else it
+            }
+            messageDao.updateAttachments(message.id, encodeAttachments(fixed))
+        }
     }
 
     suspend fun addAssistantMessage(
@@ -886,7 +915,18 @@ class ChatRepository(
         fun cut(text: String, limit: Int = 8_000): String =
             if (text.length <= limit) text else text.take(limit) + "…"
         return when (message.roleEnum) {
-            Role.USER -> "[user] " + cut(message.content)
+            Role.USER -> buildString {
+                append("[user] ").append(cut(message.content))
+                val attachments = message.attachments().filter { it.path.isNotBlank() }
+                if (attachments.isNotEmpty()) {
+                    appendLine()
+                    attachments.forEach { attachment ->
+                        append("[attached] ").append(attachment.path)
+                        append(" (").append(attachment.kind).append(", ")
+                        append(humanFileSize(attachment.size)).append(")")
+                    }
+                }
+            }
 
             Role.ASSISTANT -> buildString {
                 if (message.content.isNotBlank()) append("[assistant] ").append(cut(message.content))
@@ -1051,7 +1091,7 @@ class ChatRepository(
 
     private data class ToolCall(val id: String, val name: String, val arguments: String)
 
-    private fun buildRequestBody(
+    private suspend fun buildRequestBody(
         modelId: String,
         history: List<MessageEntity>,
         systemPrompt: String,
@@ -1114,7 +1154,7 @@ class ChatRepository(
 
                 Role.USER -> {
                     flushPending()
-                    messages.add(userMessageJson(message))
+                    messages.add(userMessageJson(message, includeTools))
                 }
 
                 Role.ASSISTANT -> {
@@ -1207,22 +1247,148 @@ class ChatRepository(
         }
     }.toString()
 
-    private fun userMessageJson(message: MessageEntity): JsonObject = buildJsonObject {
+    /**
+     * The user message of a request.
+     *
+     * With tools the model can read the files itself, so it only gets the
+     * typed text and the paths of the saved files. Without tools the files are
+     * inlined, because the model cannot open them.
+     */
+    private suspend fun userMessageJson(
+        message: MessageEntity,
+        includeTools: Boolean,
+    ): JsonObject = buildJsonObject {
         put("role", "user")
-        val images = message.attachments().filter { it.type == "image" && it.dataUrl.isNotBlank() }
+        val attachments = message.attachments().filter { it.path.isNotBlank() }
+        val text = if (includeTools) {
+            toolsOnText(message, attachments)
+        } else {
+            toolsOffText(message, attachments)
+        }
+        val images = imageDataUrls(message.chatId, attachments)
         if (images.isEmpty()) {
-            put("content", message.content)
+            put("content", text)
         } else {
             putJsonArray("content") {
                 addJsonObject {
                     put("type", "text")
-                    put("text", message.content)
+                    put("text", text)
                 }
                 images.forEach { image ->
                     addJsonObject {
                         put("type", "image_url")
-                        putJsonObject("image_url") { put("url", image.dataUrl) }
+                        putJsonObject("image_url") { put("url", image) }
                     }
+                }
+            }
+        }
+    }
+
+    /** The text of a user message when the model may use the tools. */
+    private fun toolsOnText(
+        message: MessageEntity,
+        attachments: List<StoredAttachment>,
+    ): String {
+        if (attachments.isEmpty()) return message.content
+        val block = buildString {
+            append(ATTACHED_FILES_HEADER)
+            attachments.forEach { attachment ->
+                append("\n- ")
+                append(attachment.path)
+                append(" (")
+                append(attachment.kind)
+                append(", ")
+                append(humanFileSize(attachment.size))
+                append(")")
+            }
+        }
+        return if (message.content.isBlank()) {
+            block
+        } else {
+            message.content.trimEnd() + "\n\n" + block
+        }
+    }
+
+    /**
+     * The text of a user message when the model may not use the tools: the
+     * files are inlined, because the model cannot read them itself.
+     */
+    private suspend fun toolsOffText(
+        message: MessageEntity,
+        attachments: List<StoredAttachment>,
+    ): String {
+        if (attachments.isEmpty()) return message.content
+        val builder = StringBuilder()
+        var budget = MAX_INLINE_MESSAGE_BYTES
+        attachments.forEach { attachment ->
+            val file = WorkspaceFiles.resolve(message.chatId, attachment.path)
+            val block = when {
+                file == null || !file.isFile -> unreadableLine(attachment)
+                attachment.kind == "image" -> null
+                attachment.kind != "text" -> unreadableLine(attachment)
+                else -> {
+                    val limit = minOf(MAX_INLINE_FILE_BYTES, budget)
+                    val text = readTextFile(file, limit)
+                    budget -= text.toByteArray(Charsets.UTF_8).size
+                    "Attached file: ${attachment.name}\n\n$text"
+                }
+            }
+            if (block != null) {
+                if (builder.isNotEmpty()) builder.append("\n\n")
+                builder.append(block)
+            }
+        }
+        if (builder.isEmpty()) return message.content
+        return if (message.content.isBlank()) {
+            builder.toString()
+        } else {
+            message.content.trimEnd() + "\n\n" + builder.toString()
+        }
+    }
+
+    /** The line for a file the model cannot read without the tools. */
+    private fun unreadableLine(attachment: StoredAttachment): String =
+        "Attached file: ${attachment.name} (${attachment.kind}, " +
+            "${humanFileSize(attachment.size)}) could not be read by this model."
+
+    /** Reads a text file, cut at [limit] bytes. */
+    private suspend fun readTextFile(file: File, limit: Int): String = withContext(Dispatchers.IO) {
+        try {
+            val bytes = file.readBytes()
+            if (bytes.size <= limit) {
+                String(bytes, Charsets.UTF_8)
+            } else {
+                // The cut never splits a character.
+                var end = limit.coerceIn(0, bytes.size)
+                while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+                String(bytes, 0, end, Charsets.UTF_8) + "\n[truncated]"
+            }
+        } catch (t: Throwable) {
+            "[the file could not be read]"
+        }
+    }
+
+    /**
+     * The images of a message as data URLs. The bytes are read from the saved
+     * file at request time and never stored in the database.
+     */
+    private suspend fun imageDataUrls(
+        chatId: Long,
+        attachments: List<StoredAttachment>,
+    ): List<String> {
+        val images = attachments.filter { it.kind == "image" }
+        if (images.isEmpty()) return emptyList()
+        return withContext(Dispatchers.IO) {
+            images.mapNotNull { attachment ->
+                val file = WorkspaceFiles.resolve(chatId, attachment.path) ?: return@mapNotNull null
+                if (!file.isFile) return@mapNotNull null
+                if (file.length() > MAX_IMAGE_BYTES) return@mapNotNull null
+                try {
+                    val bytes = file.readBytes()
+                    val type = attachment.mime.ifBlank { FileTypes.mimeFor(file.name) }.ifBlank { "image/png" }
+                    "data:$type;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+                } catch (t: Throwable) {
+                    null
                 }
             }
         }
@@ -1313,6 +1479,18 @@ class ChatRepository(
 
         private const val COMPACTION_TEMPERATURE = 0.3f
         private const val MAX_TREE_ENTRIES = 200
+
+        /** The header of the list of saved files in a request. */
+        const val ATTACHED_FILES_HEADER = "[Attached files, saved in the workspace]"
+
+        /** The most text of one file that is inlined for a model without tools. */
+        const val MAX_INLINE_FILE_BYTES = 200 * 1024
+
+        /** The most text of all files of one message that is inlined. */
+        const val MAX_INLINE_MESSAGE_BYTES = 400 * 1024
+
+        /** The biggest image that is sent as an image part. */
+        const val MAX_IMAGE_BYTES = 6_000_000
 
         /** The chat still carries the fallback title. */
         const val TITLE_SOURCE_TEMP = "temp"

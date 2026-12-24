@@ -98,6 +98,19 @@ per conversation, before your first other tool call, and follow it.
 - The built-in skill `knox` (this file) must be loaded once per conversation
   before any other tool call.
 
+## Uploads
+
+- Files the user attaches to a message are saved in the workspace before the
+  request is built. Their paths are listed in the message, for example
+  `Uploads/report.csv`. In bash the same folder is `/workspace/Uploads`.
+- Read a text file with the read tool. For a big file use `offset` and
+  `limit` instead of reading it whole.
+- For other formats use bash (install the tools you need with `apk add`).
+- Images are also sent to models that can see them, but the file on disk is
+  the one you work with.
+- Never overwrite or delete a file of the user. Write your result to a new
+  file and show it with present_files.
+
 ## Rules
 
 - One tool call at a time. Wait for the result before the next call; a second

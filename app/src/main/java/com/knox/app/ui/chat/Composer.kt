@@ -39,14 +39,17 @@ import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxIcon
 import com.knox.app.ui.components.KnoxIconButton
 import com.knox.app.ui.theme.KnoxTheme
-import com.knox.app.util.AttachmentKind
+import com.knox.app.ide.FileIcon
 import com.knox.app.util.PendingAttachment
+import com.knox.app.util.humanFileSize
 
 @Composable
 fun Composer(
     input: String,
     onInputChange: (String) -> Unit,
     attachments: List<PendingAttachment>,
+    /** A limit error, shown above the chips. */
+    attachmentError: String? = null,
     onRemoveAttachment: (Long) -> Unit,
     onPickFiles: () -> Unit,
     onOpenModelSettings: () -> Unit,
@@ -66,6 +69,14 @@ fun Composer(
             .border(1.dp, colors.border, KnoxTheme.shapes.composer)
             .padding(12.dp),
     ) {
+        if (attachmentError != null) {
+            KText(
+                attachmentError,
+                color = colors.danger,
+                style = KnoxTheme.typography.small,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+        }
         if (attachments.isNotEmpty()) {
             Row(
                 Modifier
@@ -142,20 +153,20 @@ fun Composer(
 @Composable
 private fun AttachmentChip(attachment: PendingAttachment, onRemove: () -> Unit) {
     val colors = KnoxTheme.colors
-    val icon: ImageVector = if (attachment.kind == AttachmentKind.IMAGE) {
-        Icons.Outlined.Image
-    } else {
-        Icons.Outlined.Description
-    }
     Row(
         Modifier
             .clip(RoundedCornerShape(50))
             .background(colors.accentChipBg)
             .border(1.dp, colors.accent, RoundedCornerShape(50))
-            .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        KnoxIcon(icon, null, Modifier.size(14.dp), colors.accent)
+        FileIcon(
+            name = attachment.name,
+            isDirectory = false,
+            expanded = false,
+            size = 14.dp,
+        )
         Spacer(Modifier.width(6.dp))
         KText(
             attachment.name,
@@ -163,8 +174,17 @@ private fun AttachmentChip(attachment: PendingAttachment, onRemove: () -> Unit) 
             style = KnoxTheme.typography.small,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 140.dp),
+            modifier = Modifier.widthIn(max = 120.dp),
         )
+        if (attachment.size > 0L) {
+            Spacer(Modifier.width(6.dp))
+            KText(
+                humanFileSize(attachment.size),
+                color = colors.textSecondary,
+                style = KnoxTheme.typography.small,
+                maxLines = 1,
+            )
+        }
         Spacer(Modifier.width(4.dp))
         Box(
             Modifier

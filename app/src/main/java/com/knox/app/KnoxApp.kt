@@ -40,6 +40,7 @@ import com.knox.app.vm.ProvidersViewModel
 import com.knox.app.vm.SettingsViewModel
 import com.knox.app.vm.SkillsViewModel
 import com.knox.app.vm.TurnRunner
+import com.knox.app.workspace.UploadStore
 import com.knox.app.workspace.WorkspaceFiles
 import com.knox.app.workspace.WorkspaceManager
 import kotlinx.coroutines.CoroutineScope
@@ -120,6 +121,9 @@ class AppContainer(context: Context) {
         skillRepositoryClient,
     )
 
+    /** Saves the files the user attaches into the workspace of the chat. */
+    val uploadStore: UploadStore = UploadStore(appContext.contentResolver)
+
     val chatRepository: ChatRepository =
         ChatRepository(
             database.chatDao(),
@@ -157,6 +161,7 @@ class AppContainer(context: Context) {
         llama = llamaManager,
         titleGenerator = chatTitleGenerator,
         skillRepository = skillRepository,
+        uploadStore = uploadStore,
     )
 
     val projectStore: ProjectStore =
@@ -170,6 +175,8 @@ class AppContainer(context: Context) {
         WorkspaceFiles.init(workspaceManager, database.chatDao(), database.projectDao(), File(appContext.filesDir, "projects"))
         // A compaction cannot survive the process; show it as failed on start.
         appScope.launch { database.messageDao().failRunningCompactions() }
+        // A copy of files that was interrupted cannot finish any more.
+        appScope.launch { chatRepository.failSavingAttachments() }
         appScope.launch {
             runCatching { localModelRepository.recoverInterrupted() }
         }

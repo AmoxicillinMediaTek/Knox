@@ -89,7 +89,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.knox.app.AppContainer
 import com.knox.app.R
 import com.knox.app.data.db.ChatEntity
-import com.knox.app.data.export.StoredAttachment
 import com.knox.app.ui.components.KText
 import com.knox.app.ui.components.KnoxButton
 import com.knox.app.ui.components.KnoxConfirmDialog
@@ -104,7 +103,6 @@ import com.knox.app.ui.nav.drawerEdgeSwipe
 import com.knox.app.ui.nav.drawerScrimGestures
 import com.knox.app.ui.theme.KnoxTheme
 import com.knox.app.ui.theme.scaledSp
-import com.knox.app.util.AttachmentKind
 import com.knox.app.util.AttachmentLoader
 import com.knox.app.util.AttachmentResult
 import com.knox.app.util.PendingAttachment
@@ -161,6 +159,7 @@ fun ChatScreen(
     val memoryWarning by viewModel.memoryWarning.collectAsStateWithLifecycle()
     val hasSomethingToCompact by viewModel.hasSomethingToCompact.collectAsStateWithLifecycle()
     val isTurnActive by viewModel.isTurnActive.collectAsStateWithLifecycle()
+    val retryableUploads by viewModel.retryableUploads.collectAsStateWithLifecycle()
     val pendingReturn by container.ideBridge.pending.collectAsStateWithLifecycle()
     val pendingProjectId by viewModel.pendingProjectId.collectAsStateWithLifecycle()
     val pendingProjectName by produceState<String?>(null, pendingProjectId) {
@@ -194,6 +193,7 @@ fun ChatScreen(
     var composerSession by rememberSaveable { mutableStateOf(0L) }
     var input by rememberSaveable(composerSession) { mutableStateOf("") }
     var attachments by remember { mutableStateOf(emptyList<PendingAttachment>()) }
+    var attachError by remember { mutableStateOf<String?>(null) }
     var showExitDialog by rememberSaveable { mutableStateOf(false) }
     var searchFocused by remember { mutableStateOf(false) }
     var showModelSettings by remember { mutableStateOf(false) }
@@ -278,16 +278,27 @@ fun ChatScreen(
         if (uris.isNullOrEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
             val loaded = mutableListOf<PendingAttachment>()
-            var unsupported = false
-            uris.forEach { uri ->
+            var error: String? = null
+            for (uri in uris) {
+                if (attachments.size + loaded.size >= AttachmentLoader.MAX_FILES) {
+                    error = "At most ${AttachmentLoader.MAX_FILES} files per message."
+                    break
+                }
                 when (val result = AttachmentLoader.load(context, uri, System.nanoTime())) {
                     is AttachmentResult.Ok -> loaded.add(result.attachment)
-                    AttachmentResult.Unsupported -> unsupported = true
-                    AttachmentResult.Failed -> Unit
+                    is AttachmentResult.Rejected -> {
+                        error = result.message
+                        break
+                    }
+
+                    AttachmentResult.Failed -> {
+                        error = "The file could not be read."
+                        break
+                    }
                 }
             }
             if (loaded.isNotEmpty()) attachments = attachments + loaded
-            if (unsupported) context.toast("Unsupported file")
+            if (error != null) attachError = error
         }
     }
 
@@ -303,7 +314,9 @@ fun ChatScreen(
             models.any { it.providerId == activeProvider.id && it.modelId == settings.activeModelId }
     }
     val modelSetting = settings.settingFor(settings.activeProviderId, settings.activeModelId)
-    val sendEnabled = !streaming.active && (input.isNotBlank() || attachments.isNotEmpty()) && activeModelValid
+    // The turn is active while the files are saved too, so the composer shows
+    // the Stop button and the message cannot be sent twice.
+    val sendEnabled = !isTurnActive && (input.isNotBlank() || attachments.isNotEmpty()) && activeModelValid
 
     val compactHint = when {
         streaming.active -> "Wait for the reply to finish"
@@ -315,26 +328,17 @@ fun ChatScreen(
     val doSend: () -> Unit = {
         val typed = input.trim()
         if (typed.isNotEmpty() || attachments.isNotEmpty()) {
-            val inlineBlocks = attachments
-                .filter { it.kind == AttachmentKind.TEXT }
-                .map { "Attached file: ${it.name}\n\n${it.textContent.orEmpty()}" }
-            val body = buildString {
-                append(typed)
-                if (inlineBlocks.isNotEmpty()) {
-                    if (typed.isNotEmpty()) append("\n\n")
-                    append(inlineBlocks.joinToString("\n\n"))
-                }
-            }.trim()
-            val stored = attachments
-                .filter { it.kind == AttachmentKind.IMAGE }
-                .mapNotNull { attachment -> attachment.dataUrl?.let { StoredAttachment("image", attachment.name, it) } }
-            val accepted = viewModel.send(body, stored)
+            // The files are saved in the workspace of the chat; the model gets
+            // their paths and reads them with its own tools.
+            val picked = attachments
+            val accepted = viewModel.send(typed, picked)
             scrollController.onSend()
             if (accepted) {
                 // The composer is only written by the user, the one-shot IDE
                 // prefill and the edit flow. Nothing puts the sent text back.
                 input = ""
                 attachments = emptyList()
+                attachError = null
                 editingMessage = null
             }
         }
@@ -468,6 +472,8 @@ fun ChatScreen(
                         },
                         onRetryCompaction = { id, content -> viewModel.retryCompaction(id, content) },
                         onOpenFile = openFileFromChat,
+                        retryableUploads = retryableUploads,
+                        onRetryUpload = { id -> viewModel.retryUpload(id) },
                         onDownloadAlpine = installAlpine,
                         onOpenThirdPartyProviders = onOpenThirdPartyProviders,
                         onOpenLocalModels = onOpenLocalModels,
@@ -488,10 +494,11 @@ fun ChatScreen(
                     input = input,
                     onInputChange = { input = it },
                     attachments = attachments,
+                    attachmentError = attachError,
                     onRemoveAttachment = { id -> attachments = attachments.filterNot { it.id == id } },
                     onPickFiles = { filePicker.launch(arrayOf("*/*")) },
                     onOpenModelSettings = { showModelSettings = true },
-                    streaming = streaming.active,
+                    streaming = isTurnActive,
                     sendEnabled = sendEnabled,
                     onSend = doSend,
                     onStop = viewModel::stop,
@@ -833,6 +840,9 @@ private fun MessageList(
     onClearProject: () -> Unit,
     loadToolMeta: suspend (Long) -> String?,
     ensureMetaSummary: suspend (Long) -> String?,
+    /** The messages whose files can be saved again in this process. */
+    retryableUploads: Set<Long> = emptySet(),
+    onRetryUpload: (Long) -> Unit = {},
 ) {
     val lastTurnKey = remember(rows) {
         rows.lastOrNull { it is ChatRow.Turn }?.key
@@ -896,6 +906,10 @@ private fun MessageList(
                     onStartEdit = { onStartEdit(row) },
                     onCancelEdit = onCancelEdit,
                     onSendEdit = { text -> onSendEdit(row, text) },
+                    chatId = chatId,
+                    onOpenFile = onOpenFile,
+                    canRetryUpload = row.id in retryableUploads,
+                    onRetryUpload = { onRetryUpload(row.id) },
                 )
 
                 is ChatRow.Turn -> {

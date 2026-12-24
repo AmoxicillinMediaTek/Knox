@@ -2,12 +2,27 @@ package com.knox.app.data.export
 
 import kotlinx.serialization.Serializable
 
-/** A binary attachment (currently images) stored on a message as a data URL. */
+/**
+ * A file the user attached to a message.
+ *
+ * The file itself is saved in the `Uploads/` folder of the chat's workspace;
+ * the message only stores its name and the path of the saved copy, never its
+ * content.
+ */
 @Serializable
 data class StoredAttachment(
-    val type: String = "image",
+    /** The name the user sees. */
     val name: String = "",
-    val dataUrl: String = "",
+    /** The path relative to the workspace root, such as "Uploads/report.csv". */
+    val path: String = "",
+    /** The size of the saved file in bytes. */
+    val size: Long = 0L,
+    /** The MIME type of the source file. */
+    val mime: String = "",
+    /** "text", "image" or "binary". */
+    val kind: String = "binary",
+    /** "saving", "ok" or "failed". */
+    val state: String = "ok",
 )
 
 @Serializable

@@ -119,6 +119,18 @@ interface MessageDao {
     @Query("UPDATE messages SET compactionState = 'failed' WHERE compactionState = 'running'")
     suspend fun failRunningCompactions()
 
+    /** Writes the final state of the files of a message. */
+    @Query("UPDATE messages SET attachmentsJson = :attachmentsJson WHERE id = :id")
+    suspend fun updateAttachments(id: Long, attachmentsJson: String?)
+
+    /** Removes the error of a message. */
+    @Query("UPDATE messages SET errorKind = NULL, errorMessage = NULL, errorDetails = NULL WHERE id = :id")
+    suspend fun clearError(id: Long)
+
+    /** Every message whose files are still being saved. */
+    @Query("SELECT * FROM messages WHERE attachmentsJson LIKE '%\"saving\"%'")
+    suspend fun messagesWithSavingAttachments(): List<MessageEntity>
+
     @Query("UPDATE messages SET content = :content WHERE id = :id")
     suspend fun updateStreamingContent(id: Long, content: String)
 

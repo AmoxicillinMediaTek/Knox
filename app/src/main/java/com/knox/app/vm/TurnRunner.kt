@@ -31,6 +31,9 @@ import com.knox.app.tools.AgentTools
 import com.knox.app.tools.BashExecutor
 import com.knox.app.tools.WebFetchClient
 import com.knox.app.tools.WebSearchClient
+import com.knox.app.util.PendingAttachment
+import com.knox.app.workspace.SavedUpload
+import com.knox.app.workspace.UploadStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -114,6 +117,12 @@ class TurnSession(val chatId: Long) {
     /** True when the gate stopped blocking for the rest of this turn. */
     @Volatile var gateDisabled = false
 
+    /** The files of the message that still have to be saved. */
+    @Volatile var pendingUploads: List<PendingAttachment> = emptyList()
+
+    /** The message whose files are being saved. */
+    @Volatile var pendingMessageId: Long? = null
+
     /** One writer per message: an older buffer version never wins. */
     val persistVersions = ConcurrentHashMap<Long, Long>()
 
@@ -144,6 +153,7 @@ class TurnRunner(
     private val llama: LlamaServerManager,
     private val titleGenerator: ChatTitleGenerator,
     private val skillRepository: SkillRepository? = null,
+    private val uploadStore: UploadStore? = null,
 ) {
 
     private val sessions = ConcurrentHashMap<Long, TurnSession>()
@@ -172,6 +182,28 @@ class TurnRunner(
         _currentChatId.value = chatId
     }
 
+    /** The messages whose files can be saved again in this process. */
+    private val _retryableUploads = MutableStateFlow<Set<Long>>(emptySet())
+    val retryableUploads: StateFlow<Set<Long>> = _retryableUploads.asStateFlow()
+
+    /** Saves the files of a message again and sends it. */
+    fun retryUpload(chatId: Long, messageId: Long) {
+        val turn = session(chatId)
+        if (turn.pendingUploads.isEmpty()) return
+        if (turn.pendingMessageId != messageId) return
+        turn.job?.cancel()
+        turn.job = appScope.launch {
+            // The notice of the failed copy is removed and the files are
+            // saved again.
+            chatRepository.clearMessageError(messageId)
+            chatRepository.updateAttachments(
+                messageId,
+                savingAttachments(turn.pendingUploads),
+            )
+            runAssistant(turn)
+        }
+    }
+
     // ------------------------------------------------------------- turn
 
     /**
@@ -181,7 +213,7 @@ class TurnRunner(
      */
     fun startConversation(
         text: String,
-        attachments: List<StoredAttachment>,
+        attachments: List<PendingAttachment>,
         editFromIndex: Int?,
         existingChatId: Long?,
         projectId: Long?,
@@ -195,7 +227,6 @@ class TurnRunner(
                     if (editFromIndex != null) {
                         chatRepository.truncateFrom(existingChatId, editFromIndex)
                     }
-                    chatRepository.addUserMessage(existingChatId, text, attachments)
                     chatId = existingChatId
                 } else {
                     // 1) insert the chat, 2) show it, 3) insert the message.
@@ -214,11 +245,108 @@ class TurnRunner(
             }
             val id = chatId ?: return@launch
             onChatReady(id)
-            newChatId?.let { chatRepository.addUserMessage(it, text, attachments) }
-            session(id).turnToken++
-            // Only a new chat is named after its first message.
-            newChatId?.let { requestChatTitle(it, text, attachments) }
+            // The message is stored at once, so the bubble shows the files
+            // while they are still being saved.
+            val messageId = chatRepository.addUserMessage(id, text, savingAttachments(attachments))
+            val turn = session(id)
+            turn.pendingUploads = attachments
+            turn.pendingMessageId = messageId
+            turn.turnToken++
+            // Only a new chat is named after its first message. The title
+            // request does not wait for the files.
+            newChatId?.let { requestChatTitle(it, text, attachments.map { item -> item.name }) }
             startTurn(id)
+        }
+    }
+
+    /** The stored attachments of files that are not saved yet. */
+    private fun savingAttachments(attachments: List<PendingAttachment>): List<StoredAttachment> =
+        attachments.map { item ->
+            StoredAttachment(
+                name = item.name,
+                path = "${uploadStore?.folderName ?: "Uploads"}/${item.name}",
+                size = item.size,
+                mime = item.mime,
+                kind = "binary",
+                state = "saving",
+            )
+        }
+
+    /**
+     * Saves the files of the message in the workspace of the chat.
+     *
+     * The copy runs inside the job of the turn, so the Stop button cancels
+     * it and the partial files are removed. It returns false when a file
+     * could not be saved; the notice was written in that case.
+     */
+    private suspend fun prepareUploads(session: TurnSession): Boolean {
+        val pending = session.pendingUploads
+        val messageId = session.pendingMessageId
+        val store = uploadStore
+        if (pending.isEmpty() || messageId == null || store == null) return true
+        val label = appScope.launch {
+            // The row only shows when the copy takes a moment.
+            delay(300)
+            session.ui.update {
+                it.copy(turnActivity = TurnActivity.Connecting("Saving files..."))
+            }
+        }
+        val results = try {
+            store.saveAll(session.chatId, pending)
+        } finally {
+            label.cancel()
+        }
+        chatRepository.updateAttachments(messageId, results.map { it.attachment })
+        val failed = results.filter { it.reason != null }
+        if (failed.isEmpty()) {
+            session.pendingUploads = emptyList()
+            _retryableUploads.value = _retryableUploads.value - messageId
+            return true
+        }
+        // A file that could not be read cannot be read again either.
+        val retryable = failed.any { it.reason != UNREADABLE_REASON }
+        if (retryable) {
+            _retryableUploads.value = _retryableUploads.value + messageId
+        } else {
+            _retryableUploads.value = _retryableUploads.value - messageId
+        }
+        writeUploadFailure(messageId, failed)
+        return false
+    }
+
+    /** The notice under a user message whose files could not be saved. */
+    private suspend fun writeUploadFailure(messageId: Long, failed: List<SavedUpload>) {
+        val first = failed.firstOrNull() ?: return
+        val name = first.attachment.name
+        val reason = first.reason ?: "The file could not be saved."
+        val details = failed.joinToString("\n") { "${it.attachment.name}: ${it.reason}" }
+        chatRepository.setMessageError(
+            messageId,
+            TurnFailure("upload_failed", "Couldn't save $name. $reason", details),
+        )
+    }
+
+    /**
+     * Replaces the text of a user message and runs the turn again. The files
+     * of the message are kept; they are never copied a second time.
+     */
+    fun editAndRegenerate(
+        chatId: Long,
+        orderIndex: Int,
+        attachments: List<StoredAttachment>,
+        newText: String,
+    ) {
+        appScope.launch(Dispatchers.IO) {
+            try {
+                chatRepository.truncateFrom(chatId, orderIndex)
+                val messageId = chatRepository.addUserMessage(chatId, newText, attachments)
+                val session = session(chatId)
+                session.pendingUploads = emptyList()
+                session.pendingMessageId = messageId
+                startTurn(chatId)
+            } catch (t: Exception) {
+                Log.e(TAG, "Could not edit the message", t)
+            }
         }
     }
 
@@ -532,52 +660,6 @@ class TurnRunner(
 
     private suspend fun runAssistant(session: TurnSession) {
         val chatId = session.chatId
-        val current = settingsRepository.readSettings()
-        val local = activeLocalModel(current)
-        val provider = if (local != null) {
-            localProvider(local)
-        } else {
-            providerRepository.getProviders().firstOrNull { it.id == current.activeProviderId }
-        }
-        if (provider == null || current.activeModelId.isBlank()) {
-            chatRepository.addErrorMessage(
-                chatId,
-                TurnFailure("unknown", "Select a model before sending.", ""),
-            )
-            session.ui.update { it.copy(streaming = StreamingState()) }
-            return
-        }
-        val model = providerRepository.getModels(provider.id)
-            .firstOrNull { it.modelId == current.activeModelId && it.enabled }
-        val modelSetting = current.settingFor(provider.id, current.activeModelId)
-        var params = buildParams(provider, model, local, modelSetting, enableTools = true)
-            ?: run {
-                chatRepository.addErrorMessage(
-                    chatId,
-                    TurnFailure("unknown", "Select a model before sending.", ""),
-                )
-                session.ui.update { it.copy(streaming = StreamingState()) }
-                return
-            }
-        val workspace = chatRepository.workspaceFor(chatId)
-        if (workspace == null) {
-            chatRepository.addErrorMessage(
-                chatId,
-                TurnFailure("unknown", "Could not create the chat workspace.", ""),
-            )
-            session.ui.update { it.copy(streaming = StreamingState()) }
-            return
-        }
-        val tools = AgentTools(
-            chatId = chatId,
-            workspaceRoot = workspace,
-            shell = shell,
-            json = KnoxJson,
-            webSearchClient = webSearchClient,
-            webFetchClient = webFetchClient,
-            skillRepository = skillRepository,
-        )
-
         RequestLog.beginTurn()
         var rounds = 0
         var completed = false
@@ -587,7 +669,61 @@ class TurnRunner(
         var argumentFailureStreak = 0
         var finalState = RequestLog.TurnState.FINISHED
         var lastAssistantId: Long? = null
+        // The parameters of the request, so a failure can be described.
+        var requestParams: ChatRequestParams? = null
         try {
+            // The files of the message are saved before anything else, so the
+            // model can read them with its own tools.
+            if (!prepareUploads(session)) {
+                // The notice under the user message explains the failure.
+                return
+            }
+            val current = settingsRepository.readSettings()
+            val local = activeLocalModel(current)
+            val provider = if (local != null) {
+                localProvider(local)
+            } else {
+                providerRepository.getProviders().firstOrNull { it.id == current.activeProviderId }
+            }
+            if (provider == null || current.activeModelId.isBlank()) {
+                chatRepository.addErrorMessage(
+                    chatId,
+                    TurnFailure("unknown", "Select a model before sending.", ""),
+                )
+                session.ui.update { it.copy(streaming = StreamingState()) }
+                return
+            }
+            val model = providerRepository.getModels(provider.id)
+                .firstOrNull { it.modelId == current.activeModelId && it.enabled }
+            val modelSetting = current.settingFor(provider.id, current.activeModelId)
+            var params = buildParams(provider, model, local, modelSetting, enableTools = true)
+                ?: run {
+                    chatRepository.addErrorMessage(
+                        chatId,
+                        TurnFailure("unknown", "Select a model before sending.", ""),
+                    )
+                    session.ui.update { it.copy(streaming = StreamingState()) }
+                    return
+                }
+            requestParams = params
+            val workspace = chatRepository.workspaceFor(chatId)
+            if (workspace == null) {
+                chatRepository.addErrorMessage(
+                    chatId,
+                    TurnFailure("unknown", "Could not create the chat workspace.", ""),
+                )
+                session.ui.update { it.copy(streaming = StreamingState()) }
+                return
+            }
+            val tools = AgentTools(
+                chatId = chatId,
+                workspaceRoot = workspace,
+                shell = shell,
+                json = KnoxJson,
+                webSearchClient = webSearchClient,
+                webFetchClient = webFetchClient,
+                skillRepository = skillRepository,
+            )
             while (rounds < MAX_ROUNDS) {
                 rounds++
                 val round = streamRound(
@@ -603,6 +739,7 @@ class TurnRunner(
                     val coreText = skillRepository?.coreSkillText()
                     if (!coreText.isNullOrBlank()) {
                         params = params.copy(extraSystemText = coreText)
+                        requestParams = params
                     }
                 }
                 if (round.failure != null) {
@@ -682,7 +819,9 @@ class TurnRunner(
             finalState = RequestLog.TurnState.FAILED
             turnError = t
             runCatching {
-                chatRepository.addErrorMessage(chatId, chatRepository.describeFailure(params, t))
+                val failure = requestParams?.let { chatRepository.describeFailure(it, t) }
+                    ?: TurnFailure("unknown", t.message ?: t.javaClass.simpleName, "")
+                chatRepository.addErrorMessage(chatId, failure)
             }
         } finally {
             // The finalizer always runs, also when the turn was cancelled.
@@ -1591,5 +1730,8 @@ class TurnRunner(
 
         /** After this many blocks the gate stops for the rest of the turn. */
         const val MAX_GATE_BLOCKS = 2
+
+        /** The reason of a file whose source cannot be read any more. */
+        const val UNREADABLE_REASON = "The file could not be read."
     }
 }

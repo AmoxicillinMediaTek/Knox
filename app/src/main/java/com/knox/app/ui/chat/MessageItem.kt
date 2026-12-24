@@ -104,22 +104,68 @@ fun UserMessageRow(
     onStartEdit: () -> Unit,
     onCancelEdit: () -> Unit,
     onSendEdit: (String) -> Unit,
+    chatId: Long = 0L,
+    onOpenFile: (String) -> Unit = {},
+    canRetryUpload: Boolean = false,
+    onRetryUpload: () -> Unit = {},
 ) {
     val colors = KnoxTheme.colors
+    val attachments = message.attachments.filter { it.name.isNotBlank() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val maxBubbleWidth = maxWidth * 0.85f
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (editing) {
                 EditBubble(initial = message.content, onCancel = onCancelEdit, onSend = onSendEdit)
             } else {
-                Box(
-                    Modifier
-                        .widthIn(max = maxBubbleWidth)
-                        .clip(KnoxTheme.shapes.bubble)
-                        .background(colors.userBubble)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                ) {
-                    KText(message.content, style = KnoxTheme.typography.body)
+                if (attachments.isNotEmpty()) {
+                    Column(
+                        Modifier.widthIn(max = maxBubbleWidth),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalAlignment = Alignment.End,
+                    ) {
+                        attachments.forEach { attachment ->
+                            AttachmentCard(
+                                chatId = chatId,
+                                attachment = attachment,
+                                onOpen = {
+                                    val path = attachment.path
+                                    if (path.isNotBlank()) onOpenFile(path)
+                                },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+                if (message.content.isNotBlank()) {
+                    Box(
+                        Modifier
+                            .widthIn(max = maxBubbleWidth)
+                            .clip(KnoxTheme.shapes.bubble)
+                            .background(colors.userBubble)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                    ) {
+                        KText(message.content, style = KnoxTheme.typography.body)
+                    }
+                }
+                val notice = message.notice
+                if (notice != null) {
+                    Spacer(Modifier.height(6.dp))
+                    TurnNotice(
+                        severity = notice.severity,
+                        title = notice.title,
+                        message = notice.message,
+                        details = notice.details,
+                    ) {
+                        if (canRetryUpload) {
+                            KnoxButton("Retry", onClick = onRetryUpload, filled = false)
+                        } else {
+                            KText(
+                                "Attach the file again and resend.",
+                                color = colors.textSecondary,
+                                style = KnoxTheme.typography.small,
+                            )
+                        }
+                    }
                 }
                 MessageActions(
                     onCopy = onCopy,
